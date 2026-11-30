@@ -1,0 +1,92 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { mkdtemp, mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+const zip=resolve(import.meta.dirname,"../releases/alink-windows-x64-offline.zip");
+const root=await mkdtemp(join(tmpdir(),"alink-offline-test-"));
+const dest=join(root,"installed"), home=join(root,"data"), fixture=join(root,"taskquay"), allowed=join(root,"allowed");
+const env={...process.env,DEVSPACE_CONFIG_DIR:fixture,DEVSPACE_OAUTH_OWNER_TOKEN:"unrelated-test-secret"};
+const ps=(file,args=[])=>spawnSync("powershell.exe",["-NoProfile","-ExecutionPolicy","Bypass","-File",file,...args],{env,cwd:root,encoding:"utf8",windowsHide:true,timeout:120000});
+const checked=r=>{assert.equal(r.status,0,r.error?.message??r.stdout+"\n"+r.stderr);return r.stdout};
+const exists=path=>access(path).then(()=>true,()=>false);
+const reserve=async()=>{const s=createServer().listen(0,"127.0.0.1");await once(s,"listening");return s};
+let child, receipt;
+try {
+  await mkdir(fixture);await mkdir(allowed);
+  await writeFile(join(fixture,"config.jsonc"),"UNCHANGED_TASKQUAY_FIXTURE");
+  execFileSync("tar.exe",["-xf",zip,"-C",root],{windowsHide:true,stdio:"inherit",timeout:120000});
+  const source=join(root,"alink-windows-x64");
+  const installer=join(source,"alink-install-windows.ps1"), uninstaller=join(dest,"alink-uninstall-windows.ps1");
+  checked(ps(installer,["-Destination",dest,"-DataDirectory",home,"-AutoStart"]));
+  receipt=JSON.parse((await readFile(join(dest,"alink-install.json"),"utf8")).replace(/^\uFEFF/,""));
+  assert.equal(receipt.product,"Alink");
+  assert.equal(receipt.dataDirectory,home);
+  assert.ok(await exists(receipt.startupShortcut));
+  assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
+  const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
+  const childEnv={...env,ALINK_HOME:home};
+  assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
+  const owner=checked(ps(join(dest,"alink.ps1"),["owner-token"])).trim();
+  assert.ok(owner.length>=32);
+  const [a,b]=await Promise.all([reserve(),reserve()]);
+  const mcpPort=a.address().port,adminPort=b.address().port;
+  await Promise.all([a,b].map(s=>new Promise((yes,no)=>s.close(e=>e?no(e):yes()))));
+  const configPath=join(home,"config.jsonc");
+  const {createRequire}=await import("node:module");
+  const require=createRequire(join(dest,"app","package.json"));
+  const {parse}=require("jsonc-parser");
+  const config=parse(await readFile(configPath,"utf8"));
+  config.server.port=mcpPort;config.ui.liteAdminPort=adminPort;config.logging.level="silent";
+  config.workspaces.allowedRoots=[allowed];config.workspaces.liteRootRules=[{path:allowed,read:true,write:true,delete:false,shell:true,agent:false}];
+  await writeFile(configPath,JSON.stringify(config));
+  child=spawn(node,[cli,"serve"],{env:childEnv,cwd:dest,stdio:["ignore","pipe","pipe"],windowsHide:true});
+  let output="";
+  child.stdout.on("data",x=>output+=x);child.stderr.on("data",x=>output+=x);
+  const mcpBase="http://127.0.0.1:"+mcpPort,adminBase="http://127.0.0.1:"+adminPort;
+  const fetchSafe=(url,init={})=>fetch(url,{...init,signal:AbortSignal.timeout(5000)});
+  for(let i=0;i<100;i++){
+    if(child.exitCode!==null)throw Error("Installed service exited: "+output);
+    if(await fetchSafe(mcpBase+"/healthz").then(r=>r.ok).catch(()=>false))break;
+    await delay(100);
+  }
+  assert.equal((await fetchSafe(mcpBase+"/healthz")).status,200);
+  const issued=await fetchSafe(adminBase+"/api/tokens",{method:"POST",headers:{Authorization:"Bearer "+owner,"Content-Type":"application/json"},body:JSON.stringify({name:"offline-test",allowedTools:["exec_command","write_stdin"]})});
+  assert.equal(issued.status,201);const {token}=await issued.json();
+  const call=async(name,args)=>{
+    const r=await fetchSafe(mcpBase+"/mcp",{method:"POST",headers:{Authorization:"Bearer "+token,"Content-Type":"application/json",Accept:"application/json, text/event-stream"},body:JSON.stringify({jsonrpc:"2.0",id:1,method:"tools/call",params:{name,arguments:{cwd:allowed,...args}}})});
+    const text=await r.text();const body=JSON.parse(text.startsWith("event:")?text.split("\n").find(l=>l.startsWith("data: ")).slice(6):text);
+    assert.ok(!body.result.isError,JSON.stringify(body.result));return JSON.parse(body.result.content[0].text);
+  };
+  let run=await call("exec_command",{cmd:'powershell.exe -NoProfile -Command "Start-Sleep -Seconds 12; Write-Output OFFLINE_OK"',request_key:"offline-busy",yield_time_ms:100});
+  let commandOutput=run.output??"";
+  assert.ok(run.running);
+  const denied=ps(uninstaller);
+  assert.notEqual(denied.status,0,denied.stdout);
+  assert.ok(await exists(dest));
+  assert.ok(await exists(receipt.startupShortcut));
+  for(let i=0;run.running&&i<30;i++){
+    run=await call("write_stdin",{session_id:run.session_id,execution_id:run.execution_id,chars:"",yield_time_ms:1000});
+    commandOutput+=run.output??"";
+  }
+  assert.equal(run.exit_code,0);
+  assert.match(commandOutput,/OFFLINE_OK/);
+  checked(ps(uninstaller));
+  for(let i=0;child.exitCode===null&&i<20;i++) await delay(100);
+  assert.equal(child.exitCode,0,"Installed host must exit gracefully before uninstall completes");
+  assert.equal(await exists(dest),false);
+  assert.equal(await exists(receipt.startupShortcut),false);
+  assert.equal(await exists(join(home,".alink-home")),true);
+  assert.equal(await readFile(join(fixture,"config.jsonc"),"utf8"),"UNCHANGED_TASKQUAY_FIXTURE");
+  assert.equal(await exists(configPath),true);
+  await assert.rejects(fetchSafe(mcpBase+"/healthz"));
+  await assert.rejects(fetchSafe(adminBase+"/"));
+  console.log("ALINK_OFFLINE_INSTALL_OK: ZIP extraction, bundled Node/native dependencies, install, unique logon shortcut, duplicate-install refusal, real MCP command, busy-uninstall refusal, safe idle uninstall, data retained");
+} finally {
+  if(child&&child.exitCode===null){child.kill();await Promise.race([once(child,"exit"),delay(3000)]);}
+  if(receipt?.startupShortcut&&await exists(receipt.startupShortcut))await rm(receipt.startupShortcut,{force:true});
+  await rm(root,{recursive:true,force:true,maxRetries:10,retryDelay:100});
+}

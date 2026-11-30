@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mkdtemp, mkdir, readFile, writeFile, rm, realpath } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { initAlink, loadAlinkConfig } from "./alink-home.js";
+import { localAgentDaemonPaths } from "./local-agent-daemon-lifecycle.js";
+import { setDevspaceConfigValue } from "./user-config.js";
+
+test("Alink has independent state, credentials, defaults and daemon endpoint", async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-home-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const full = join(root, "taskquay"), home = join(root, "alink");
+  await mkdir(full);
+  const sentinel = join(full, "config.jsonc");
+  await writeFile(sentinel, "existing Taskquay configuration");
+  const env = { ALINK_HOME: home, DEVSPACE_CONFIG_DIR: full, DEVSPACE_OAUTH_OWNER_TOKEN: "not-the-alink-owner-secret" };
+  assert.throws(() => loadAlinkConfig(env), /not initialized/);
+  initAlink(env);
+  const config = loadAlinkConfig(env);
+  assert.equal(config.toolMode, "lite");
+  assert.equal(config.port, 7686);
+  assert.equal(config.liteAdminPort, 7687);
+  assert.deepEqual(config.allowedRoots, []);
+  assert.deepEqual(config.liteRootRules, []);
+  assert.equal(config.subagents.enabled, false);
+  assert.notEqual(config.oauth.ownerToken, env.DEVSPACE_OAUTH_OWNER_TOKEN);
+  assert.equal(config.stateDir, join(await realpath(home), "state"));
+  assert.notEqual(localAgentDaemonPaths(config.stateDir).endpoint, localAgentDaemonPaths(join(full,"state")).endpoint);
+  initAlink(env);
+  assert.equal(loadAlinkConfig(env).oauth.ownerToken, config.oauth.ownerToken);
+  assert.throws(() => initAlink({ ...env, ALINK_HOME: full }), /empty, dedicated/);
+  assert.equal(await readFile(sentinel, "utf8"), "existing Taskquay configuration");
+  setDevspaceConfigValue(["storage", "stateDir"], join(full, "state"), { DEVSPACE_CONFIG_DIR: home });
+  assert.throws(() => loadAlinkConfig(env), /dedicated home/);
+});

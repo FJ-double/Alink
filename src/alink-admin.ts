@@ -1,0 +1,241 @@
+import express from "express";
+import { createHash, timingSafeEqual } from "node:crypto";
+import { isAbsolute } from "node:path";
+import { stat, realpath } from "node:fs/promises";
+import * as z from "zod/v4";
+import type { ServerConfig } from "./config.js";
+import { ALINK_TOOLS } from "./alink-tools.js";
+import { loadDevspaceFiles, setDevspaceConfigValues } from "./user-config.js";
+import { LOCAL_AGENT_PROVIDERS } from "./local-agent-profiles.js";
+import { getLocalAgentProviderAvailabilitySnapshot } from "./local-agent-availability.js";
+import { StaticTokenStore } from "./static-token-store.js";
+import { ALINK_ADMIN_HTML } from "./alink-admin-page.js";
+import Database from "better-sqlite3";
+import { databasePath } from "./db/client.js";
+import { existsSync } from "node:fs";
+import { liteRootRuleSchema } from "./alink-root-policy.js";
+import { canonicalPathIdentity } from "./roots.js";
+import { AlinkServiceBusy, type AlinkService } from "./alink-service.js";
+
+const hash = (value: string) => createHash("sha256").update(value).digest();
+const providerEdit = z.object({
+  id: z.enum(LOCAL_AGENT_PROVIDERS),
+  enabled: z.boolean(), model: z.string().max(256).optional(),
+  effort: z.string().max(64).optional(),
+  writeMode: z.enum(["read_only", "allowed", "full_access"]).optional(),
+  command: z.string().max(1024).optional(),
+  envSet: z.record(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/), z.string().max(16384)).optional(),
+  envRemove: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).max(100).optional(),
+}).strict();
+const edits = z.object({
+  revision: z.string(),
+  roots: z.array(z.string().min(1).max(4096)).max(100),
+  rootRules: z.array(liteRootRuleSchema).max(100).optional(),
+  allowedTools: z.array(z.enum(ALINK_TOOLS)),
+  agentsEnabled: z.boolean(), providers: z.array(providerEdit).max(7),
+  staticTokensEnabled: z.boolean(),
+  publicBaseUrl: z.string().url().nullable(),
+  maxConcurrentAgents: z.number().int().min(1).max(16),
+}).strict();
+
+/** A distinct listener, never mounted on the public MCP Express application. */
+export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, onShutdown?: () => void) {
+  const app = express();
+  let shuttingDown = false;
+  app.disable("x-powered-by");
+  const env = { DEVSPACE_CONFIG_DIR: config.configDir };
+  const owner = hash(config.oauth.ownerToken);
+  const store = new StaticTokenStore(config.stateDir);
+  const read = () => loadDevspaceFiles(env).config;
+  const revision = (stored: ReturnType<typeof read>) => hash(JSON.stringify(stored)).toString("hex");
+  const startupRevision = revision(read());
+  const visibleProviders = (stored: ReturnType<typeof read>) => LOCAL_AGENT_PROVIDERS.map(id => {
+    const p = stored.subagents.providers.find(p => p.id === id);
+    return { id, enabled: p?.enabled ?? false, model: p?.model, effort: p?.effort,
+      writeMode: p?.writeMode, command: p && "command" in p ? p.command : undefined,
+      envKeys: Object.keys(p?.env ?? {}).sort() };
+  });
+  const publicSettings = (stored: ReturnType<typeof read>) => ({
+    roots: stored.workspaces.allowedRoots, allowedTools: stored.tools.liteAllowedTools ?? [...ALINK_TOOLS],
+    rootRules: stored.workspaces.liteRootRules ?? stored.workspaces.allowedRoots.map(path => ({
+      path, read: true, write: true, delete: true, shell: true, agent: true,
+    })),
+    agentsEnabled: stored.subagents.enabled, providers: visibleProviders(stored),
+    staticTokensEnabled: stored.staticTokens.enabled, publicBaseUrl: stored.server.publicBaseUrl,
+    maxConcurrentAgents: stored.subagents.maxConcurrentAgents ?? 2,
+  });
+  app.use((req, res, next) => {
+    const host = req.headers.host ?? "";
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
+      !["127.0.0.1", "::ffff:127.0.0.1", "::1"].includes(req.socket.remoteAddress ?? "")) {
+      res.sendStatus(403); return;
+    }
+    if (req.headers.origin && req.headers.origin !== "http://" + host) { res.sendStatus(403); return; }
+    res.set({ "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY", "Referrer-Policy": "no-referrer",
+      "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" });
+    next();
+  });
+  app.get("/", (_req, res) => res.type("html").send(ALINK_ADMIN_HTML));
+  app.use("/api", (req, res, next) => {
+    const authorization = req.headers.authorization ?? "";
+    if (!authorization.startsWith("Bearer ") || !timingSafeEqual(owner, hash(authorization.slice(7)))) {
+      res.status(401).json({ error: "Owner authentication required." }); return;
+    }
+    if (shuttingDown) { res.status(409).json({ error: "Alink is shutting down." }); return; }
+    next();
+  });
+  app.use(express.json({ limit: "256kb" }));
+  app.get("/api/settings", (_req, res) => {
+    const stored = read();
+    if (stored.tools.mode !== "lite") { res.status(409).json({ error: "Configuration is not Alink Lite." }); return; }
+    const status = service?.status();
+    const active = status?.config ?? config;
+    res.json({ revision: revision(stored), restartRequired: revision(stored) !== (status ? status.revision : startupRevision),
+      service: { controllable: !!service, state: status?.state ?? "running" },
+      ...publicSettings(stored), tools: ALINK_TOOLS,
+      active: { mcpUrl: new URL("/mcp", active.publicBaseUrl).toString(), roots: status && !status.config ? [] : active.allowedRoots,
+        allowedTools: status && !status.config ? [] : active.liteAllowedTools ?? ALINK_TOOLS,
+        staticTokensEnabled: active.staticTokens?.enabled ?? false },
+      availability: getLocalAgentProviderAvailabilitySnapshot(process.env, stored.subagents, true).map(p => ({ name: p.name, available: p.available })),
+      tokens: store.list() });
+  });
+  app.post("/api/service", async (req, res) => {
+    if (!service) { res.status(409).json({ error: "Service control is unavailable." }); return; }
+    const { action } = z.object({ action: z.enum(["start", "stop", "restart"]) }).strict().parse(req.body);
+    try {
+      await service.change(action);
+      res.json({ state: service.status().state });
+    } catch (error) {
+      res.status(error instanceof AlinkServiceBusy ? 409 : 503).json({
+        error: error instanceof AlinkServiceBusy ? error.message : "Service change failed; inspect local logs and settings.",
+        state: service.status().state,
+      });
+    }
+  });
+  app.post("/api/shutdown", async (_req, res) => {
+    if (!service || !onShutdown) { res.status(409).json({ error: "Host shutdown unavailable." }); return; }
+    shuttingDown = true;
+    try {
+      await service.change("stop");
+      res.once("finish", onShutdown);
+      res.json({ stopped: true });
+    } catch (error) {
+      shuttingDown = false;
+      res.status(error instanceof AlinkServiceBusy ? 409 : 503).json({
+        error: error instanceof AlinkServiceBusy ? error.message : "Safe shutdown failed.",
+      });
+    }
+  });
+  app.put("/api/settings", async (req, res) => {
+    const input = edits.parse(req.body);
+    const stored = read();
+    if (stored.tools.mode !== "lite" || revision(stored) !== input.revision) {
+      res.status(409).json({ error: "Settings changed; reload first." }); return;
+    }
+    if (input.publicBaseUrl) {
+      const url = new URL(input.publicBaseUrl);
+      if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
+        res.status(400).json({ error: "Use an HTTP(S) URL without credentials, query or fragment." }); return;
+      }
+    }
+    const roots: string[] = [];
+    for (const root of input.roots) {
+      if (!isAbsolute(root)) { res.status(400).json({ error: "Use absolute directory paths." }); return; }
+      const canonical = await realpath(root);
+      if (!(await stat(canonical)).isDirectory()) { res.status(400).json({ error: "Each root must be a directory." }); return; }
+      if (!roots.includes(canonical)) roots.push(canonical);
+    }
+    const rootRules = input.rootRules === undefined
+      ? stored.workspaces.liteRootRules
+      : await Promise.all(input.rootRules.map(async rule => {
+        if (!isAbsolute(rule.path)) throw new Error("Absolute directory required.");
+        return { ...rule, path: await realpath(rule.path) };
+      }));
+    if (rootRules) {
+      const ids = rootRules.map(rule => canonicalPathIdentity(rule.path));
+      const rootIds = roots.map(canonicalPathIdentity);
+      if (new Set(ids).size !== ids.length || ids.length !== rootIds.length || ids.some(id => !rootIds.includes(id))) {
+        res.status(400).json({ error: "Directory rules must match the authorized directories exactly." }); return;
+      }
+    }
+    const providers = input.providers.map(p => {
+      const previous = stored.subagents.providers.find(old => old.id === p.id);
+      // Preserve existing owner-only environment and advanced adapter settings.
+      const { envSet, envRemove, ...fields } = p;
+      const envEntries = new Map(Object.entries(previous?.env ?? {}));
+      for (const name of envRemove ?? []) envEntries.delete(name);
+      for (const [name, value] of Object.entries(envSet ?? {})) envEntries.set(name, value);
+      const next = { ...previous, ...fields, env: Object.fromEntries(envEntries) };
+      if (["opencode", "pi"].includes(p.id)) delete next.command;
+      else if (!p.command) delete next.command;
+      if (!p.model) delete next.model;
+      if (!p.effort) delete next.effort;
+      if (!p.writeMode) delete next.writeMode;
+      return next;
+    });
+    if (revision(read()) !== input.revision) { res.status(409).json({ error: "Settings changed; reload first." }); return; }
+    const save = () => setDevspaceConfigValues([
+      { path: ["workspaces", "allowedRoots"], value: roots },
+      ...(rootRules ? [{ path: ["workspaces", "liteRootRules"], value: rootRules }] : []),
+      { path: ["tools", "liteAllowedTools"], value: [...new Set(input.allowedTools)] },
+      { path: ["subagents"], value: { ...stored.subagents, enabled: input.agentsEnabled, providers, maxConcurrentAgents: input.maxConcurrentAgents } },
+      { path: ["staticTokens", "enabled"], value: input.staticTokensEnabled },
+      { path: ["server", "publicBaseUrl"], value: input.publicBaseUrl },
+    ], env);
+    try {
+      if (service) service.stageSettings(save); else save();
+    } catch (error) {
+      if (error instanceof AlinkServiceBusy) { res.status(409).json({ error: error.message }); return; }
+      throw error;
+    }
+    res.json({ saved: true, restartRequired: true, revision: revision(read()) });
+  });
+  app.get("/api/runtime", (_req, res) => {
+    const path = databasePath(config.stateDir);
+    if (!existsSync(path)) { res.json({ available: false }); return; }
+    const db = new Database(path, { readonly: true, fileMustExist: true });
+    try {
+      const count = (table: "execution_claims" | "execution_waiters") =>
+        (db.prepare("select count(*) as n from " + table).get() as { n: number }).n;
+      const agents = db.prepare(`select s.id, s.provider, s.model, s.status, s.updated_at,
+        (select max(u.total_tokens) from agent_usage_snapshots u where u.agent_id=s.id and u.thread_id=s.provider_session_id) as observed_thread_tokens
+        from local_agent_sessions s where substr(s.workspace_id,1,5)='lite_' order by s.updated_at desc limit 30`).all();
+      const operations = db.prepare(`select kind,status,created_at,finished_at from console_operations
+        order by created_at desc limit 30`).all();
+      res.json({ available: true, claims: count("execution_claims"), waiting: count("execution_waiters"),
+        agents, operations, usageNote: "Observed cumulative tokens in current provider thread; null means unknown. Do not sum cumulative observations." });
+    } finally { db.close(); }
+  });
+  app.post("/api/tokens", (req, res) => {
+    const input = z.object({ name: z.string().trim().min(1).max(128), allowedTools: z.array(z.enum(ALINK_TOOLS)).min(1) }).strict().parse(req.body);
+    const allowed = read().tools.liteAllowedTools ?? ALINK_TOOLS;
+    if (input.allowedTools.some(tool => !allowed.includes(tool))) { res.status(400).json({ error: "Token cannot grant disabled tools." }); return; }
+    res.status(201).json(store.create(input));
+  });
+  app.delete("/api/tokens/:id", (req, res) => {
+    res.json({ revoked: store.revoke(req.params.id) });
+  });
+  app.use((error: unknown, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    res.status(400).json({ error: error instanceof z.ZodError ? "Invalid configuration fields." : "Operation failed; check local configuration and paths." });
+  });
+  return { app, close: () => store.close() };
+}
+
+export async function startAlinkAdmin(config: ServerConfig, service?: AlinkService) {
+  const admin = createAlinkAdmin(config, service, () => { setImmediate(() => { void close().catch(console.error); }); });
+  const port = config.liteAdminPort ?? 7677;
+  const listener = admin.app.listen(port, "127.0.0.1");
+  try {
+    await new Promise<void>((resolve, reject) => {
+      listener.once("listening", resolve); listener.once("error", reject);
+    });
+  } catch (error) { admin.close(); throw error; }
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    const closed = new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    listener.closeAllConnections();
+    try { await closed; } finally { admin.close(); }
+  })();
+  return { url: "http://127.0.0.1:" + port, close };
+}

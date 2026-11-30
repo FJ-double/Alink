@@ -1,0 +1,15 @@
+{
+  "product": "Alink",
+  "originCommit": "822b84cff0075211886562e0f80d88c08eae1116",
+  "runtimeSources": 101,
+  "compileOnlyDeclarations": [
+    "codex-projects.d.ts",
+    "local-agent-catalog.d.ts",
+    "local-agent-runtime.d.ts",
+    "skills.d.ts",
+    "workspace-primitives.d.ts",
+    "workspace-store.d.ts",
+    "workspaces.d.ts"
+  ],
+  "publicRelease": false
+}

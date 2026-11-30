@@ -1,0 +1,115 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import test from "node:test";
+import { createAlinkAdmin } from "./alink-admin.js";
+import { loadConfig } from "./config.js";
+import { writeTestDevspaceConfig } from "./test-support/config.test.js";
+import { loadDevspaceFiles } from "./user-config.js";
+import { createServer as netServer } from "node:net";
+import { AlinkService } from "./alink-service.js";
+
+const browser = process.env.ALINK_TEST_CHROMIUM;
+test("Alink real browser edits roots and Agent settings", { skip: !browser, timeout: 60000 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-browser-"));
+  const allowed = join(root, "allowed");
+  await mkdir(allowed);
+  const reservation = netServer().listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const reserved = reservation.address();
+  assert.ok(reserved && typeof reserved !== "string");
+  const mcpPort = reserved.port;
+  await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  const env = writeTestDevspaceConfig(join(root, "config"), {
+    storage: { stateDir: join(root, "state") }, workspaces: { allowedRoots: [] },
+    tools: { mode: "lite" }, server: { port: mcpPort }, staticTokens: { enabled: true }, logging: { level: "silent" },
+  });
+  const config = loadConfig(env);
+  const service = new AlinkService(config, env);
+  await service.change("start");
+  const admin = createAlinkAdmin(config, service);
+  const server = admin.app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const profile = join(root, "browser");
+  const proc = spawn(browser!, ["--headless=new", "--remote-debugging-port=0",
+    "--user-data-dir=" + profile, "--disable-background-networking", "--disable-sync",
+    "--no-first-run", "--no-default-browser-check", "http://127.0.0.1:" + address.port],
+  { stdio: "ignore", windowsHide: true });
+  let socket: WebSocket | undefined;
+  let sequence = 0;
+  const requests = new Map<number, (message: Record<string, any>) => void>();
+  const rpc = (method: string, params: object = {}) => new Promise<any>((resolve, reject) => {
+    const id = ++sequence;
+    const timer = setTimeout(() => { requests.delete(id); reject(new Error("Browser RPC timed out: " + method)); }, 5000);
+    requests.set(id, msg => { clearTimeout(timer); if (msg.error) reject(new Error(JSON.stringify(msg.error))); else resolve(msg.result); });
+    socket!.send(JSON.stringify({ id, method, params }));
+  });
+  t.after(async () => {
+    if (socket?.readyState === WebSocket.OPEN) {
+      try { socket.send(JSON.stringify({ id: ++sequence, method: "Browser.close" })); } catch { /* close below */ }
+      socket.close();
+    }
+    if (proc.exitCode === null && proc.signalCode === null) {
+      await Promise.race([once(proc, "exit").catch(() => undefined), delay(3000)]);
+      if (proc.exitCode === null && proc.signalCode === null) proc.kill();
+    }
+    server.closeAllConnections();
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await service.change("stop");
+    admin.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 200 });
+  });
+  let port = "";
+  for (let i = 0; i < 100 && !port; i++) {
+    port = (await readFile(join(profile, "DevToolsActivePort"), "utf8").catch(() => "")).split(/\r?\n/)[0]!;
+    if (!port) await delay(100);
+  }
+  assert.match(port, /^\d+$/);
+  const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json() as Array<{ type: string; webSocketDebuggerUrl: string }>;
+  const page = targets.find(target => target.type === "page");
+  assert.ok(page);
+  socket = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise<void>((resolve, reject) => { socket!.addEventListener("open", () => resolve(), { once: true }); socket!.addEventListener("error", reject, { once: true }); });
+  socket.addEventListener("message", event => {
+    const msg = JSON.parse(String(event.data));
+    if (typeof msg.id === "number") { const cb = requests.get(msg.id); requests.delete(msg.id); cb?.(msg); }
+  });
+  const evaluate = async (expression: string) => {
+    const result = await rpc("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
+    assert.ok(!result.exceptionDetails, JSON.stringify(result.exceptionDetails));
+    return result.result.value;
+  };
+  const waitFor = async (expression: string) => {
+    for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await delay(100); }
+    throw new Error("Browser condition failed: " + expression);
+  };
+  await waitFor("!!document.getElementById('owner')");
+  await evaluate("document.getElementById('owner').value=" + JSON.stringify(config.oauth.ownerToken) + ";document.getElementById('login').click()");
+  await waitFor("!document.getElementById('panel').hidden");
+  await evaluate("document.getElementById('addRoot').click();document.querySelector('[data-root-path]').value=" + JSON.stringify(allowed));
+  await evaluate("document.querySelector('#roots input[value=write]').checked=true;document.querySelector('#tools input[value=exec_command]').checked=false");
+  await evaluate("document.querySelector('[data-id=codex] details button').click();document.querySelector('[data-id=codex] [data-env-name]').value='BROWSER_FIXTURE';document.querySelector('[data-id=codex] [data-env-value]').value='test-only';document.getElementById('save').click()");
+  await waitFor("!document.getElementById('save').disabled && document.getElementById('pendingState').textContent.includes('等待')");
+  const saved = loadDevspaceFiles(env).config;
+  assert.equal(saved.workspaces.liteRootRules?.[0]?.write, true);
+  assert.equal(saved.workspaces.liteRootRules?.[0]?.shell, false);
+  assert.ok(!saved.tools.liteAllowedTools?.includes("exec_command"));
+  assert.equal(saved.subagents.providers.find(p => p.id === "codex")?.env?.BROWSER_FIXTURE, "test-only");
+  assert.equal(await evaluate("document.querySelector('[data-id=codex] [data-env-value]').value"), "");
+  assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+  await evaluate("window.confirm=()=>true;document.getElementById('serviceRestart').click()");
+  await waitFor("!document.getElementById('serviceRestart').disabled && document.getElementById('pendingState').textContent.includes('已应用')");
+  assert.equal((await fetch("http://127.0.0.1:" + mcpPort + "/healthz")).status, 200);
+  await evaluate("document.getElementById('serviceStop').click()");
+  await waitFor("!document.getElementById('serviceStart').disabled");
+  await assert.rejects(fetch("http://127.0.0.1:" + mcpPort + "/healthz"));
+  await evaluate("document.getElementById('serviceStart').click()");
+  await waitFor("!document.getElementById('serviceStop').disabled");
+  assert.equal((await fetch("http://127.0.0.1:" + mcpPort + "/healthz")).status, 200);
+});

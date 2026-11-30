@@ -1,0 +1,100 @@
+#!/usr/bin/env node
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { cp, mkdir, readFile, writeFile, rm, lstat, realpath } from "node:fs/promises";
+import { join, resolve, dirname, basename, relative, isAbsolute } from "node:path";
+import { homedir } from "node:os";
+import { setTimeout as delay } from "node:timers/promises";
+
+if(process.platform!=="darwin"||process.arch!=="arm64"||process.getuid()===0)throw Error("Run as a regular macOS arm64 user.");
+const source=await realpath(import.meta.dirname);
+const receiptFile="alink-install.json", ownFiles=["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json","install-macos.mjs"];
+const exists=async path=>lstat(path).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;});
+const inside=(parent,child)=>{const rel=relative(parent,child);return rel===""||(rel!==".."&&!rel.startsWith("../")&&!isAbsolute(rel));};
+async function canonicalFuture(path){
+  try{return await realpath(path);}
+  catch(e){if(e.code!=="ENOENT"||dirname(path)===path)throw e;return join(await canonicalFuture(dirname(path)),basename(path));}
+}
+const labelFor=path=>"com.alink.local."+createHash("sha256").update(path).digest("hex").slice(0,20);
+const uid=process.getuid(),domain="gui/"+uid;
+const startup=join(homedir(),"Library","LaunchAgents");
+const xml=s=>s.replaceAll("&","&amp;").replaceAll("<","&lt;").replaceAll(">","&gt;").replaceAll('"',"&quot;");
+const plistFor=r=>`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>Label</key><string>${xml(r.label)}</string>
+<key>ProgramArguments</key><array><string>${xml(r.node)}</string><string>${xml(join(r.destination,"bin","alink.js"))}</string><string>serve</string></array>
+<key>WorkingDirectory</key><string>${xml(r.destination)}</string>
+<key>EnvironmentVariables</key><dict><key>ALINK_HOME</key><string>${xml(r.home)}</string><key>PATH</key><string>${xml(r.path)}</string></dict>
+<key>RunAtLoad</key><true/>
+<key>StandardOutPath</key><string>${xml(join(r.home,"launch-agent.log"))}</string>
+<key>StandardErrorPath</key><string>${xml(join(r.home,"launch-agent-error.log"))}</string>
+</dict></plist>
+`;
+const launch=(...args)=>spawnSync("/bin/launchctl",args,{encoding:"utf8",timeout:10000});
+const mustLaunch=(...args)=>{const r=launch(...args);if(r.status!==0)throw Error("launchctl "+args[0]+" failed: "+(r.stderr||r.error?.message||r.status));return r.stdout;};
+const inspect=r=>{const result=launch("print",domain+"/"+r.label);if(result.status===0)return {loaded:true,pid:Number(/^\s*pid = (\d+)\s*$/m.exec(result.stdout)?.[1]??0)};if(!/could not find service|could not find specified service/i.test(result.stderr??""))throw Error("Cannot establish LaunchAgent state: "+(result.stderr||result.error?.message||result.status));return {loaded:false,pid:0};};
+const cli=(r,command)=>execFileSync(r.node,[join(r.destination,"bin","alink.js"),command],{cwd:r.destination,env:{...process.env,ALINK_HOME:r.home},stdio:"inherit",timeout:30000});
+async function receipt(){
+  const r=JSON.parse(await readFile(join(source,receiptFile),"utf8"));
+  if(r.product!=="Alink"||r.schema!==1||r.destination!==source||r.label!==labelFor(source)||!isAbsolute(r.home)||!isAbsolute(r.node)||inside(source,r.home)||inside(r.home,source))throw Error("Installation identity mismatch.");
+  return r;
+}
+async function verifyPlist(r){
+  const path=join(startup,r.label+".plist");
+  if(await exists(path)){
+    const info=await lstat(path);
+    if(!info.isFile()||info.uid!==uid||await readFile(path,"utf8")!==plistFor(r))throw Error("LaunchAgent identity mismatch.");
+  }
+  return path;
+}
+async function disable(r){
+  const path=await verifyPlist(r);
+  const state=inspect(r);
+  if(state.loaded){
+    if(!await exists(path))throw Error("Loaded job has no matching installation plist.");
+    if(state.pid){
+      cli(r,"shutdown");
+      for(let i=0;i<100&&inspect(r).pid;i++)await delay(100);
+      if(inspect(r).pid)throw Error("Alink still running; not unloading.");
+    }
+    mustLaunch("bootout",domain+"/"+r.label);
+  }
+  if(await exists(path))await rm(path);
+}
+const [action="help",...args]=process.argv.slice(2);
+if(action==="install"){
+  if(await exists(join(source,receiptFile)))throw Error("Run install from the extracted archive, not an installed instance.");
+  const options={destination:join(homedir(),"Library","Application Support","Alink","app"),home:join(homedir(),".alink"),offline:false};
+  while(args.length){const flag=args.shift();if(flag==="--offline")options.offline=true;else if(flag==="--destination"||flag==="--data"){const value=args.shift();if(!value)throw Error("Missing option value.");options[flag==="--destination"?"destination":"home"]=resolve(value);}else throw Error("Unknown install option: "+flag);}
+  const destination=await canonicalFuture(resolve(options.destination)),home=await canonicalFuture(resolve(options.home));
+  if(inside(destination,home)||inside(home,destination)||inside(source,destination)||inside(destination,source)||await exists(destination))throw Error("Use a new installation directory separate from the archive and data.");
+  await mkdir(dirname(destination),{recursive:true});
+  await mkdir(destination);
+  const canonical=await realpath(destination);
+  const r={product:"Alink",schema:1,destination:canonical,home,node:await realpath(process.execPath),path:process.env.PATH??"/usr/bin:/bin:/usr/sbin:/sbin",label:labelFor(canonical)};
+  for(const file of ownFiles)await cp(join(source,file),join(canonical,file),{recursive:true});
+  execFileSync("pnpm",["install","--prod","--frozen-lockfile",...(options.offline?["--offline"]:[])],{cwd:canonical,stdio:"inherit"});
+  cli(r,"init");
+  await writeFile(join(canonical,receiptFile),JSON.stringify(r,null,2)+"\n",{flag:"wx",mode:0o600});
+  console.log("Installed: "+canonical+"\nData: "+home+"\nRun the installed install-macos.mjs enable-autostart to register the user LaunchAgent.");
+}else if(action==="enable-autostart"){
+  const r=await receipt(),path=await verifyPlist(r);
+  if(inspect(r).loaded)throw Error("Alink LaunchAgent is already loaded.");
+  await mkdir(startup,{recursive:true});
+  if(!await exists(path))await writeFile(path,plistFor(r),{flag:"wx",mode:0o600});
+  mustLaunch("bootstrap",domain,path);
+  console.log("Alink LaunchAgent registered: "+r.label);
+}else if(action==="disable-autostart"){await disable(await receipt());console.log("Alink LaunchAgent removed.");}
+else if(action==="uninstall"){
+  const r=await receipt();
+  await disable(r);
+  // Refuse removal if a manually launched instance still references this app.
+  const ps=execFileSync("/bin/ps",["-axo","pid=,command="],{encoding:"utf8"});
+  if(ps.split("\n").some(line=>line.includes(join(r.destination,"bin","alink.js"))&&/\bserve\s*$/.test(line)))throw Error("A manually started Alink is still running; use its safe shutdown first.");
+  // Remove only the exact receipt-verified app; leave the independent data.
+  await rm(r.destination,{recursive:true});
+  console.log("Alink removed; data retained: "+r.home);
+}else if(action==="owner-token"||action==="shutdown"){cli(await receipt(),action);}
+else if(action==="help"){console.log("node install-macos.mjs install [--destination PATH] [--data PATH] [--offline]\nFrom the installed app: enable-autostart | disable-autostart | owner-token | shutdown | uninstall");}
+else throw Error("Unknown command: "+action);
