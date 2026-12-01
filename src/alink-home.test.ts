@@ -30,9 +30,9 @@ test("Alink has independent state, credentials, defaults and daemon endpoint", a
   assert.deepEqual(config.liteRootRules, []);
   assert.equal(config.subagents.enabled, false);
   assert.notEqual(config.oauth.ownerToken, env.DEVSPACE_OAUTH_OWNER_TOKEN);
-  assert.equal(config.stateDir, join(await realpath(home), "state"));
   const database = openDatabase(config.stateDir);
   try {
+    assert.equal(await realpath(config.stateDir), await realpath(join(home, "state")));
     assert.deepEqual(database.sqlite.prepare("select version, name from devspace_schema_migrations order by version").all(),
       [...getDatabaseMigrationPlan()].sort((left, right) => left.version - right.version));
   } finally {
