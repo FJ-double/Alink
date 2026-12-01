@@ -1,6 +1,10 @@
 # Changelog
 
-## 0.1.1-dev.1 (unreleased)
+## 0.1.1-dev.2
+
+- Read the installed version from matching package and build metadata when the original `0.1.0-dev.1` installer omitted it from the receipt.
+
+## 0.1.1-dev.1
 
 - Limit development candidates to Windows x64 and macOS ARM64.
 - Require exact macOS terminal execution identity. Recover a command before dispatch when the ledger proves that it never started, and retain claims when cancellation or termination cannot be verified.

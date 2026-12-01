@@ -17,7 +17,7 @@ import { databasePath, openDatabase } from "./db/client.js";
 import { acquireAlinkLifecycleLock } from "./alink-lifecycle-lock.js";
 import { LocalAgentDaemonLock, localAgentDaemonPaths } from "./local-agent-daemon-lifecycle.js";
 import { ExecutionCoordinator } from "./execution-coordinator.js";
-import { activateAlinkInstallation, applyAlinkUpdate, assertAlinkInstallationSettled, installVerifiedAlinkRelease, recoverAlinkInstallation,
+import { activateAlinkInstallation, applyAlinkUpdate, assertAlinkInstallationSettled, installVerifiedAlinkRelease, readInstalledAlinkVersion, recoverAlinkInstallation,
   stageAlinkInstallation, stageVerifiedAlinkRelease } from "./alink-update-activation.js";
 import { alinkEnvironment, initAlink } from "./alink-home.js";
 import { loadDevspaceFiles, writeDevspaceConfig } from "./user-config.js";
@@ -209,7 +209,7 @@ test("Alink update preparation backs up committed SQLite state and identifies ro
   } finally { database.close(); }
 });
 
-async function activationFixture(t: TestContext) {
+async function activationFixture(t: TestContext, previousVersion = "0.1.1-dev.1") {
   const root = await realpath(await mkdtemp(join(tmpdir(), "alink-activation-")));
   const started: ChildProcess[] = [];
   t.after(async () => {
@@ -225,7 +225,7 @@ async function activationFixture(t: TestContext) {
   const workspace = await mkdtemp(join(root, ".alink-update-"));
   const candidate = join(workspace, "candidate"), previous = join(workspace, "previous");
   const windows = process.platform === "win32";
-  const version = "0.1.2", previousVersion = "0.1.1-dev.1";
+  const version = "0.1.2";
   const installedPlan = getDatabaseMigrationPlan();
   const nextMigration = { version: installedPlan.at(-1)!.version + 1, name: "activation-fixture" };
   const writeInstallation = async (directory: string, release: string) => {
@@ -434,13 +434,20 @@ test("Alink installation activation refuses busy state and restores the previous
   assert.deepEqual(f.readDatabase(), { value: "post-update work", migrations: [...f.installedPlan, f.nextMigration] });
 });
 
-test("Alink holds the management port when switching an installation without the host lease", async t => {
-  const f = await activationFixture(t);
+test("Alink accepts a first-release receipt and holds its management port through the update", async t => {
+  const f = await activationFixture(t, "0.1.0-dev.1");
   const app = process.platform === "win32" ? join(f.destination, "app") : f.destination;
   const path = join(app, "build-info.json");
   const legacyBuild = JSON.parse(await readFile(path, "utf8"));
   delete legacyBuild.stateMigrations;
   await writeFile(path, JSON.stringify(legacyBuild));
+  const receiptPath = join(f.destination, "alink-install.json");
+  const receipt = JSON.parse(await readFile(receiptPath, "utf8"));
+  await writeFile(receiptPath, JSON.stringify({ ...receipt, version: "0.1.1-dev.1" }));
+  await assert.rejects(readInstalledAlinkVersion(f), /receipt, version or platform/);
+  delete receipt.version;
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  assert.equal(await readInstalledAlinkVersion(f), f.previousVersion);
 
   const legacy = createServer();
   t.after(() => { if (legacy.listening) legacy.close(); });
@@ -466,6 +473,7 @@ test("Alink holds the management port when switching an installation without the
   legacy.listen(address.port, "127.0.0.1");
   await once(legacy, "listening");
   assert.equal(await f.readVersion(f.destination), f.version);
+  assert.deepEqual(JSON.parse(await readFile(join(f.previous, "alink-install.json"), "utf8")), receipt);
 });
 
 test("Alink rehearses the candidate database migration before touching the installed version", async t => {

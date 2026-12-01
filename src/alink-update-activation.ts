@@ -27,7 +27,7 @@ const execute = promisify(execFile);
 const fileIdentity = z.string().regex(/^\d+:[1-9]\d*$/);
 const installedBuildInfo = alinkUpdateBuildInfo.omit({ stateMigrations: true });
 const installReceipt = z.object({
-  product: z.literal("Alink"), schema: z.literal(1), version: z.string(), destination: z.string(),
+  product: z.literal("Alink"), schema: z.literal(1), version: z.string().optional(), destination: z.string(),
   home: z.string().optional(), label: z.string().optional(), node: z.string().optional(), path: z.string().optional(),
   dataDirectory: z.string().optional(), startupShortcut: z.string().nullable().optional(),
 });
@@ -113,8 +113,10 @@ async function readInstallation(directory: string, destination: string, dataHome
   const windows = process.platform === "win32";
   const receipt = installReceipt.parse(await readJson(join(directory, "alink-install.json")));
   const home = windows ? receipt.dataDirectory : receipt.home;
+  // The first public installers did not include the version in the receipt.
+  const legacyWithoutVersion = receipt.version === undefined && version === "0.1.0-dev.1";
   if (!isAbsolute(receipt.destination) || !samePath(receipt.destination, destination) ||
-    !home || !isAbsolute(home) || !samePath(home, dataHome) || receipt.version !== version ||
+    !home || !isAbsolute(home) || !samePath(home, dataHome) || (!legacyWithoutVersion && receipt.version !== version) ||
     (windows ? receipt.startupShortcut === undefined || (receipt.startupShortcut !== null && !isAbsolute(receipt.startupShortcut))
       : !receipt.label || !receipt.node || !isAbsolute(receipt.node) || !receipt.path)) {
     throw new Error("Alink installation receipt, version or platform does not match the target.");
@@ -134,7 +136,7 @@ async function readInstallation(directory: string, destination: string, dataHome
   for (const path of paths) {
     if (!(await inspect(path))?.isFile()) throw new Error("An Alink installed launcher or runtime file is missing.");
   }
-  return { receipt, rawBuild, app };
+  return { receipt: { ...receipt, version }, rawBuild, app };
 }
 
 async function installationPaths(options: { stateDir: string; destination: string }) {
