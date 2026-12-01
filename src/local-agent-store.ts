@@ -5,6 +5,7 @@ import { openDatabase, databasePath, type DatabaseHandle } from "./db/client.js"
 import { AgentConflictError, AgentStoreError, isProgrammerDefect } from "./local-agent-errors.js";
 import { recordAgentUsage, readAgentUsage, type AgentUsageObservation } from "./agent-usage.js";
 import { decodeAgentProgress, type AgentActivity, type AgentProgress } from "./agent-progress.js";
+import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
 
 export type LocalAgentStatus = "starting" | "queued" | "running" | "idle" | "error" | "stopped";
 export type LocalAgentTurnStatus = "running" | "completed" | "failed" | "stopped";
@@ -29,6 +30,7 @@ export interface LocalAgentRecord {
   model?: string;
   effort?: string;
   providerSessionId?: string;
+  providerSessionWriteMode?: LocalAgentWriteMode;
   status: LocalAgentStatus;
   latestResponse?: string;
   error?: string;
@@ -107,6 +109,7 @@ interface LocalAgentRow {
   model: string | null;
   effort: string | null;
   provider_session_id: string | null;
+  provider_session_write_mode: LocalAgentWriteMode | null;
   status: string;
   latest_response: string | null;
   error: string | null;
@@ -465,6 +468,7 @@ export class LocalAgentStore {
           model = ?,
           effort = ?,
           provider_session_id = ?,
+          provider_session_write_mode = ?,
           status = ?,
           latest_response = ?,
           error = ?,
@@ -490,6 +494,7 @@ export class LocalAgentStore {
         updated.model ?? null,
         updated.effort ?? null,
         updated.providerSessionId ?? null,
+        updated.providerSessionWriteMode ?? null,
         updated.status,
         updated.latestResponse ?? null,
         updated.error ?? null,
@@ -710,6 +715,7 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     model: row.model ?? undefined,
     effort: row.effort ?? undefined,
     providerSessionId: row.provider_session_id ?? undefined,
+    providerSessionWriteMode: row.provider_session_write_mode ?? undefined,
     status: readStatus(row.status),
     latestResponse: row.latest_response ?? undefined,
     error: row.error ?? undefined,

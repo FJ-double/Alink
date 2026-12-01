@@ -24,12 +24,15 @@ try {
   checked(ps(installer,["-Destination",dest,"-DataDirectory",home,"-AutoStart"]));
   receipt=JSON.parse((await readFile(join(dest,"alink-install.json"),"utf8")).replace(/^\uFEFF/,""));
   assert.equal(receipt.product,"Alink");
+  const manifest=JSON.parse(await readFile(join(dest,"app","package.json"),"utf8"));
+  assert.equal(receipt.version,manifest.version);
   assert.equal(receipt.dataDirectory,home);
   assert.ok(await exists(receipt.startupShortcut));
   assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
   const childEnv={...env,ALINK_HOME:home};
   assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
+  assert.equal(execFileSync(node,[cli,"version"],{encoding:"utf8",env:childEnv}).trim(),manifest.version);
   const owner=checked(ps(join(dest,"alink.ps1"),["owner-token"])).trim();
   assert.ok(owner.length>=32);
   const [a,b]=await Promise.all([reserve(),reserve()]);

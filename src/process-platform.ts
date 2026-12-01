@@ -44,23 +44,22 @@ export function executionContract(_tty = false, jobSafe = process.platform === "
 export type ExecutionContract = ReturnType<typeof executionContract>;
 export interface KillableProcess { pid?: number; exitCode?: number | null; signalCode?: NodeJS.Signals | string | null; kill(signal?: NodeJS.Signals): boolean }
 interface ProcessTreeRuntime { platform: NodeJS.Platform; killGroup(pid: number, signal: NodeJS.Signals): void; killWindowsTree(pid: number): boolean }
-export function terminateProcessTree(child: KillableProcess, signal: NodeJS.Signals, detached: boolean, runtime?: ProcessTreeRuntime): void {
+export function terminateProcessTree(child: KillableProcess, signal: NodeJS.Signals, detached: boolean, runtime?: ProcessTreeRuntime): boolean {
   if (child.pid && (child.exitCode ?? null) === null && (child.signalCode ?? null) === null) {
     if ((runtime?.platform ?? process.platform) !== "win32") {
       if (detached) {
         try {
           if (runtime) runtime.killGroup(child.pid, signal);
           else process.kill(-child.pid, signal);
-          return;
+          return true;
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === "ESRCH") return;
+          if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
         }
       }
-      child.kill(signal);
-      return;
+      return child.kill(signal);
     }
     const killed = runtime ? runtime.killWindowsTree(child.pid) : spawnSync("taskkill.exe", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).status === 0;
-    if (killed) return;
+    if (killed) return true;
   }
-  child.kill(signal);
+  return child.kill(signal);
 }

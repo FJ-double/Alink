@@ -12,6 +12,7 @@ import {
 } from "./provider-turn-runner.js";
 import type { LocalAgentRunCallbacks, LocalAgentRunInput, LocalAgentRuntimeContext } from "./local-agent-runtime.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
+import { AgentProviderExecutionError, agentErrorFromPayload, isAgentProviderError, type AgentProviderError } from "./local-agent-errors.js";
 import { WorkLedger } from "./work-ledger.js";
 
 export type ProviderTurnStarter = (input: IsolatedProviderStart) =>
@@ -33,6 +34,19 @@ export interface ProviderManagedTurn {
 export interface ProviderManagedCompletion {
   executionId: string;
   completion: IsolatedProviderResult;
+}
+
+/** Decode only provider errors from the child receipt. The managed turn has
+ * already been dispatched, so a receipt must not make it eligible for replay. */
+export function isolatedProviderError(context: Pick<LocalAgentRuntimeContext, "provider" | "agentId">,
+  error: IsolatedProviderResult["error"]): AgentProviderError {
+  const fields = { provider: context.provider, agentId: context.agentId, operation: "isolated_turn", retryable: false };
+  if (typeof error?.code === "string" && typeof error.message === "string" && error.message.trim()) {
+    const decoded = agentErrorFromPayload({ ...fields, code: error.code, message: error.message });
+    if (isAgentProviderError(decoded)) return decoded;
+  }
+  return new AgentProviderExecutionError({ ...fields, code: "PROVIDER_EXECUTION_ERROR",
+    message: "Isolated Provider failed after Job cleanup." });
 }
 
 export interface AtomicProviderAdmission {

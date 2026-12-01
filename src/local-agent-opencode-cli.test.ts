@@ -31,8 +31,8 @@ test("OpenCode effective permissions fail closed",()=>{
 
 test("OpenCode model preflight requires a connected provider and preserves slash-containing model IDs",()=>{
   const config={model:"offline/model"},catalog={connected:["fixture"],all:[{id:"fixture",models:{"nested/model":{}}}]};
-  assert.throws(()=>connectedOpenCodeModel(undefined,config,catalog),/not available/);
-  assert.throws(()=>connectedOpenCodeModel("fixture/missing",config,catalog),/not available/);
+  assert.throws(()=>connectedOpenCodeModel(undefined,config,catalog),/provider is not connected/);
+  assert.throws(()=>connectedOpenCodeModel("fixture/missing",config,catalog),/missing from the connected provider's model catalog/);
   assert.deepEqual(connectedOpenCodeModel("fixture/nested/model",config,catalog),{providerID:"fixture",modelID:"nested/model"});
 });
 
@@ -51,7 +51,7 @@ const session={id:"ses_fixture",directory:process.cwd()};
 const auth="Basic "+Buffer.from("opencode:"+process.env.OPENCODE_SERVER_PASSWORD).toString("base64");
 const messages=()=>fs.existsSync(file)?JSON.parse(fs.readFileSync(file,"utf8")):[];
 let pendingAbort;
-http.createServer(async(req,res)=>{
+const server=http.createServer(async(req,res)=>{
  const send=(code,data)=>{res.writeHead(code,{"Content-Type":"application/json"});res.end(JSON.stringify(data))};
  if(req.headers.authorization!==auth)return send(401,{});
  const url=new URL(req.url,"http://localhost"), p=url.pathname;
@@ -72,6 +72,14 @@ http.createServer(async(req,res)=>{
   let raw="";for await(const c of req)raw+=c;const b=JSON.parse(raw);
   if(b.agent!=="alink_managed"||b.model?.providerID!=="fixture"||b.model?.modelID!=="nested/model")return send(400,{});
   const reply={info:{id:"m"+all.length,role:"assistant",sessionID:session.id,tokens:{input:80,output:15,reasoning:5,cache:{read:15,write:5},total:120}},parts:[{type:"text",text:"reply:"+b.parts[0].text}]};
+  if(b.parts[0].text==="authentication-error"){
+   reply.info.error={name:"ProviderAuthError",data:{message:"fixtureSecret-auth"}};return send(200,reply);
+  }
+  if(b.parts[0].text==="upstream-timeout"){
+   reply.info.error={name:"APIError",data:{metadata:{code:"HeaderTimeoutError"},responseBody:"fixtureSecret-timeout"}};return send(200,reply);
+  }
+  if(b.parts[0].text==="local-http-error")return send(502,{name:"fixtureSecret",data:"fixtureSecret-body"});
+  if(b.parts[0].text==="invalid-json"){res.writeHead(200);res.end("fixtureSecret-invalid");return;}
   if(b.parts[0].text==="hold"){
    pendingAbort=()=>{reply.info.error={name:"MessageAbortedError"};all.push(reply);fs.writeFileSync(file,JSON.stringify(all));send(200,reply)};
    return;
@@ -79,11 +87,20 @@ http.createServer(async(req,res)=>{
   all.push(reply);fs.writeFileSync(file,JSON.stringify(all));return send(200,reply);
  }
  send(404,{});
-}).listen(0,"127.0.0.1",function(){console.log("opencode server listening on http://127.0.0.1:"+this.address().port)});
+});
+const ports=process.env.ALINK_FIXTURE_BLOCKED_PORT?[6000,6667,10080]:[0];
+server.on("error",error=>{
+ if(error.code!=="EADDRINUSE"||!ports.length)throw error;
+ server.listen(ports.shift(),"127.0.0.1");
+});
+server.on("listening",()=>console.log("opencode server listening on http://127.0.0.1:"+server.address().port));
+server.listen(ports.shift(),"127.0.0.1");
 `);
   const command=join(root,process.platform==="win32"?"fake-opencode.cmd":"fake-opencode");
   await writeFile(command,process.platform==="win32"?`@"${process.execPath}" "${script}" %*\r\n`:`#!/bin/sh\nexec "${process.execPath}" "${script}" "$@"\n`,{mode:0o755});
-  const driver=new OpencodeCliDriver({...process.env,OPENCODE_COMMAND:command},state);
+  // All fixture ports here are denied by Fetch, but valid for a direct
+  // connection to the OpenCode process listening on loopback.
+  const driver=new OpencodeCliDriver({...process.env,OPENCODE_COMMAND:command,ALINK_FIXTURE_BLOCKED_PORT:"1"},state);
   const context={agentId:"agent-fixture",provider:"opencode" as const,workspaceRoot:workspace,writeMode:"read_only" as const};
   const firstRuntime=await driver.createRuntime(context);assert.ok(firstRuntime.isOk());
   const usage:AgentUsageObservation[]=[];let id="";
@@ -100,8 +117,26 @@ http.createServer(async(req,res)=>{
   let requested=false;
   const missing=await secondRuntime.value.run({...input,model:"offline/model"},{onRequest:()=>{requested=true}});
   assert.ok(missing.isErr());assert.equal(requested,false);
+  assert.match(missing.error.message,/provider is not connected/);
+  const unlisted=await secondRuntime.value.run({...input,model:"fixture/missing"},{onRequest:()=>{requested=true}});
+  assert.ok(unlisted.isErr());assert.equal(requested,false);
+  assert.match(unlisted.error.message,/missing from the connected provider's model catalog/);
   const invalid=await secondRuntime.value.run({...input,providerSessionId:"ses_missing"},{onRequest:()=>{requested=true}});
   assert.ok(invalid.isErr());assert.equal(requested,false);
+  const failures = [
+    { prompt: "authentication-error", message: /model provider could not authenticate/, code: "PROVIDER_EXECUTION_ERROR" },
+    { prompt: "upstream-timeout", message: /model provider timed out/, code: "PROVIDER_EXECUTION_ERROR" },
+    { prompt: "local-http-error", message: /local OpenCode message API returned HTTP 502/, code: "PROVIDER_EXECUTION_ERROR" },
+    { prompt: "invalid-json", message: /local OpenCode message response contained invalid JSON/, code: "PROVIDER_PROTOCOL_ERROR" },
+  ];
+  for (const { prompt, message, code } of failures) {
+    const failure = await secondRuntime.value.run({ ...input, prompt, providerSessionId: id });
+    assert.ok(failure.isErr());
+    assert.match(failure.error.message, message);
+    assert.equal(failure.error.code, code);
+    assert.equal(failure.error.retryable, false);
+    assert.doesNotMatch(JSON.stringify(failure.error), /fixtureSecret/);
+  }
   let control:LocalAgentTurnControl|undefined;
   const hold=secondRuntime.value.run({...input,prompt:"hold",providerSessionId:id},{onControlReady:c=>{control=c;}});
   for(let i=0;!control&&i<100;i++)await delay(50);
@@ -114,7 +149,9 @@ http.createServer(async(req,res)=>{
     try{await control.interrupt();accepted=true;}catch{await delay(50);}
   }
   assert.equal(accepted,true);
-  assert.ok((await hold).isErr());
+  const cancelled = await hold;
+  assert.ok(cancelled.isErr());
+  assert.equal(cancelled.error.code, "PROVIDER_CANCELLED");
   await secondRuntime.value.close();
   const stateDir=join(root,"mcp-state");
   const config={stateDir,allowedRoots:[workspace],toolMode:"lite",subagents:{enabled:true,instructions:"on-demand",providers:[{id:"opencode",enabled:true,writeMode:"read_only"}]}} as ServerConfig;

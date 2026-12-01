@@ -13,6 +13,7 @@ import { loadDevspaceFiles } from "./user-config.js";
 import { createAlinkAdmin } from "./alink-admin.js";
 import { createAlinkServer as createServer } from "./alink-server.js";
 import { ALINK_ADMIN_HTML } from "./alink-admin-page.js";
+import { DEVSPACE_VERSION } from "./version.js";
 
 test("Alink GUI script parses", () => {
   const script = ALINK_ADMIN_HTML.match(/<script>([\s\S]*?)<\/script>/)?.[1];
@@ -69,6 +70,10 @@ test("Alink local administration saves settings and issues scoped credentials wi
   assert.ok(!raw.includes(config.oauth.ownerToken));
   const data = JSON.parse(raw);
   assert.equal(data.restartRequired, false);
+  assert.equal(data.system.version, DEVSPACE_VERSION);
+  assert.equal(data.system.platform, process.platform);
+  assert.equal(data.system.arch, process.arch);
+  assert.equal(data.system.adminListener.port, address.port);
   const input = { revision: data.revision, roots: [cwd], rootRules: [
     { path: cwd, read: true, write: false, delete: false, shell: false, agent: false },
   ], allowedTools: ["read", "list_roots"],

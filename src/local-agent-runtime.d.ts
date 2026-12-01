@@ -9,6 +9,7 @@ export interface LocalAgentRunInput {
     prompt: string;
     workspaceRoot: string;
     providerSessionId?: string;
+    providerSessionWriteMode?: LocalAgentWriteMode;
     writeMode?: LocalAgentWriteMode;
     model?: string;
     effort?: string;

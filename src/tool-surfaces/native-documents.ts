@@ -110,6 +110,7 @@ export function registerNativeDocumentTools({ server, config, workspaces, proces
             throw new Error("Document path identity changed.");
         }
         // The claim belongs to the full background execution, not to this short HTTP wait.
+        if (manager.managesWorkspaceClaims) return documents.execute(path, args, { signal, onStage });
         return edit ? processSessions.mutate(current.root, () => documents.execute(path, args, { signal, onStage }))
           : processSessions.readWorkspace(current.root, () => documents.execute(path, args, { signal, onStage }));
       });

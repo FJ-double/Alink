@@ -34,6 +34,10 @@ export class DocumentExecutorError extends Error {
   constructor(readonly code: string, message: string, options?: ErrorOptions) { super(message, options); this.name = "DocumentExecutorError"; }
 }
 
+export class DocumentCanceledBeforeCommitError extends Error {
+  constructor() { super("Document operation canceled before commit."); this.name = "AbortError"; }
+}
+
 interface WorkerHandle { worker: Worker; exited: Promise<void>; expectedStop: boolean }
 interface WorkerSlot {
   id: number;
@@ -68,7 +72,7 @@ function integer(value: number | undefined, fallback: number, minimum: number, m
   if (!Number.isInteger(result) || result < minimum || result > maximum) throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
   return result;
 }
-function canceledError(): Error { const error = new Error("Document operation canceled before commit."); error.name = "AbortError"; return error; }
+function canceledError(): Error { return new DocumentCanceledBeforeCommitError(); }
 function timeoutError(): Error { const error = new Error("Document operation timed out before commit."); error.name = "TimeoutError"; return error; }
 function closedError(): Error { return new DocumentExecutorError("DOCUMENT_EXECUTOR_CLOSED", "Document executor is closed."); }
 function workerError(cause?: unknown): Error { return new DocumentExecutorError("DOCUMENT_WORKER_FAILED", "Document worker exited unexpectedly; no write performed.", { cause }); }

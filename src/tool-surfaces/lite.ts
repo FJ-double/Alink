@@ -24,6 +24,7 @@ function commandReply(snapshot: ProcessSnapshot) {
     output: page.text, output_truncated: snapshot.outputTruncated || page.nextOffset !== null,
     running: snapshot.running, phase: snapshot.phase, session_id: snapshot.sessionId,
     execution_id: snapshot.executionId, exit_code: snapshot.exitCode, signal: snapshot.signal,
+    claim_id: snapshot.claimId, resource_state: snapshot.resourceState,
     wall_time_ms: snapshot.wallTimeMs, terminal_replay: snapshot.terminalReplay,
     execution: snapshot.execution,
   }, true);
@@ -204,7 +205,7 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       sessionId: session_id, executionId: execution_id, chars, yieldTimeMs: yield_time_ms, maxOutputTokens: 3000 }));
   });
   server.registerTool("terminal_sessions", {
-    description: "List or cancel your terminal sessions, or inspect a recorded command by its original request_key. A recorded result is not a new execution.",
+    description: "List or cancel your terminal sessions, or inspect a recorded command by its original request_key and see whether its claim is active or quarantined.",
     inputSchema: { cwd: z.string(), action: z.enum(["list", "terminate", "status"]),
       session_id: sessionId.optional(), execution_id: z.string().optional(), request_key: requestKey.optional() },
     annotations: { readOnlyHint: false, destructiveHint: true },
@@ -226,16 +227,26 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
         .get(run.id, "command:" + request_key) as { id: string; status: string; created_at: string; finished_at: string | null } | undefined;
       const execution = ledger.db.prepare("select id,phase,outcome,resource_state from managed_executions where idempotency_scope=? and request_key=?")
         .get("command:" + run.id, request_key);
-      return jsonReply({ status: operation?.status ?? "not_recorded", operation, execution });
+      const posixClaim = operation && process.platform === "darwin" && !execution
+        ? ledger.db.prepare("select claim_id from alink_posix_command_claims where operation_id=?")
+          .get(operation.id) as { claim_id: string } | undefined
+        : undefined;
+      const recovery = posixClaim
+        ? processSessions.recoverTasks(s.directory, "inspect", posixClaim.claim_id, null).items[0]
+        : undefined;
+      return jsonReply({ status: operation?.status ?? "not_recorded", operation, execution, recovery });
     } finally { ledger.close(); }
   });
   server.registerTool("recover_tasks", {
-    description: "Inspect command locks for an authorized cwd, or request proof-gated recovery of a specific interrupted claim. Never forcibly unlock a running command.",
+    description: "Inspect command and supported Agent locks for an authorized cwd, or request proof-gated recovery of a specific interrupted claim.",
     inputSchema: { cwd: z.string(), action: z.enum(["inspect", "recover"]), claim_id: z.string().regex(commandClaimIdPattern).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   }, async ({ cwd, action, claim_id }, extra) => {
     const s = await scope(cwd, extra);
     if (action === "recover" && !claim_id) throw new Error("claim_id required for recover.");
-    return jsonReply(processSessions.recoverTasks(s.directory, action, claim_id));
+    const agentScope = process.platform === "darwin"
+      ? await authorizeLitePath(config, cwd, cwd, "agent").then(directory => directory === s.directory ? s.workspaceId : null, () => null)
+      : null;
+    return jsonReply(processSessions.recoverTasks(s.directory, action, claim_id, agentScope));
   });
 }

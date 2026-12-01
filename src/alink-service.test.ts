@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
 import { createServer as netServer } from "node:net";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -11,6 +11,7 @@ import { writeTestDevspaceConfig } from "./test-support/config.test.js";
 import { StaticTokenStore } from "./static-token-store.js";
 import { AlinkService } from "./alink-service.js";
 import { createAlinkAdmin } from "./alink-admin.js";
+import { localAgentDaemonPaths } from "./local-agent-daemon-lifecycle.js";
 
 test("Alink administration stays available during idle service stop/start/restart and refuses active work", { timeout: 60000 }, async t => {
   const root = await mkdtemp(join(tmpdir(), "alink-service-"));
@@ -71,13 +72,24 @@ test("Alink administration stays available during idle service stop/start/restar
     admin.close(); store.close();
     await rm(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
-  assert.equal((await api("service", { action: "start" })).status, 200);
+  if (process.platform === "darwin") {
+    const { lockPath } = localAgentDaemonPaths(config.stateDir);
+    await writeFile(lockPath, `${process.pid}\n`);
+    assert.equal((await api("service", { action: "start" })).status, 409);
+    await writeFile(lockPath, `${process.pid}\nsqlite-v1\n`);
+    assert.equal((await api("service", { action: "start" })).status, 200);
+    await assert.rejects(readFile(lockPath), { code: "ENOENT" });
+  } else {
+    assert.equal((await api("service", { action: "start" })).status, 200);
+  }
   assert.equal((await fetch(publicBase + "/healthz")).status, 200);
-  const command = process.platform === "win32" ? 'powershell.exe -NoProfile -Command "Start-Sleep -Seconds 10"' : "sleep 10";
+  const command = process.platform === "win32" ? 'powershell.exe -NoProfile -Command "Start-Sleep -Seconds 10"' : "sleep 3";
   session = await decode(await mcp("exec_command", { cmd: command, request_key: "busy", yield_time_ms: 100 }));
   assert.ok(session?.running);
   assert.throws(() => service.stageSettings(() => { throw new Error("Unexpected save"); }), /active tasks/);
   const settings = await (await api("settings")).json();
+  assert.equal(settings.system.mcpListener.port, port);
+  assert.ok(settings.system.uptimeSeconds >= 0);
   const update = { revision: settings.revision, roots: settings.roots, rootRules: settings.rootRules,
     allowedTools: ["read"], agentsEnabled: settings.agentsEnabled,
     providers: settings.providers.map(({ envKeys, ...provider }: { envKeys: string[] }) => provider),
@@ -86,7 +98,9 @@ test("Alink administration stays available during idle service stop/start/restar
   assert.equal((await api("settings", update, "PUT")).status, 409);
   assert.equal((await api("service", { action: "stop" })).status, 409);
   assert.equal((await api("service", { action: "restart" })).status, 409);
-  await decode(await mcp("terminal_sessions", { action: "terminate", session_id: session.session_id, execution_id: session.execution_id }));
+  if (process.platform === "win32") {
+    await decode(await mcp("terminal_sessions", { action: "terminate", session_id: session.session_id, execution_id: session.execution_id }));
+  }
   for (let i = 0; session.running && i < 20; i++) {
     session = await decode(await mcp("write_stdin", { session_id: session.session_id, execution_id: session.execution_id, chars: "", yield_time_ms: 1000 }));
   }
@@ -102,7 +116,10 @@ test("Alink administration stays available during idle service stop/start/restar
   assert.deepEqual(applied.active.allowedTools, ["read"]);
   assert.equal((await mcp("exec_command", { cmd: "echo denied", request_key: "denied" })).status, 403);
   assert.equal((await api("service", { action: "stop" })).status, 200);
-  assert.equal((await (await api("settings")).json()).service.state, "stopped");
+  const stopped = await (await api("settings")).json();
+  assert.equal(stopped.service.state, "stopped");
+  assert.equal(stopped.system.mcpListener, null);
+  assert.equal(stopped.system.uptimeSeconds, null);
   await assert.rejects(fetch(publicBase + "/healthz"));
   assert.equal((await api("service", { action: "start" })).status, 200);
   assert.equal((await fetch(publicBase + "/healthz")).status, 200);

@@ -25,6 +25,7 @@ import { registerNativeDocumentTools } from "./tool-surfaces/native-documents.js
 import { registerSystemProcessTool } from "./tool-surfaces/terminal-sessions.js";
 import { ToolActivityTracker, withTrackedToolHandlers } from "./tool-activity.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { hasAlinkWork } from "./alink-lifecycle-lock.js";
 
 function rpcError(res: Response, status: number, code: number, message: string) {
   res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
@@ -48,11 +49,18 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
     process.env.TASKQUAY_EXPERIMENTAL_MANAGED_WINDOWS_COMMANDS !== "0";
   const processSessions = new ProcessSessionManager({ stateDir: config.stateDir, managedWindowsCommands,
     posixCommandRecovery: process.platform === "darwin" || process.platform === "linux",
+    posixAgentRecovery: process.platform === "darwin",
     allowLegacySessionId: managedWindowsCommands, diagnostics: (event, fields, level) => options.diagnostics
       ? options.diagnostics.record(event, fields, level) : logEvent(config.logging, level, event, fields) });
   const tracker = new ToolActivityTracker();
   const documents = new NativeDocumentExecutor();
-  const jobs = new NativeDocumentJobs({ stateDir: config.stateDir });
+  const jobs = new NativeDocumentJobs({
+    stateDir: config.stateDir,
+    ...(process.platform === "darwin" ? { workspaceClaims: {
+      acquire: (root, id, write) => processSessions.acquireDocumentClaim(root, id, write),
+      recover: ids => processSessions.recoverDocumentClaims(ids),
+    } } : {}),
+  });
   const bind = compileMcpRegistrationSurface(target => {
     const tracked = withTrackedToolHandlers(target, tracker.track);
     const server = config.liteAllowedTools === undefined ? tracked : restrictMcpTools(tracked, config.liteAllowedTools);
@@ -122,10 +130,7 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
     try {
       const ledger=new WorkLedger(config.stateDir);
       try {
-        const busy=processSessions.hasActiveSessions || jobs.diagnostics().active>0 ||
-          !!ledger.db.prepare("select 1 from execution_claims limit 1").get() ||
-          !!ledger.db.prepare("select 1 from execution_waiters limit 1").get() ||
-          !!ledger.db.prepare("select 1 from local_agent_sessions where status in ('starting','queued','running') limit 1").get();
+        const busy=processSessions.hasActiveSessions || jobs.diagnostics().active>0 || hasAlinkWork(ledger.db);
         if(!busy) return true;
       } finally {ledger.close();}
     } catch {/* unproven idle state */}

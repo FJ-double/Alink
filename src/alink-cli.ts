@@ -1,13 +1,69 @@
 #!/usr/bin/env node
+import { readFile } from "node:fs/promises";
+import { parseArgs } from "node:util";
 import { initAlink, alinkEnvironment, loadAlinkConfig } from "./alink-home.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { checkAlinkUpdate, parseAlinkUpdateApproval } from "./alink-update.js";
+
+const usage = "Usage: alink [init|serve|shutdown|owner-token|version|help]\n       alink check-update [--prerelease] [--destination ABSOLUTE_PATH]\n       alink apply-update --destination ABSOLUTE_PATH --confirm FILE [--prerelease]\n       alink prepare-update --build-info PATH\n       alink recover-installation --destination PATH";
 
 async function main() {
   const [command = "serve", ...args] = process.argv.slice(2);
-  if (args.length) throw new Error("Usage: alink [init|serve|shutdown|owner-token|version|help]");
+  if (command === "check-update") {
+    const { values } = parseArgs({ args, options: { prerelease: { type: "boolean" }, destination: { type: "string" } } });
+    let currentVersion = DEVSPACE_VERSION;
+    if (values.destination !== undefined) {
+      const { readInstalledAlinkVersion } = await import("./alink-update-activation.js");
+      currentVersion = await readInstalledAlinkVersion({
+        destination: values.destination, stateDir: loadAlinkConfig(alinkEnvironment()).stateDir,
+      });
+    }
+    const update = await checkAlinkUpdate({ currentVersion, platform: process.platform, arch: process.arch,
+      includePrereleases: values.prerelease });
+    console.log(JSON.stringify(update, null, 2));
+    return;
+  }
+  if (command === "apply-update") {
+    const { values } = parseArgs({ args, options: { destination: { type: "string" }, confirm: { type: "string" }, prerelease: { type: "boolean" } } });
+    if (!values.destination || !values.confirm) throw new Error(usage);
+    const file = await readFile(values.confirm);
+    // Windows PowerShell redirection can emit UTF-16LE with a byte order mark.
+    const encoding = file[0] === 0xff && file[1] === 0xfe ? "utf16le" : "utf8";
+    let document: unknown;
+    try { document = JSON.parse(file.toString(encoding).replace(/^\uFEFF/, "")); }
+    catch { throw new Error("The confirmation file must be JSON from Alink check-update."); }
+    const approved = parseAlinkUpdateApproval(document);
+    const { applyAlinkUpdate } = await import("./alink-update-activation.js");
+    const result = await applyAlinkUpdate({ destination: values.destination, approved, includePrereleases: values.prerelease,
+      stateDir: loadAlinkConfig(alinkEnvironment()).stateDir });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (command === "prepare-update") {
+    if (args.length !== 2 || args[0] !== "--build-info") throw new Error(usage);
+    const { prepareAlinkUpdate } = await import("./alink-update-preparation.js");
+    const result = await prepareAlinkUpdate({ stateDir: loadAlinkConfig(alinkEnvironment()).stateDir,
+      buildInfoPath: args[1]!, currentVersion: DEVSPACE_VERSION, platform: process.platform, arch: process.arch });
+    console.log(JSON.stringify(result, null, 2));
+    return;
+  }
+  if (command === "recover-installation") {
+    if (args.length !== 2 || args[0] !== "--destination") throw new Error(usage);
+    const { recoverAlinkInstallation } = await import("./alink-update-activation.js");
+    const restored = await recoverAlinkInstallation({ stateDir: loadAlinkConfig(alinkEnvironment()).stateDir, destination: args[1]! });
+    console.log(JSON.stringify({ restored }));
+    return;
+  }
+  if (args.length) throw new Error(usage);
+  if (command === "verify-update-runtime") {
+    const { verifyAlinkUpdateRuntime } = await import("./alink-update-runtime.js");
+    await verifyAlinkUpdateRuntime();
+    console.log(DEVSPACE_VERSION);
+    return;
+  }
   if (["version", "--version", "-v"].includes(command)) { console.log(DEVSPACE_VERSION); return; }
   if (["help", "--help", "-h"].includes(command)) {
-    console.log("Alink — local MCP and Agent execution\nUsage: alink [init|serve|shutdown|owner-token|version|help]\nALINK_HOME overrides the dedicated data directory.");
+    console.log("Alink — local MCP and Agent execution\n" + usage + "\nALINK_HOME overrides the dedicated data directory.");
     return;
   }
   const env = alinkEnvironment();
@@ -33,8 +89,16 @@ async function main() {
   delete process.env.DEVSPACE_OAUTH_OWNER_TOKEN;
   const { AlinkService } = await import("./alink-service.js");
   const { startAlinkAdmin } = await import("./alink-admin.js");
+  const { acquireAlinkLifecycleLock } = await import("./alink-lifecycle-lock.js");
+  const { assertAlinkInstallationSettled } = await import("./alink-update-activation.js");
   const service = new AlinkService(config, env, loadAlinkConfig);
-  const admin = await startAlinkAdmin(config, service);
+  const release = acquireAlinkLifecycleLock(config.stateDir);
+  process.once("exit", release);
+  const admin = await assertAlinkInstallationSettled(config.stateDir).then(() => startAlinkAdmin(config, service)).catch(error => {
+    process.off("exit", release);
+    release();
+    throw error;
+  });
   console.log("Alink local management: " + admin.url);
   try {
     await service.change("start");

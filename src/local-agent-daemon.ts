@@ -81,6 +81,7 @@ export interface LocalAgentDaemonOptions {
   shutdownTimeoutMs?: number;
   now?: () => number;
   paths?: LocalAgentDaemonPaths;
+  useKernelLease?: boolean;
   onLockAcquired?: () => void | Promise<void>;
   onClosed?: () => void;
 }
@@ -113,7 +114,7 @@ export class LocalAgentDaemon {
     this.paths = options.paths ?? localAgentDaemonPaths(options.stateDir);
     this.manager = options.manager;
     this.configRevision = options.configRevision;
-    this.lock = new LocalAgentDaemonLock(this.paths);
+    this.lock = new LocalAgentDaemonLock(this.paths, options.useKernelLease);
     this.idleShutdownMs = options.idleShutdownMs ?? DEFAULT_DAEMON_IDLE_SHUTDOWN_MS;
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? DEFAULT_IDLE_CHECK_INTERVAL_MS;
     this.requestReadTimeoutMs = options.requestReadTimeoutMs ?? DEFAULT_REQUEST_READ_TIMEOUT_MS;
@@ -164,9 +165,9 @@ export class LocalAgentDaemon {
       this.server = undefined;
       this.authToken = undefined;
       if (lockAcquired) {
-        this.lock.release();
         this.ownsLock = false;
-        removeLocalAgentDaemonFiles(this.paths);
+        try { removeLocalAgentDaemonFiles(this.paths); }
+        finally { this.lock.release(); }
       }
       if (error instanceof LocalAgentDaemonAlreadyRunningError) throw error;
       throw error;

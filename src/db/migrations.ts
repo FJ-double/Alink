@@ -123,6 +123,10 @@ migrations.push({
   },
 });
 
+export function getDatabaseMigrationPlan(): readonly { version: number; name: string }[] {
+  return migrations.map(({ version, name }) => ({ version, name }));
+}
+
 export function migrateDatabase(sqlite: Database.Database): void {
   const migrate = sqlite.transaction(() => {
     sqlite.exec(`
@@ -421,6 +425,30 @@ migrations.push({ version: 24, name: "alink-posix-command-proof", up(sqlite) {
     operation_id text not null unique references console_operations(id),
     machine_id text not null, boot_id text not null
   )`);
+}});
+migrations.push({ version: 25, name: "alink-native-document-claims", up(sqlite) {
+  sqlite.exec(`create table alink_native_document_claims (
+    claim_id text primary key references execution_claims(id) on delete cascade,
+    operation_id text not null unique
+  )`);
+}});
+migrations.push({ version: 26, name: "alink-posix-agent-proof", up(sqlite) {
+  sqlite.exec(`create table alink_posix_agent_claims (
+    claim_id text primary key references execution_claims(id) on delete cascade,
+    agent_execution_id text not null unique references console_executions(id),
+    turn_id integer unique references local_agent_turns(id),
+    machine_id text not null, boot_id text not null
+  );
+  create table alink_posix_agent_recoveries (
+    claim_id text primary key, checkout_root text not null,
+    agent_execution_id text not null references console_executions(id),
+    previous_boot text not null, current_boot text not null, recovered_at text not null
+  )`);
+}});
+
+migrations.push({ version: 27, name: "claude-session-write-mode", up(sqlite) {
+  addColumnIfMissing(sqlite, "local_agent_sessions", "provider_session_write_mode",
+    "text check (provider_session_write_mode in ('read_only', 'allowed', 'full_access'))");
 }});
 
 function migrateWorkspaceState(sqlite: Database.Database): void {

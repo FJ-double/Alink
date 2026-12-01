@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { captureAgentProviderResult } from "./local-agent-errors.js";
+import { AgentProviderCancelledError, captureAgentProviderResult } from "./local-agent-errors.js";
 import { resolveExecutableCommand } from "./local-agent-command.js";
 import { terminateProcessTree } from "./process-platform.js";
 import type { LocalAgentDriver, LocalAgentRuntime, LocalAgentRuntimeContext, LocalAgentRunInput } from "./local-agent-runtime.js";
@@ -133,11 +133,13 @@ export class PiCliDriver implements LocalAgentDriver {
               callbacks?.onProviderFinished?.();
               const usage=piSessionUsage(await rpc("get_session_stats").catch(()=>undefined),id);
               if(usage)callbacks?.onUsage?.({threadId:id,turnId,total:usage,newThread:!input.providerSessionId});
-              if(aborted)throw Error("Pi turn aborted.");
+              if (aborted || lastMessage?.stopReason === "aborted") throw new AgentProviderCancelledError({
+                code: "PROVIDER_CANCELLED", provider: "pi", operation: "run", retryable: false, message: "Pi turn aborted.",
+              });
               const response=Array.isArray(lastMessage?.content)?lastMessage.content.flatMap(part=>{
                 const p=object(part);return p?.type==="text" && typeof p.text==="string"?[p.text]:[];
               }).join("\n"):"";
-              if(!response || lastMessage?.stopReason==="error" || lastMessage?.stopReason==="aborted")throw new Error("Pi completed without a successful assistant response.");
+              if(!response || lastMessage?.stopReason==="error")throw new Error("Pi completed without a successful assistant response.");
               return {provider:this.provider,providerSessionId:id,finalResponse:response,items:[{type:"message",text:response}]};
             } finally {
               child.stdin!.end();

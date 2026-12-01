@@ -1,7 +1,9 @@
 import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
-import { resolve, join, dirname } from "node:path";
-import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { resolve, join, dirname, relative } from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
+import { pathToFileURL } from "node:url";
 import { parseDocument } from "yaml";
 import { gunzipSync } from "node:zlib";
 
@@ -11,9 +13,18 @@ const dist = join(stage, "dist");
 const require = createRequire(join(root, "package.json"));
 const platform = process.platform, arch = process.arch;
 if (!((platform === "win32" && arch === "x64") || (platform === "darwin" && arch === "arm64"))) {
-  throw new Error("Build on a validated Windows x64 or macOS arm64 host.");
+  throw new Error("Build on Windows x64 or macOS arm64.");
 }
 const target = platform === "win32" ? "windows-x64" : "macos-arm64";
+// A source archive carries its commit ID without implying that the extracted
+// tree is pristine. A normal checkout must belong to the Alink root itself.
+const sourceArchive = process.env.ALINK_BUILD_SOURCE_ARCHIVE;
+if (!sourceArchive) {
+  const checkout = spawnSync("git", ["rev-parse", "--show-toplevel"], { cwd: root, encoding: "utf8", windowsHide: true });
+  if (checkout.status !== 0 || relative(realpathSync(root), realpathSync(checkout.stdout.replace(/\r?\n$/, ""))) !== "") {
+    throw new Error("Build from the Alink repository root, or set ALINK_BUILD_SOURCE_ARCHIVE to the original source tar.gz.");
+  }
+}
 await rm(stage, { recursive: true, force: true });
 await mkdir(dist, { recursive: true });
 execFileSync(process.execPath, [require.resolve("typescript/bin/tsc"), "-p", "tsconfig.build.json", "--outDir", dist], { cwd: root, stdio: "inherit" });
@@ -62,7 +73,7 @@ for (const file of ["server.js", "project-console-router.js", "review-checkpoint
   if (retained.has(join(dist, file))) throw new Error("Full-only module retained: " + file);
 }
 const manifest = {
-  name: "alink-local", version: "0.1.0-dev.1", private: true,
+  name: "alink-local", version: base.version, private: true,
   description: "Alink — local MCP and Agent execution", type: "module",
   repository: { type: "git", url: "git+https://github.com/FJ-double/Alink.git" },
   license: base.license, engines: base.engines, packageManager: base.packageManager,
@@ -89,17 +100,15 @@ for (const name of removedDependencies) {
 await writeFile(lockPath, lock.toString());
 await writeFile(join(stage, "NOTICE"), "Alink is derived from TaskQuay (https://github.com/wrfgup/taskquay), an independently maintained fork of DevSpace (https://github.com/Waishnav/devspace).\nThe original MIT copyright notice is retained in LICENSE. See THIRD_PARTY_NOTICES.md for third-party distribution boundaries.\n");
 await cp(join(root, "docs", "ALINK-README.md"), join(stage, "README.md"));
-// An isolated validation machine can receive a git archive without the
-// private repository history. Its embedded commit ID is provenance, not a
-// claim that every extracted file is unmodified.
-const sourceArchive = process.env.ALINK_BUILD_SOURCE_ARCHIVE;
 const sourceSha = sourceArchive
-  ? execFileSync("git", ["get-tar-commit-id"], {input:gunzipSync(await readFile(sourceArchive)).subarray(0,10240),encoding:"utf8"}).trim()
+  ? execFileSync("git", ["get-tar-commit-id"], { input: gunzipSync(await readFile(sourceArchive)).subarray(0, 10240), encoding: "utf8" }).trim()
   : execFileSync("git", ["rev-parse", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
-if(!/^[a-f0-9]{40}$/.test(sourceSha))throw Error("Invalid source revision.");
+if (!/^[a-f0-9]{40}$/.test(sourceSha)) throw new Error("Invalid source revision.");
 const dirty = sourceArchive ? null : !!execFileSync("git", ["status", "--porcelain"], { cwd: root, encoding: "utf8" }).trim();
+const { getDatabaseMigrationPlan } = await import(pathToFileURL(join(dist, "db", "migrations.js")).href);
 await writeFile(join(stage, "build-info.json"), JSON.stringify({ product: "Alink", version: manifest.version,
   sourceSha, dirty, sourceProvenance: sourceArchive ? "git-archive-commit-id" : "git-checkout",
+  stateMigrations: getDatabaseMigrationPlan(),
   platform, arch, modules: retained.size, removedUnreachable: files.size - retained.size,
   directDependencies: Object.keys(dependencies).length, removedDependencies }, null, 2) + "\n");
 console.log("Alink staging: " + stage + "; retained " + retained.size + " runtime modules, omitted " + (files.size - retained.size));

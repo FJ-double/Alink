@@ -48,7 +48,7 @@ async function verifyPlist(r){
   }
   return path;
 }
-async function disable(r){
+async function stopLaunchAgent(r){
   const path=await verifyPlist(r);
   const state=inspect(r);
   if(state.loaded){
@@ -58,13 +58,22 @@ async function disable(r){
       for(let i=0;i<100&&inspect(r).pid;i++)await delay(100);
       if(inspect(r).pid)throw Error("Alink still running; not unloading.");
     }
-    mustLaunch("bootout",domain+"/"+r.label);
   }
+  return {path, loaded: state.loaded};
+}
+async function removeLaunchAgent(r,{path,loaded}){
+  if(loaded)mustLaunch("bootout",domain+"/"+r.label);
   if(await exists(path))await rm(path);
 }
+async function disable(r){await removeLaunchAgent(r,await stopLaunchAgent(r));}
 const [action="help",...args]=process.argv.slice(2);
 if(action==="install"){
   if(await exists(join(source,receiptFile)))throw Error("Run install from the extracted archive, not an installed instance.");
+  const manifest=JSON.parse(await readFile(join(source,"package.json"),"utf8"));
+  const build=JSON.parse(await readFile(join(source,"build-info.json"),"utf8"));
+  if(manifest.name!=="alink-local"||typeof manifest.version!=="string"||!manifest.version||
+    build.product!=="Alink"||build.version!==manifest.version||build.platform!=="darwin"||build.arch!=="arm64")
+    throw Error("Alink package version or platform is inconsistent.");
   const options={destination:join(homedir(),"Library","Application Support","Alink","app"),home:join(homedir(),".alink"),offline:false};
   while(args.length){const flag=args.shift();if(flag==="--offline")options.offline=true;else if(flag==="--destination"||flag==="--data"){const value=args.shift();if(!value)throw Error("Missing option value.");options[flag==="--destination"?"destination":"home"]=resolve(value);}else throw Error("Unknown install option: "+flag);}
   const destination=await canonicalFuture(resolve(options.destination)),home=await canonicalFuture(resolve(options.home));
@@ -72,7 +81,7 @@ if(action==="install"){
   await mkdir(dirname(destination),{recursive:true});
   await mkdir(destination);
   const canonical=await realpath(destination);
-  const r={product:"Alink",schema:1,destination:canonical,home,node:await realpath(process.execPath),path:process.env.PATH??"/usr/bin:/bin:/usr/sbin:/sbin",label:labelFor(canonical)};
+  const r={product:"Alink",schema:1,version:manifest.version,destination:canonical,home,node:await realpath(process.execPath),path:process.env.PATH??"/usr/bin:/bin:/usr/sbin:/sbin",label:labelFor(canonical)};
   for(const file of ownFiles)await cp(join(source,file),join(canonical,file),{recursive:true});
   execFileSync("pnpm",["install","--prod","--frozen-lockfile",...(options.offline?["--offline"]:[])],{cwd:canonical,stdio:"inherit"});
   cli(r,"init");
@@ -88,12 +97,16 @@ if(action==="install"){
 }else if(action==="disable-autostart"){await disable(await receipt());console.log("Alink LaunchAgent removed.");}
 else if(action==="uninstall"){
   const r=await receipt();
-  await disable(r);
-  // Refuse removal if a manually launched instance still references this app.
-  const ps=execFileSync("/bin/ps",["-axo","pid=,command="],{encoding:"utf8"});
-  if(ps.split("\n").some(line=>line.includes(join(r.destination,"bin","alink.js"))&&/\bserve\s*$/.test(line)))throw Error("A manually started Alink is still running; use its safe shutdown first.");
-  // Remove only the exact receipt-verified app; leave the independent data.
-  await rm(r.destination,{recursive:true});
+  const {loadAlinkConfig}=await import("./dist/alink-home.js");
+  const {withAlinkIdleState}=await import("./dist/alink-maintenance.js");
+  const {assertAlinkInstallationSettled}=await import("./dist/alink-update-activation.js");
+  const {stateDir}=loadAlinkConfig({ALINK_HOME:r.home});
+  const launchAgent=await stopLaunchAgent(r);
+  await withAlinkIdleState(stateDir,async ()=>{
+    await assertAlinkInstallationSettled(stateDir);
+    await removeLaunchAgent(r,launchAgent);
+    await rm(r.destination,{recursive:true});
+  });
   console.log("Alink removed; data retained: "+r.home);
 }else if(action==="owner-token"||action==="shutdown"){cli(await receipt(),action);}
 else if(action==="help"){console.log("node install-macos.mjs install [--destination PATH] [--data PATH] [--offline]\nFrom the installed app: enable-autostart | disable-autostart | owner-token | shutdown | uninstall");}

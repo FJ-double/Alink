@@ -12,6 +12,12 @@ $DataDirectory = [IO.Path]::GetFullPath($DataDirectory).TrimEnd('\')
 if ($Destination -eq $DataDirectory -or $DataDirectory.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase) -or $Destination.StartsWith($DataDirectory+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Installation and data directories must be separate.' }
 if (Test-Path -LiteralPath $Destination) { throw "Destination already exists: $Destination" }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'runtime\node.exe'))) { throw 'Offline runtime missing.' }
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\package.json') | ConvertFrom-Json
+$build = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\build-info.json') | ConvertFrom-Json
+if ($manifest.name -cne 'alink-local' -or $manifest.version -isnot [string] -or -not $manifest.version -or
+    $build.product -cne 'Alink' -or $build.version -cne $manifest.version -or $build.platform -cne 'win32' -or $build.arch -cne 'x64') {
+  throw 'Alink package version or platform is inconsistent.'
+}
 $sha = [Security.Cryptography.SHA256]::Create()
 try { $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Destination.ToLowerInvariant())))).Replace('-','').Substring(0,12) } finally { $sha.Dispose() }
 $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) "Alink-$id.lnk"
@@ -27,7 +33,7 @@ try {
   $env:ALINK_HOME = $DataDirectory
   & $node $cli init
   if ($LASTEXITCODE -ne 0) { throw 'Alink initialization failed. Inspect the dedicated installation and data directories.' }
-  $receipt = @{ product='Alink'; schema=1; destination=$Destination; dataDirectory=$DataDirectory; startupShortcut= $(if ($AutoStart) {$shortcut} else {$null}) }
+  $receipt = @{ product='Alink'; schema=1; version=$manifest.version; destination=$Destination; dataDirectory=$DataDirectory; startupShortcut= $(if ($AutoStart) {$shortcut} else {$null}) }
   $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Destination 'alink-install.json') -Encoding UTF8
   $launcher = Join-Path $Destination 'start-alink.vbs'
   $launchText = @"

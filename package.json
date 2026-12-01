@@ -1,6 +1,6 @@
 {
   "name": "alink-local",
-  "version": "0.1.0-dev.1",
+  "version": "0.1.1-dev.1",
   "private": true,
   "description": "Alink — local MCP and Agent execution",
   "type": "module",
@@ -78,7 +78,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
-    "test": "node --import tsx src/local-agent-daemon-lifecycle.test.ts && node --import tsx --test --test-concurrency=1 src/alink-home.test.ts src/alink-admin.test.ts src/alink-admin-browser.test.ts src/alink-agent.test.ts src/alink-http.test.ts src/alink-service.test.ts src/alink-fault.test.ts src/alink-posix-command.test.ts src/local-agent-opencode-cli.test.ts src/local-agent-pi-cli.test.ts src/process-platform.test.ts",
+    "test": "node --import tsx src/local-agent-daemon-lifecycle.test.ts && node --import tsx --test --test-concurrency=1 src/alink-home.test.ts src/alink-admin.test.ts src/alink-admin-browser.test.ts src/alink-agent.test.ts src/alink-http.test.ts src/alink-service.test.ts src/alink-fault.test.ts src/alink-posix-command.test.ts src/local-agent-opencode-cli.test.ts src/local-agent-pi-cli.test.ts src/process-platform.test.ts src/alink-update.test.ts",
     "build:alink": "node scripts/build-alink.mjs",
     "package:alink:windows": "node scripts/package-alink-windows.mjs"
   }

@@ -3,8 +3,9 @@ import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { documentReply, encodeDocumentResult, MAX_DOCUMENT_REPLY_BYTES } from "./native-document-replies.js";
 import { validateDocumentInputSize, type DocumentInput } from "./native-documents.js";
-import type { DocumentExecutionStage } from "./native-document-executor.js";
+import { DocumentCanceledBeforeCommitError, type DocumentExecutionStage } from "./native-document-executor.js";
 import { NativeDocumentJobStore } from "./native-document-job-store.js";
+import { acquireAlinkLifecycleLock } from "./alink-lifecycle-lock.js";
 
 export interface DocumentJobScope { workspaceId: string; workspaceRoot: string; callerId: string }
 export interface DocumentJobReply { operationId: string; result: string; durable: boolean; isError?: boolean }
@@ -17,6 +18,10 @@ interface RecordData {
 interface ActiveJob { controller: AbortController; done: Promise<void>; finish(): void }
 export interface NativeDocumentJobsOptions {
   stateDir?: string;
+  workspaceClaims?: {
+    acquire(workspaceRoot: string, operationId: string, write: boolean): () => void;
+    recover(operationIds: readonly string[]): readonly string[];
+  };
   maxRecords?: number;
   /** Completed reads without a request key have a separate evictable cache. */
   maxReadRecords?: number;
@@ -63,6 +68,7 @@ export class NativeDocumentJobs {
   private readonly encoded = new Map<string, string>();
   private readonly recordBytes = new Map<string, number>();
   private readonly readAccess = new Map<string, number>();
+  private readonly claimedOperations = new Set<string>();
   private accessSequence = 0;
   private store?: NativeDocumentJobStore;
   private readonly maxRecords: number;
@@ -80,17 +86,25 @@ export class NativeDocumentJobs {
   private closed = false;
   private ready = false;
   private closing?: Promise<void>;
-  constructor(options: NativeDocumentJobsOptions = {}) {
+  private releaseLease?: () => void;
+  constructor(private readonly options: NativeDocumentJobsOptions = {}) {
     this.maxRecords = limit(options.maxRecords, 512, "maxRecords"); this.maxActive = limit(options.maxActive, 10, "maxActive");
     this.maxReadRecords = limit(options.maxReadRecords, 128, "maxReadRecords");
     this.maxBytes = limit(options.maxBytes, 16 * 1024 * 1024, "maxBytes");
     this.resultTtlMs = limit(options.resultTtlMs, 60 * 60 * 1000, "resultTtlMs");
     this.recoveryTtlMs = limit(options.recoveryTtlMs, 24 * 60 * 60 * 1000, "recoveryTtlMs"); this.now = options.now ?? Date.now;
     if (options.stateDir) { this.journal = join(options.stateDir, "native-document-jobs.json"); this.lock = this.journal + ".lock"; }
-    this.initialized = this.initialize().then(() => { this.ready = true; }); void this.initialized.catch(() => undefined);
+    if (options.workspaceClaims && !options.stateDir) throw new Error("Managed document claims require a durable journal.");
+    this.initialized = this.initialize().then(() => { this.ready = true; }).catch(error => {
+      this.releaseLease?.();
+      throw error;
+    });
+    void this.initialized.catch(() => undefined);
   }
+  get managesWorkspaceClaims(): boolean { return !!this.options.workspaceClaims; }
   private async initialize(): Promise<void> {
     if (!this.journal || !this.lock) return;
+    if (this.options.workspaceClaims) this.releaseLease = acquireAlinkLifecycleLock(this.options.stateDir!, "documents");
     await mkdir(resolve(this.journal, ".."), { recursive: true });
     const recoveryGuard = this.lock + ".recovery";
     try { await stat(recoveryGuard); throw new Error("Document job lock recovery is guarded; inspect the recovery guard before starting another server."); }
@@ -103,16 +117,26 @@ export class NativeDocumentJobs {
       const guard = await open(recoveryGuard, "wx", 0o600).catch(() => { throw new Error("Document job lock recovery is already guarded; inspect before retrying."); });
       try {
         await guard.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner })); await guard.sync();
-        const owner = JSON.parse(await readFile(this.lock, "utf8")) as { pid?: number };
+        const owner = JSON.parse(await readFile(this.lock, "utf8")) as { pid?: number; lease?: string };
         if (!Number.isSafeInteger(owner.pid) || owner.pid! < 1) throw new Error("Document job journal lock is invalid; recovery requires inspection.");
-        try { process.kill(owner.pid!, 0); throw new Error("Document job journal is already owned by a live server."); }
-        catch (failure) { if ((failure as NodeJS.ErrnoException).code !== "ESRCH") throw failure; }
+        // New document owners acquire the kernel lease before publishing this
+        // marker. Legacy owners still use the existing conservative check.
+        if (!this.releaseLease || owner.lease !== "sqlite-v1") {
+          try { process.kill(owner.pid!, 0); throw new Error("Document job journal is already owned by a live server."); }
+          catch (failure) { if ((failure as NodeJS.ErrnoException).code !== "ESRCH") throw failure; }
+        }
         await rm(this.lock); lock = await open(this.lock, "wx", 0o600);
       } finally { await guard.close(); await rm(recoveryGuard); }
     }
     try {
-      await lock.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner })); await lock.sync();
-    } finally { await lock.close(); }
+      try {
+        await lock.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner, lease: this.releaseLease ? "sqlite-v1" : undefined }));
+        await lock.sync();
+      } finally { await lock.close(); }
+    } catch (error) {
+      await rm(this.lock, { force: true }).catch(() => undefined);
+      throw error;
+    }
     try {
       let bytes: Buffer | undefined;
       try {
@@ -185,8 +209,19 @@ export class NativeDocumentJobs {
           await rename(temp, this.journal);
         } catch (error) { await rm(temp, { force: true }).catch(() => undefined); throw error; }
       }
+      if (this.releaseLease) {
+        // Persist each crash outcome before allowing the now-idle worker's
+        // claim to be cleared from the separate execution database.
+        await this.save();
+        const retained = this.options.workspaceClaims!.recover([...this.records.values()]
+          .filter(record => !pending(record) && record.status !== "outcome_unknown").map(record => record.id));
+        for (const id of retained) this.claimedOperations.add(id);
+      }
       this.prune(); this.trimReadCache(); await this.save();
-    } catch (error) { this.store?.close(); await this.releaseLock(); throw error; }
+    } catch (error) {
+      try { this.store?.close(); } finally { await this.releaseLock(); }
+      throw error;
+    }
   }
   private touch(record: RecordData): void {
     record.updatedAt = this.now(); record.revision++; this.dirty.add(record.id); this.encode(record);
@@ -203,7 +238,8 @@ export class NativeDocumentJobs {
     let changed = false;
     for (const [id, record] of this.records) {
       if (pending(record) || this.active.has(id)) continue;
-      if (record.expiresAt <= this.now() || (!protectedRecord(record) && record.resultExpiresAt !== undefined && record.resultExpiresAt <= this.now())) { this.remove(record); changed = true; }
+      const expired = record.expiresAt <= this.now() || (!protectedRecord(record) && record.resultExpiresAt !== undefined && record.resultExpiresAt <= this.now());
+      if (expired && !this.claimedOperations.has(id)) { this.remove(record); changed = true; }
       else if (record.result !== undefined && record.resultExpiresAt! <= this.now()) { delete record.result; record.resultExpired = true; this.touch(record); changed = true; }
     }
     return changed;
@@ -215,7 +251,7 @@ export class NativeDocumentJobs {
   }
   private trimReadCache(reserveCount = 0, reserveBytes = 0): void {
     const reads = [...this.records.values()].filter(record => !protectedRecord(record));
-    const evictable = reads.filter(record => !pending(record) && !this.active.has(record.id))
+    const evictable = reads.filter(record => !pending(record) && !this.active.has(record.id) && !this.claimedOperations.has(record.id))
       .sort((a, b) => (this.readAccess.get(a.id) ?? 0) - (this.readAccess.get(b.id) ?? 0));
     let count = reads.length;
     for (const record of evictable) {
@@ -304,13 +340,16 @@ export class NativeDocumentJobs {
     this.active.set(record.id, active);
     try { await this.save(); }
     catch (error) { record.status = "failed"; record.error = "Job journal could not be saved; the operation was not started."; this.touch(record); this.active.delete(record.id); active.finish(); throw error; }
-    void this.run(record, active, run).finally(() => { this.active.delete(record.id); active.finish(); });
+    void this.run(record, active, run, submission.scope.workspaceRoot).finally(() => { this.active.delete(record.id); active.finish(); });
     await this.wait(record, waitMs, submission.signal); return this.reply(record, submission.scope);
   }
-  private async run(record: RecordData, active: ActiveJob, execute: DocumentJobRun): Promise<void> {
+  private async run(record: RecordData, active: ActiveJob, execute: DocumentJobRun, workspaceRoot: string): Promise<void> {
+    let releaseClaim: (() => void) | undefined;
     try {
       record.status = "running"; this.touch(record); await this.save();
       active.controller.signal.throwIfAborted();
+      releaseClaim = this.options.workspaceClaims?.acquire(workspaceRoot, record.id, record.write);
+      if (releaseClaim) this.claimedOperations.add(record.id);
       const result = await execute(active.controller.signal, async stage => {
         if (stage === "finalizing" && record.write) { record.status = "finalizing"; this.touch(record); await this.save(); }
       });
@@ -319,12 +358,19 @@ export class NativeDocumentJobs {
       } else { record.status = "succeeded"; record.result = result; record.resultExpiresAt = this.now() + this.resultTtlMs; }
     } catch (error) {
       const aborted = error instanceof Error && error.name === "AbortError";
-      record.status = aborted ? "cancelled" : record.status === "finalizing" && record.write ? "outcome_unknown" : "failed";
+      const possibleCommit = record.status === "finalizing" && record.write && !(error instanceof DocumentCanceledBeforeCommitError);
+      record.status = possibleCommit ? "outcome_unknown" : aborted ? "cancelled" : "failed";
       record.error = error instanceof Error ? error.message.slice(0, 1024) : "Document operation failed.";
     }
     record.expiresAt = this.now() + (protectedRecord(record) ? this.recoveryTtlMs : this.resultTtlMs); this.touch(record);
     // A failed receipt write must never relabel a completed filesystem mutation as unexecuted.
-    await this.save().catch(() => undefined);
+    try {
+      await this.save();
+      if (record.status !== "outcome_unknown" && releaseClaim) {
+        releaseClaim();
+        this.claimedOperations.delete(record.id);
+      }
+    } catch { /* A managed claim remains durable when settlement cannot be confirmed. */ }
   }
   async query(id: string, scope: DocumentJobScope, action: "status" | "result" | "cancel", waitMs = 0, signal?: AbortSignal): Promise<DocumentJobReply> {
     await this.initialized; if (this.closed) throw new Error("Document job manager is closed.");
@@ -345,7 +391,12 @@ export class NativeDocumentJobs {
       for (const active of this.active.values()) active.controller.abort();
       await Promise.all([...this.active.values()].map(active => active.done));
       if (this.ready) { this.prune(); await this.save().catch(() => undefined); }
-      await this.saving.catch(() => undefined); this.store?.close(); await this.releaseLock();
+      await this.saving.catch(() => undefined);
+      try { this.store?.close(); }
+      finally {
+        try { await this.releaseLock(); }
+        finally { this.releaseLease?.(); }
+      }
     })();
   }
 }
