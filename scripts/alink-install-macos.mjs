@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cp, mkdir, readFile, writeFile, rm, lstat, realpath } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, writeFile, rm, lstat, realpath } from "node:fs/promises";
 import { join, resolve, dirname, basename, relative, isAbsolute } from "node:path";
+import { createRequire } from "node:module";
 import { homedir } from "node:os";
+import { getSystemErrorMessage } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
 
 if(process.platform!=="darwin"||process.arch!=="arm64"||process.getuid()===0)throw Error("Run as a regular macOS arm64 user.");
@@ -103,15 +105,26 @@ if(action==="install"){
   const destination=await canonicalFuture(resolve(options.destination)),home=await canonicalFuture(resolve(options.home));
   if(inside(destination,home)||inside(home,destination)||inside(source,destination)||inside(destination,source)||await exists(destination))throw Error("Use a new installation directory separate from the archive and data.");
   await mkdir(dirname(destination),{recursive:true});
-  await mkdir(destination);
-  const canonical=await realpath(destination);
-  const r={product:"Alink",schema:1,version:manifest.version,destination:canonical,home,node:await realpath(process.execPath),path:process.env.PATH??"/usr/bin:/bin:/usr/sbin:/sbin",label:labelFor(canonical),
-    ...(options.runtime==="go"&&{runtime:options.runtime})};
-  for(const file of ownFiles)await cp(join(source,file),join(canonical,file),{recursive:true});
-  execFileSync("pnpm",["install","--prod","--frozen-lockfile",...(options.offline?["--offline"]:[])],{cwd:canonical,stdio:"inherit"});
-  cli(r,"init",...(options.runtime==="go"?["--runtime","go"]:[]));
-  await writeFile(join(canonical,receiptFile),JSON.stringify(r,null,2)+"\n",{flag:"wx",mode:0o600});
-  console.log("Installed: "+canonical+"\nData: "+home+"\nRun the installed install-macos.mjs enable-autostart to register the user LaunchAgent.");
+  const stage=await mkdtemp(join(dirname(destination),".alink-install-"));
+  let published=false;
+  try{
+    const r={product:"Alink",schema:1,version:manifest.version,destination,home,node:await realpath(process.execPath),path:process.env.PATH??"/usr/bin:/bin:/usr/sbin:/sbin",label:labelFor(destination),
+      ...(options.runtime==="go"&&{runtime:options.runtime})};
+    for(const file of ownFiles)await cp(join(source,file),join(stage,file),{recursive:true});
+    execFileSync("pnpm",["install","--prod","--frozen-lockfile",...(options.offline?["--offline"]:[])],{cwd:stage,stdio:"inherit"});
+    // Ordinary rename() can replace a destination created concurrently, even if empty.
+    const ffi=createRequire(join(stage,"package.json"))("koffi");
+    const renameExclusive=ffi.load("/usr/lib/libSystem.B.dylib")
+      .func("int renamex_np(const char* from, const char* to, unsigned int flags)");
+    cli({...r,destination:stage},"init",...(options.runtime==="go"?["--runtime","go"]:[]));
+    await writeFile(join(stage,receiptFile),JSON.stringify(r,null,2)+"\n",{flag:"wx",mode:0o600});
+    if(renameExclusive(stage,destination,0x00000004 /* RENAME_EXCL */)!==0)
+      throw Error("Unable to publish the installation: "+getSystemErrorMessage(-ffi.errno()));
+    published=true;
+  }finally{
+    if(!published)await rm(stage,{recursive:true,force:true});
+  }
+  console.log("Installed: "+destination+"\nData: "+home+"\nRun the installed install-macos.mjs enable-autostart to register the user LaunchAgent.");
 }else if(action==="enable-autostart"){
   const r=await receipt(),path=await verifyPlist(r);
   if(inspect(r).loaded)throw Error("Alink LaunchAgent is already loaded.");
