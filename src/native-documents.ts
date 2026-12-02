@@ -300,16 +300,21 @@ interface ExcelCellSnapshot { readonly address: string; readonly json: string; r
 interface ExcelRowSnapshot { readonly cellCount: number; readonly cells: Readonly<Record<number, ExcelCellSnapshot>> }
 interface ExcelLazyRow { readonly cellCount: number; readonly getCell: (column: number) => ExcelCellSnapshot | undefined; readonly getValues: () => unknown[] }
 type ExcelRowView = ExcelRowSnapshot | ExcelLazyRow;
-interface ExcelSheetSnapshot { readonly name: string; readonly rowCount: number; readonly columnCount: number; readonly rows: Readonly<Record<number, ExcelRowSnapshot>> }
+interface ExcelSheetSnapshot {
+  readonly name: string; readonly rowCount: number; readonly columnCount: number;
+  readonly rows: Readonly<Record<number, ExcelRowSnapshot>>; readonly rowNumbers?: readonly number[];
+}
 interface ExcelReadSnapshot { readonly format: "xlsx"; readonly sheets: readonly ExcelSheetSnapshot[] }
 interface ExcelLazySheet { readonly name: string; readonly rowCount: number; readonly columnCount: number; readonly getRow: (row: number) => ExcelLazyRow | undefined }
 interface ExcelTransientView { readonly format: "xlsx-transient"; readonly sheets: readonly ExcelLazySheet[] }
 type ExcelReadView = ExcelReadSnapshot | ExcelTransientView;
-// A weak marker does not change the cached projection or its byte accounting.
-const sparseExcelSheets = new WeakSet<ExcelSheetSnapshot>();
-function sparseExcelRows(sheet: ExcelSheetSnapshot | ExcelLazySheet, first: number): number[] | undefined {
-  // ECMAScript enumerates the numeric row keys in ascending order.
-  return "rows" in sheet && sparseExcelSheets.has(sheet) ? Object.keys(sheet.rows).map(Number).filter(row => row >= first) : undefined;
+function firstExcelRowAtOrAfter(rows: readonly number[], first: number): number {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (rows[mid] < first) lo = mid + 1; else hi = mid;
+  }
+  return lo;
 }
 function excelRow(sheet: ExcelSheetSnapshot | ExcelLazySheet, row: number): ExcelRowView | undefined {
   return "rows" in sheet ? sheet.rows[row] : sheet.getRow(row);
@@ -343,6 +348,7 @@ async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelRea
   } catch (error) { if (error === exceeded) return transient(); throw error; }
   let accounted = documentSnapshotBytes({ format: "xlsx", sheets: [] });
   const sheets: ExcelSheetSnapshot[] = [];
+  const sparseCandidates: { sheetIndex: number; populated: number }[] = [];
   try {
     workbook.worksheets.forEach((sheet, sheetIndex) => {
       const rows: Record<number, ExcelRowSnapshot> = {};
@@ -365,10 +371,23 @@ async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelRea
         rows[rowNumber] = projectedRow;
         populated++;
       });
-      if (sheet.rowCount >= 1024 && populated * 4 < sheet.rowCount) sparseExcelSheets.add(projection);
+      if (populated && sheet.rowCount >= 1024 && populated * 4 < sheet.rowCount) sparseCandidates.push({ sheetIndex, populated });
       sheets.push(projection);
     });
   } catch (error) { if (error === exceeded) return transient(); throw error; }
+  // Prefer a cacheable projection over an index: add optional indexes only after
+  // every sheet fits. Bound allocation conservatively by the largest key length,
+  // then account the actual retained array as part of the immutable snapshot.
+  for (const { sheetIndex, populated } of sparseCandidates) {
+    const keyCost = 24 + "rowNumbers".length * 2;
+    const maxIndexBytes = 32 + populated * (32 + String(populated - 1).length * 2);
+    if (accounted + keyCost + maxIndexBytes > budget) continue;
+    const sheet = sheets[sheetIndex];
+    // XLSX row numbers are integer object keys; enumeration is ascending.
+    const rowNumbers = Object.keys(sheet.rows).map(Number);
+    accounted += keyCost + documentSnapshotBytes(rowNumbers);
+    sheets[sheetIndex] = { ...sheet, rowNumbers };
+  }
   return { format: "xlsx", sheets };
 }
 function excelRowValues(row: ExcelRowView): unknown[] {
@@ -389,7 +408,7 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
   // Preserve the original small-result row.values shape. Continuations opt into explicit cell records.
   if (input.action === "inspect" && !input.paged && !input.range && !input.cursor) {
     const budget = new DocumentArrayReplyBudget<{ row: number; cells: unknown[] }>({ ...base, format: "rows" }, "rows");
-    const sparse = sparseExcelRows(worksheet, 1);
+    const sparse = "rows" in worksheet ? worksheet.rowNumbers : undefined;
     for (let i = 0, n = 1; n <= worksheet.rowCount; n++) {
       if (sparse) {
         if (i === sparse.length) break;
@@ -420,8 +439,10 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
   const find = input.action === "search" ? input.find!.toLowerCase() : undefined;
   for (; index < sheets.length; index++) {
     const sheet = sheets[index]; const bounds = selection(input.range, sheet);
-    const sparse = offset ? undefined : sparseExcelRows(sheet, rowNumber);
-    for (let i = 0; rowNumber <= bounds.lastRow; rowNumber++, column = bounds.firstColumn) {
+    // A short positional probe is cheaper than an index seek. Fragment
+    // continuations must validate their exact row, not skip to another one.
+    const sparse = !offset && bounds.lastRow - rowNumber >= 31 && "rows" in sheet ? sheet.rowNumbers : undefined;
+    for (let i = sparse ? firstExcelRowAtOrAfter(sparse, rowNumber) : 0; rowNumber <= bounds.lastRow; rowNumber++, column = bounds.firstColumn) {
       if (sparse) {
         if (i === sparse.length || sparse[i] > bounds.lastRow) break;
         if (sparse[i] !== rowNumber) column = bounds.firstColumn;
