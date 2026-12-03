@@ -5,7 +5,7 @@ import { testPackagedRecovery } from "./test-alink-packaged-recovery.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile, rm, access, realpath, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -72,17 +72,18 @@ try {
     assert.ok(await exists(receipt.startupShortcut));
     assert.ok(await exists(join(home,".alink-home")));
   };
-  // Do not map the installed native addon into the test process: Windows may
-  // keep that image locked after close(). This lease caller is outside the install.
-  const {acquireAlinkLifecycleLock}=await import(pathToFileURL(join(source,"app","dist","alink-lifecycle-lock.js")).href);
+  // Acquire the actual cross-runtime lease without loading a native addon
+  // from the installed app or extracted fixture (Windows maps it until exit).
   console.log("ALINK_OFFLINE_INSTALL: junction install and owner CLI verified");
-  const release=acquireAlinkLifecycleLock(join(home,"state"));
+  await mkdir(join(home,"state"),{recursive:true});
+  const lease=new DatabaseSync(join(home,"state","alink-lifecycle.sqlite"));
+  lease.exec("BEGIN IMMEDIATE");
   try {
     const blocked=ps(uninstaller);
     assert.notEqual(blocked.status,0,blocked.stdout);
     assert.match(blocked.stdout+blocked.stderr,/Another Alink host or maintenance operation/);
     await retained();
-  } finally {release();}
+  } finally {lease.close();}
   console.log("ALINK_OFFLINE_INSTALL: external lifecycle lease blocked uninstall");
   const legacyPort=createServer().listen({host:"127.0.0.1",port:adminPort});
   await once(legacyPort,"listening");
