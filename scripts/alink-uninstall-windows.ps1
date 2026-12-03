@@ -5,7 +5,16 @@ $node = Join-Path $PSScriptRoot 'runtime\node.exe'
 $destination = Get-AlinkPhysicalPath $node $PSScriptRoot
 $receiptPath = Join-Path $destination 'alink-install.json'
 if (-not (Test-Path -LiteralPath $receiptPath -PathType Leaf)) { throw 'Alink installation receipt missing; refusing removal.' }
-$receiptHash = (Get-FileHash -LiteralPath $receiptPath -Algorithm SHA256).Hash.ToLowerInvariant()
+# Use .NET directly; Windows PowerShell may run without Get-FileHash on PATH.
+function Get-AlinkSha256([string]$FilePath) {
+  $digest = [Security.Cryptography.SHA256]::Create()
+  try {
+    $stream = [IO.File]::OpenRead($FilePath)
+    try { return [BitConverter]::ToString($digest.ComputeHash($stream)).Replace('-','').ToLowerInvariant() }
+    finally { $stream.Dispose() }
+  } finally { $digest.Dispose() }
+}
+$receiptHash = Get-AlinkSha256 $receiptPath
 $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
 if ($receipt.product -ne 'Alink' -or $receipt.schema -ne 1 -or (Get-AlinkPhysicalPath $node $receipt.destination) -ne $destination) { throw 'Alink installation identity mismatch.' }
 $dataHome = Get-AlinkPhysicalPath $node $receipt.dataDirectory
@@ -41,7 +50,7 @@ if ($receipt.startupShortcut -and (Test-Path -LiteralPath $receipt.startupShortc
   $shortcut = $receipt.startupShortcut
   $startup = [Environment]::GetFolderPath('Startup')
   $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
-  $shortcutHash = (Get-FileHash -LiteralPath $shortcut -Algorithm SHA256).Hash.ToLowerInvariant()
+  $shortcutHash = Get-AlinkSha256 $shortcut
   $launcherArg = [regex]::Match($link.Arguments, '^"([^"]+)"$')
   if ((Split-Path -Parent $shortcut) -ne $startup -or (Split-Path -Leaf $shortcut) -notmatch '^Alink-[A-F0-9]{12}\.lnk$' -or -not $launcherArg.Success -or
       (Get-AlinkPhysicalPath $node ($launcherArg.Groups[1].Value)) -ne (Join-Path $destination 'start-alink.vbs') -or
