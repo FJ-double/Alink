@@ -84,7 +84,13 @@ try {
     await mkdir(runtime);
     await copyFile(process.execPath, join(runtime, "node.exe"));
     await writeFile(join(app, "dist", "alink-cli.js"), fixtureCli);
-    for (const name of ["alink-install-windows.ps1", "alink-uninstall-windows.ps1"]) {
+    // Leave lifecycle/legacy-port fault injection to the real offline-package smoke.
+    await writeFile(join(app, "dist", "alink-home.js"), 'exports.loadAlinkConfig=()=>({stateDir:"fixture",liteAdminPort:0});');
+    await writeFile(join(app, "dist", "alink-maintenance.js"), "exports.withAlinkIdleState=async (_dir,cb)=>cb();");
+    await writeFile(join(app, "dist", "alink-installation-journal.js"),
+      'exports.assertAlinkInstallationSettled=async()=>{};exports.inspect=async p=>require("node:fs").existsSync(p);');
+    for (const name of ["alink-install-windows.ps1", "alink-uninstall-windows.ps1",
+      "alink-windows-path.ps1", "alink-windows-uninstall-guard.mjs"]) {
       await cp(join(scripts, name), join(source, name));
     }
     await cp(join(scripts, "alink-installed-cli.ps1"), join(source, "alink.ps1"));

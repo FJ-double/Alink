@@ -7,13 +7,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Alink requires Windows x64 and 64-bit PowerShell.' }
-$Source = [IO.Path]::GetFullPath($PSScriptRoot)
-$Destination = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
-$DataDirectory = [IO.Path]::GetFullPath($DataDirectory).TrimEnd('\')
-if ($Destination -eq $DataDirectory -or $DataDirectory.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase) -or $Destination.StartsWith($DataDirectory+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Installation and data directories must be separate.' }
-if ($Destination -eq $Source -or $Destination.StartsWith($Source+'\',[StringComparison]::OrdinalIgnoreCase) -or $Source.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Use a new installation directory separate from the extracted package.' }
+. (Join-Path $PSScriptRoot 'alink-windows-path.ps1')
+$packageNode = Join-Path $PSScriptRoot 'runtime\node.exe'
+if (-not (Test-Path -LiteralPath $packageNode -PathType Leaf)) { throw 'Offline runtime missing.' }
+$Source = Get-AlinkPhysicalPath $packageNode $PSScriptRoot
+$Destination = Get-AlinkPhysicalPath $packageNode ([IO.Path]::GetFullPath($Destination))
+$DataDirectory = Get-AlinkPhysicalPath $packageNode ([IO.Path]::GetFullPath($DataDirectory))
+if ((Test-AlinkPathContains $Destination $DataDirectory) -or (Test-AlinkPathContains $DataDirectory $Destination)) { throw 'Installation and data directories must be separate.' }
+if ((Test-AlinkPathContains $Source $Destination) -or (Test-AlinkPathContains $Destination $Source)) { throw 'Use a new installation directory separate from the extracted package.' }
 if (Test-Path -LiteralPath $Destination) { throw "Destination already exists: $Destination" }
-if (-not (Test-Path -LiteralPath (Join-Path $Source 'runtime\node.exe'))) { throw 'Offline runtime missing.' }
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\package.json') | ConvertFrom-Json
 $build = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\build-info.json') | ConvertFrom-Json
 if ($manifest.name -cne 'alink-local' -or $manifest.version -isnot [string] -or -not $manifest.version -or
@@ -38,7 +40,7 @@ $stage = Join-Path $parent ('.alink-install-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 $published = $false
 try {
-  foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1')) {
+  foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1','alink-windows-path.ps1','alink-windows-uninstall-guard.mjs')) {
     Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $stage -Recurse
   }
   $node = Join-Path $Destination 'runtime\node.exe'

@@ -4,7 +4,7 @@ import { once } from "node:events";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { createHash } from "node:crypto";
 import filesystem from "node:fs/promises";
-import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
@@ -698,7 +698,25 @@ test("Alink preserves launch identity and verifies the updated runtime from its 
 
 test("Alink can restore an interrupted installation switch after the updater process dies", { timeout: process.env.ALINK_TEST_PACKAGE_ROOT ? 120_000 : 15_000 }, async t => {
   const f = await activationFixture(t);
-  const options = { stateDir: f.stateDir, destination: f.destination, workspace: f.workspace, currentVersion: f.currentVersion, version: f.version };
+  let updateDestination=f.destination;
+  if (process.platform === "win32") {
+    const alias=join(dirname(f.destination),"junction-parent");
+    await symlink(dirname(f.destination),alias,"junction");
+    updateDestination=join(alias,"installed");
+    const receiptPath=join(f.destination,"alink-install.json");
+    const receipt=JSON.parse(await readFile(receiptPath,"utf8"));
+    // Foreign/moved installations remain ineligible; a legacy same-install
+    // lexical junction is accepted both before updating and by rollback.
+    await writeFile(receiptPath,JSON.stringify({...receipt,destination:join(alias,"foreign")}));
+    await assert.rejects(readInstalledAlinkVersion(f),/does not match the target/);
+    for (const directory of [f.destination,f.candidate]) {
+      const file=join(directory,"alink-install.json");
+      const original=JSON.parse(await readFile(file,"utf8"));
+      await writeFile(file,JSON.stringify({...original,destination:updateDestination,dataDirectory:join(alias,"data")}));
+    }
+    assert.equal(await readInstalledAlinkVersion({...f,destination:updateDestination}),f.previousVersion);
+  }
+  const options = { stateDir: f.stateDir, destination: updateDestination, workspace: f.workspace, currentVersion: f.currentVersion, version: f.version };
   // In the distribution gate, use only the extracted runtime for the updater
   // and recovery CLI. The outer test still owns a synthetic, disposable database.
   const bundle = process.env.ALINK_TEST_PACKAGE_ROOT;
@@ -762,7 +780,7 @@ test("Alink can restore an interrupted installation switch after the updater pro
 
   // Exercise recovery with no runnable directory at the stable install path.
   await rename(f.destination, f.previous);
-  assert.deepEqual(JSON.parse((await recover(f.destination)).stdout), { restored: true });
+  assert.deepEqual(JSON.parse((await recover(updateDestination)).stdout), { restored: true });
   assert.deepEqual(JSON.parse((await recover(f.destination)).stdout), { restored: false });
   assert.equal(await f.readVersion(f.destination), f.previousVersion);
   assert.equal(await f.readVersion(f.candidate), f.version);
