@@ -1,8 +1,10 @@
 import { realpath } from "node:fs/promises";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { resolve } from "node:path";
 import * as z from "zod/v4";
 import { AccessDeniedError, canonicalPathIdentity, isPathInsideRoot, resolveCanonicalAllowedPath } from "./roots.js";
 import type { ServerConfig } from "./config.js";
+import type { ActiveLiteRoots } from "./alink-active-roots.js";
 
 export const liteRootRuleSchema = z.object({
   path: z.string().min(1),
@@ -12,7 +14,7 @@ export const liteRootRuleSchema = z.object({
 export type LiteRootRule = z.output<typeof liteRootRuleSchema>;
 export type LitePermission = "read" | "write" | "delete" | "shell" | "agent";
 
-function closestRules(target: string, rules: LiteRootRule[], pathOf: (rule: LiteRootRule, index: number) => string | undefined) {
+function closestRules(target: string, rules: readonly LiteRootRule[], pathOf: (rule: LiteRootRule, index: number) => string | undefined) {
   let depth = -1;
   const closest: LiteRootRule[] = [];
   rules.forEach((rule, index) => {
@@ -26,10 +28,21 @@ function closestRules(target: string, rules: LiteRootRule[], pathOf: (rule: Lite
   return closest;
 }
 
+const requestPolicy = new AsyncLocalStorage<{ config: ServerConfig; policy: ActiveLiteRoots }>();
+export function currentLiteRootPolicy(config: ServerConfig): ActiveLiteRoots | undefined {
+  const request = requestPolicy.getStore();
+  return request?.config === config ? request.policy : config.liteRootPolicy?.();
+}
+export function withLiteRootPolicy<T>(config: ServerConfig, run: () => T): T {
+  const policy = config.liteRootPolicy?.();
+  return policy ? requestPolicy.run({ config, policy }, run) : run();
+}
+
 export async function authorizeLitePath(config: ServerConfig, path: string, cwd: string,
   required?: LitePermission | readonly LitePermission[]): Promise<string> {
-  const rules = config.liteRootRules;
-  if (!required || rules === undefined) return resolveCanonicalAllowedPath(path, cwd, config.allowedRoots);
+  const policy = currentLiteRootPolicy(config) ?? config;
+  const rules = policy.liteRootRules;
+  if (!required || rules === undefined) return resolveCanonicalAllowedPath(path, cwd, [...policy.allowedRoots]);
   const permissions = typeof required === "string" ? [required] : required;
   // Share directory resolutions only within this authorization decision.
   const roots = new Map<string, Promise<string>>();
@@ -38,7 +51,7 @@ export async function authorizeLitePath(config: ServerConfig, path: string, cwd:
     if (!result) { result = realpath(path); roots.set(path, result); }
     return result;
   };
-  const canonical = await resolveCanonicalAllowedPath(path, cwd, config.allowedRoots, resolveRoot);
+  const canonical = await resolveCanonicalAllowedPath(path, cwd, [...policy.allowedRoots], resolveRoot);
   const logicalRoots = rules.map(rule => resolve(rule.path));
   const logical = closestRules(resolve(cwd, path), rules, (_rule, index) => logicalRoots[index]);
   const physicalRoots = await Promise.all(logicalRoots.map(root => resolveRoot(root).catch(() => undefined)));

@@ -121,7 +121,9 @@ test("Alink real browser pairs, tries a read-only sample, then edits advanced se
   assert.match(await evaluate("document.getElementById('adminListener').textContent"), new RegExp(":" + address.port + "$"));
   assert.equal(await evaluate("document.getElementById('macRecovery').hidden"), process.platform !== "darwin");
   await evaluate("document.getElementById('addRoot').click();document.querySelector('[data-root-path]').value=" + JSON.stringify(allowed));
-  await evaluate("document.querySelector('#roots input[value=write]').checked=true;document.querySelector('#tools input[value=exec_command]').checked=false");
+  await evaluate("window.confirm=()=>true;document.querySelector('#roots input[value=write]').checked=true;document.getElementById('applyRoots').click()");
+  await waitFor("document.getElementById('rootApplyResult').textContent.includes('立即生效')");
+  await evaluate("document.querySelector('#tools input[value=exec_command]').checked=false");
   await evaluate("document.querySelector('[data-id=codex] details button').click();document.querySelector('[data-id=codex] [data-env-name]').value='BROWSER_FIXTURE';document.querySelector('[data-id=codex] [data-env-value]').value='test-only';document.getElementById('save').click()");
   await waitFor("!document.getElementById('save').disabled && document.getElementById('pendingState').textContent.includes('等待')");
   const saved = loadDevspaceFiles(env).config;

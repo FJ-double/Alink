@@ -23,6 +23,7 @@ import { registerSystemProcessTool } from "./tool-surfaces/terminal-sessions.js"
 import { ToolActivityTracker, withTrackedToolHandlers } from "./tool-activity.js";
 import { DEVSPACE_VERSION } from "./version.js";
 import { hasAlinkWork } from "./alink-lifecycle-lock.js";
+import { withLiteRootPolicy } from "./alink-root-policy.js";
 
 function rpcError(res: Response, status: number, code: number, message: string) {
   res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
@@ -46,7 +47,7 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
   const documents = new NativeDocumentExecutor();
   const jobs = createAlinkDocumentJobs(config.stateDir, processSessions);
   const bind = compileMcpRegistrationSurface(target => {
-    const tracked = withTrackedToolHandlers(target, tracker.track);
+    const tracked = withTrackedToolHandlers(target, run => tracker.track(() => withLiteRootPolicy(config, run)));
     const server = config.liteAllowedTools === undefined ? tracked : restrictMcpTools(tracked, config.liteAllowedTools);
     const context = { server, config, processSessions };
     registerLiteTools(context);
