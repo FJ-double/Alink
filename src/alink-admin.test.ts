@@ -195,7 +195,17 @@ test("Alink launch CLI pairs only with its own profile; first-run setup is read-
   }
   assert.equal((await post("/api/setup", { revision: settings.revision, directory: selected }, { ...authentication, Origin: "" })).status, 401);
   assert.deepEqual(await readFile(join(home, "config.jsonc")), before);
-  const success = await post("/api/setup", { revision: settings.revision, directory: selected }, authentication);
+  assert.equal((await post("/api/tokens", { name: "pre-existing first-run client", allowedTools: ["read"] }, authentication)).status, 201);
+  const firstRun = { revision: settings.revision, directory: selected };
+  const unreviewed = await post("/api/setup", firstRun, authentication);
+  assert.equal(unreviewed.status, 409);
+  const firstReview = await unreviewed.json();
+  assert.equal(firstReview.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.deepEqual(firstReview.review.tokenNames, ["pre-existing first-run client"]);
+  assert.equal(firstReview.review.oauthClients, true);
+  assert.deepEqual(await readFile(join(home, "config.jsonc")), before);
+  assert.equal((await post("/api/setup", { revision: settings.revision, accessReview: firstReview.review.id }, authentication)).status, 409);
+  const success = await post("/api/setup", { ...firstRun, accessReview: firstReview.review.id }, authentication);
   assert.equal(success.status, 200, success.ok ? undefined : await success.clone().text());
   assert.deepEqual(await success.json(), { root: selected, restartRequired: true });
   assert.equal((await post("/api/setup", { revision: settings.revision }, authentication)).status, 409);

@@ -221,6 +221,7 @@ test("Hot folder updates are immediately visible to the same client, review acce
   assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
   assert.deepEqual(review.review.paths, [addedRoot]);
   assert.deepEqual(review.review.tokenNames, ["existing-reader"]);
+  assert.equal(review.review.oauthClients, true);
   assert.equal(readActiveLiteRoots(config.stateDir).revision, initialDisk.revision);
   assert.equal((await api("roots", { ...proposal, rules: [oldRule, addedRule, rule(rejectedRoot)], accessReview: review.review.id }, "PUT")).status, 409);
   assert.equal((await api("tokens", { name: "another-reader", allowedTools: ["read"] })).status, 201);
@@ -264,6 +265,44 @@ test("Hot folder updates are immediately visible to the same client, review acce
     stable.revision, () => () => { throw new Error("fixture commit failed"); }), /fixture commit failed/);
   assert.deepEqual(readActiveLiteRoots(config.stateDir), stable);
   assert.deepEqual(service.status().rootPolicy, stable);
+
+  // Both managed staging routes need the same explicit access review while stopped.
+  await service.change("stop");
+  const stopped = await (await api("settings")).json();
+  assert.equal(stopped.activeRootsRevision, null);
+  const stagedRoots = { revision: stopped.revision, activeRootsRevision: null, rules: [oldRule, addedRule] };
+  const blockedStopped = await api("roots", stagedRoots, "PUT");
+  assert.equal(blockedStopped.status, 409);
+  const stoppedReview = await blockedStopped.json();
+  assert.equal(stoppedReview.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.equal(stoppedReview.review.oauthClients, true);
+  assert.deepEqual(stoppedReview.review.tokenNames.sort(), ["another-reader", "existing-reader"]);
+  const legacy = { ...cold, revision: stopped.revision, roots: [oldRoot, addedRoot], rootRules: [oldRule, addedRule] };
+  const blockedLegacy = await api("settings", { ...legacy, accessReview: stoppedReview.review.id }, "PUT");
+  assert.equal(blockedLegacy.status, 409);
+  const legacyReview = await blockedLegacy.json();
+  assert.equal(legacyReview.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.equal(legacyReview.review.oauthClients, true);
+  assert.deepEqual(legacyReview.review.tokenNames.sort(), ["another-reader", "existing-reader"]);
+  assert.deepEqual(loadDevspaceFiles(env).config.workspaces.allowedRoots, [oldRoot]);
+  assert.deepEqual(readActiveLiteRoots(config.stateDir), stable);
+  const savedStopped = await api("roots", { ...stagedRoots, accessReview: stoppedReview.review.id }, "PUT");
+  assert.equal(savedStopped.status, 200, savedStopped.ok ? undefined : await savedStopped.clone().text());
+  const staged = await savedStopped.json();
+  assert.equal(staged.applied, false);
+  assert.equal(staged.activeRootsRevision, null);
+  assert.deepEqual(readActiveLiteRoots(config.stateDir), stable);
+  await service.change("start");
+  assert.match(await (await sendMcp("read", { path: file })).text(), /new synthetic folder/);
+  const live = await (await api("settings")).json();
+  const legacyNew = { ...legacy, revision: live.revision, roots: [oldRoot, addedRoot, rejectedRoot], rootRules: [oldRule, addedRule, rule(rejectedRoot)] };
+  const newReview = await api("settings", legacyNew, "PUT");
+  assert.equal(newReview.status, 409);
+  const { review: legacyGrant } = await newReview.json();
+  const approvedLegacy = await api("settings", { ...legacyNew, accessReview: legacyGrant.id }, "PUT");
+  assert.equal(approvedLegacy.status, 200, approvedLegacy.ok ? undefined : await approvedLegacy.clone().text());
+  assert.ok(!service.status().rootPolicy?.allowedRoots.includes(rejectedRoot));
+  assert.deepEqual(loadDevspaceFiles(env).config.workspaces.allowedRoots, [oldRoot, addedRoot, rejectedRoot]);
 });
 
 test("A removed overlapping deny root is not an unreviewed hot restriction", () => {
@@ -277,4 +316,7 @@ test("A removed overlapping deny root is not an unreviewed hot restriction", () 
     liteRootRules: [...initial.liteRootRules, rule(independent,true)] });
   assert.deepEqual(newSibling.potentialExpansion, [independent]);
   assert.equal(newSibling.disjointAdditions, true);
+  const legacy = { allowedRoots: [parent], liteRootRules: [rule(parent,true), rule(child,false)] };
+  assert.deepEqual(describeRootPolicyChange(legacy, { allowedRoots: [parent], liteRootRules: [rule(parent,true)] }),
+    { potentialExpansion: [parent], disjointAdditions: false });
 });
