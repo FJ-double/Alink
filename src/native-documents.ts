@@ -89,10 +89,15 @@ function escapeXml(value: string): string {
     .replaceAll('"', "&quot;").replaceAll("'", "&apos;");
 }
 function unescapeXml(value: string): string {
-  return value.replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos);/gi, (_match, entity: string) => {
-    if (entity.startsWith("#x")) return String.fromCodePoint(parseInt(entity.slice(2), 16));
-    if (entity.startsWith("#")) return String.fromCodePoint(parseInt(entity.slice(1), 10));
-    return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[entity] ?? "";
+  return value.replace(/&(#x[\da-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (match, entity: string) => {
+    if (entity.startsWith("#")) {
+      const hex = entity.startsWith("#x"), point = parseInt(entity.slice(hex ? 2 : 1), hex ? 16 : 10);
+      // Leave malformed references literal for the tolerant preview. A changed part still undergoes strict XML validation.
+      if (point > 0x10ffff) return match;
+      const text = String.fromCodePoint(point);
+      return INVALID_WORD_XML_CHARACTER.test(text) ? match : text;
+    }
+    return ({ amp: "&", lt: "<", gt: ">", quot: '"', apos: "'" } as Record<string, string>)[entity] ?? match;
   });
 }
 function requireNonempty(value: string | undefined, label: string): string {
@@ -560,7 +565,7 @@ function countDocxXmlBytes(xml: string, previous: number): number {
 function checkedDocxParts(zip: PizZip): Map<string, string> {
   const result = new Map<string, string>(); let actualBytes = 0;
   for (const part of checkedDocxPartNames(zip)) {
-    const xml = zip.file(part)!.asText();
+    const xml = decodeWordXml(zip.file(part)!.asNodeBuffer());
     actualBytes = countDocxXmlBytes(xml, actualBytes);
     result.set(part, xml);
   }
@@ -571,6 +576,10 @@ const INVALID_WORD_XML_CHARACTER = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD80
 function wordXmlEncoding(bytes: Buffer): "utf-8" | "utf-16le" | "utf-16be" {
   const bom = bytes.length > 1 ? bytes.readUInt16BE(0) : 0;
   return bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+}
+function decodeWordXml(bytes: Buffer, encoding = wordXmlEncoding(bytes)): string {
+  // Keep the original BOM in the text so edits can round-trip the exact encoding marker.
+  return new TextDecoder(encoding, { ignoreBOM: true }).decode(bytes);
 }
 function checkDocxXml(xml: string, part: string, Parser: typeof import("saxes").SaxesParser): void {
   const fail = () => { throw new Error(`Invalid DOCX XML in ${part}; no write performed.`); };
@@ -650,7 +659,7 @@ async function prepareWordEdit(input: DocumentInput, bytes: Buffer, sourceHash: 
   for (const part of checkedDocxPartNames(zip)) {
     const raw = zip.file(part)!.asNodeBuffer(), encoding = wordXmlEncoding(raw);
     // A tolerant preview selects parts to change; unmodified entries retain their exact original bytes.
-    const xml = new TextDecoder(encoding, { ignoreBOM: true }).decode(raw);
+    const xml = decodeWordXml(raw, encoding);
     actualBytes = countDocxXmlBytes(xml, actualBytes);
     const changed = xml.replace(WORD_TEXT_RUN, (_all, start: string, value: string, end: string) => {
       const decoded = unescapeXml(value);
