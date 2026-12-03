@@ -14,15 +14,18 @@ notarized candidate and verification on a clean Mac.
 1. Extract the ZIP and open **Alink.app** in Finder. Leave the app running in
    the Dock. With a browser selected by macOS, its local setup page opens.
 2. Select a small test folder, enable only the permissions and tools required,
-   save and restart through the page. Keep it on the local computer.
+   then select the wizard’s apply action. A fresh profile starts with no
+   allowed folders, read-only tools only, and no shell, Agent, write or
+   delete access. The default browser gets a 60-second one-use pairing
+   grant that starts a 30-minute session in the current tab. Management
+   stays on this computer.
 3. To reopen the page, click Alink's Dock icon or choose **Alink → Open Alink
    Setup**. Choose **Quit Alink** when finished. If safe shutdown was refused
    while work is active, let it finish before retrying.
 
 No existing manual Alink configuration is imported. Desktop data is kept at
 `~/Library/Application Support/Alink/Desktop`, outside the app.
-The prototype does not add a login item, run in the background after Alink
-quits, or create a tunnel. It uses the usual Alink local ports by default
+The prototype does not add a login item, run in the background after a normal quit, or create a tunnel. It uses the usual Alink local ports by default
 (7686 for MCP, 7687 for setup); do not run another default-port instance at
 the same time. Quitting then moving the app to the Trash leaves the data in
 place; remove that data separately only if you no longer need it.

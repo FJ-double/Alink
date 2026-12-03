@@ -6,7 +6,16 @@ Alink is a lightweight local MCP and Agent execution platform derived from TaskQ
 
 Alink development candidates support Windows x64 and macOS arm64. The Windows x64 offline installer includes Node.js and production dependencies. The macOS arm64 archive requires Node.js 22.19 through 26 and pnpm 11.25.0 and includes a user installer with optional LaunchAgent registration. Install the local Agent CLI you intend to use. Alink includes drivers for Codex, Claude, Pi and OpenCode.
 
-On macOS extract the archive and run `node install-macos.mjs install`. This installs into `~/Library/Application Support/Alink/app`, uses the installed Node and pnpm, and initializes `~/.alink`. From that installed directory run `node install-macos.mjs enable-autostart` to start at user login, `owner-token` to retrieve the local owner token, or `uninstall` to stop safely, remove the LaunchAgent and application while retaining the data. Use `--destination` and `--data` on install for an isolated test instance. No sudo is needed. Existing installation directories are never overwritten.
+For the Apple Silicon desktop prototype, extract the desktop ZIP and open
+**Alink.app** in Finder. It includes Node and the production dependencies.
+The app opens its own loopback WebUI in the default browser. A fresh profile
+starts with no allowed folders and only read-only tools. Choose the sample
+folder or a test folder, then apply those explicit settings. No Agent CLI is
+required for this flow. See [the macOS desktop prototype guide](docs/ALINK-MAC-DESKTOP.md)
+for prerequisites, local data, quitting and limitations. This prototype is
+not Developer ID signed or notarized and is not ready for public distribution.
+
+For the macOS terminal installer, extract the Node-required archive and run `node install-macos.mjs install`. This installs into `~/Library/Application Support/Alink/app`, uses the installed Node and pnpm, and initializes `~/.alink`. From that installed directory run `node install-macos.mjs enable-autostart` to start at user login, `owner-token` to retrieve the local owner token, or `uninstall` to stop safely, remove the LaunchAgent and application while retaining the data. Use `--destination` and `--data` on install for an isolated test instance. No sudo is needed. Existing installation directories are never overwritten.
 
 For manual use of the Windows or macOS Node-required archive, install Node.js 22.19 through 26 and pnpm 11.25.0, then install production dependencies with `pnpm install --prod --frozen-lockfile` from the extracted package. Run:
 
@@ -18,7 +27,7 @@ node bin/alink.js serve
 
 Open http://127.0.0.1:7687 and use the owner token locally. Do not send or publish that token. Configure authorized directories and individual permissions, enabled tools and Agents, then save and safely restart from the management page. Create a separate scoped MCP Token for your client. Default MCP URL: http://127.0.0.1:7686/mcp.
 
-Data lives under the user's `.alink` directory; `ALINK_HOME` can select a separate empty directory. The installation never imports the existing TaskQuay configuration. New installations authorize no directories and disable Agents. Shell and Agent permissions are entry permissions, not OS-level sandboxes. A remote client with shell or Agent access may be able to access anything its local OS account can access. Keep the management listener local; expose the MCP endpoint only through an appropriately secured connection.
+Manual installation data lives under the user's `.alink` directory; `ALINK_HOME` can select a separate empty directory. The installation never imports the existing TaskQuay configuration. New installations authorize no directories and disable Agents. Shell and Agent permissions are entry permissions, not OS-level sandboxes. A remote client with shell or Agent access may be able to access anything its local OS account can access. Keep the management listener local; expose the MCP endpoint only through an appropriately secured connection.
 
 Configuration changes are staged until a safe restart. Active jobs block shutdown or restart; do not force-kill the runtime to apply settings. Provider-observed Token usage is available where supported, otherwise unknown.
 
@@ -72,4 +81,4 @@ MIT. See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md. Original copyright and attr
 
 The GitHub Actions workflow at `.github/workflows/alink-ci.yml` validates Windows x64 and macOS arm64. It uses read-only permissions and runs on pushes to the integration, review and main branches, on pull requests, or by manual dispatch when available. A workflow definition is not a passing run; check both jobs for the exact commit before publishing.
 
-Manual dispatch takes the expected package version. The jobs verify the checked-out SHA in the unpacked build, exercise first-install failure and retry, install from the final Windows offline ZIP or extracted macOS archive, simulate an interrupted update and recover via the packaged CLI, then verify safe uninstall and data retention. They do not upload or publish binaries. It also runs the management browser check separately on each platform. To run that check locally, set `ALINK_TEST_CHROMIUM` to the installed Chromium executable and run `node --import tsx --test src/alink-admin-browser.test.ts`.
+Manual dispatch takes the expected package version. The jobs verify the checked-out SHA in the unpacked build, exercise first-install failure and retry, install from the final Windows offline ZIP or extracted macOS archive, simulate an interrupted update and recover via the packaged CLI, then verify safe uninstall and data retention. They also test the desktop setup candidates and run the management browser check separately on each platform. They do not upload or publish binaries. To run that check locally, set `ALINK_TEST_CHROMIUM` to the installed Chromium executable and run `node --import tsx --test src/alink-admin-browser.test.ts`.

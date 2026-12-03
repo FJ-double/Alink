@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -35,7 +35,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: '24.20.0'
+          node-version: '24.23.0'
       - uses: pnpm/action-setup@v4 # version comes from package.json
       - name: Check runner architecture
         run: node -e "if (process.platform !== '${{ matrix.platform }}' || process.arch !== '${{ matrix.arch }}') throw new Error('Unexpected Node platform or architecture')"
@@ -57,9 +57,9 @@ jobs:
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
         run: pnpm package:alink:windows
-      - name: Build the macOS archive
+      - name: Build the macOS desktop ZIP and Node-required archive
         if: runner.os == 'macOS'
-        run: pnpm build:alink
+        run: node scripts/package-alink-macos-desktop.mjs
       - name: Extract the built archive
         run: |
           mkdir releases/alink-unpacked
@@ -90,3 +90,9 @@ jobs:
       - name: Exercise installer from the extracted macOS archive
         if: runner.os == 'macOS'
         run: node scripts/smoke-alink-macos-install.mjs releases/alink-unpacked/install-macos.mjs
+      - name: Exercise the Windows setup EXE and local-UI handoff
+        if: runner.os == 'Windows'
+        run: node scripts/smoke-alink-windows-setup.mjs --require-pair
+      - name: Exercise the macOS desktop ZIP and local pairing
+        if: runner.os == 'macOS'
+        run: node scripts/smoke-alink-macos-desktop.mjs
