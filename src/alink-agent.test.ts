@@ -120,6 +120,16 @@ test("Bounded reply pages preserve Unicode offsets and the UTF-8 JSON budget", (
   assert.equal(pages.join(""), input);
   assert.equal(textPage(input, points.length).text, "");
   assert.throws(() => textPage(input, points.length + 1), /Invalid response offset/);
+  const edges = String.fromCharCode(0, 8, 9, 10, 12, 13, 31, 34, 92, 127, 128, 2047, 2048, 0xd800, 0x61, 0xdc00) + "🙂Z";
+  const codePoints = Array.from(edges);
+  for (let offset = 0; offset <= codePoints.length; offset++) {
+    for (let budget = 0; budget <= 16; budget++) {
+      let end = offset;
+      while (end < codePoints.length && Buffer.byteLength(JSON.stringify(codePoints.slice(offset, end + 1).join(""))) <= budget) end++;
+      assert.deepEqual(textPage(edges, offset, budget),
+        { text: codePoints.slice(offset, end).join(""), offset, nextOffset: end < codePoints.length ? end : null, totalCodePoints: codePoints.length });
+    }
+  }
 });
 
 test("Agent daemon accepts a fragmented UTF-8 frame at its byte limit", { timeout: 10_000 }, async t => {

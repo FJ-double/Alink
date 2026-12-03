@@ -11,6 +11,19 @@ export interface JoinedDocumentTextIndex { readonly codepoints: number; readonly
 export interface DocumentTextView { readonly codepoints: number; slice(start: number, end: number): string }
 const INDEX_STRIDE = 1024;
 const pairWidth = (text: string, at: number): number => text.codePointAt(at)! > 0xffff ? 2 : 1;
+/** Scan exact JSON UTF-8 bytes up to the budget (not including the two quotes). */
+export function jsonStringPrefix(text: string, end = 0, budget = Infinity) {
+  let bytes = 0, points = 0;
+  while (end < text.length) {
+    const point = text.codePointAt(end)!;
+    const size = point < 32 ? (point === 8 || point === 9 || point === 10 || point === 12 || point === 13 ? 2 : 6)
+      : point === 34 || point === 92 ? 2 : point < 128 ? 1 : point < 2048 ? 2
+      : point >= 0xd800 && point <= 0xdfff ? 6 : point <= 0xffff ? 3 : 4;
+    if (!(bytes + size <= budget)) break;
+    bytes += size; points++; end += point > 0xffff ? 2 : 1;
+  }
+  return { bytes, points, end };
+}
 export function buildDocumentTextIndex(text: string): DocumentTextIndex {
   const firstPair = text.search(/[\uD800-\uDBFF][\uDC00-\uDFFF]/);
   const checkpoints: number[] = [];
