@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { testPackagedRecovery } from "./test-alink-packaged-recovery.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -18,8 +21,19 @@ let child, receipt;
 try {
   await mkdir(fixture);await mkdir(allowed);
   await writeFile(join(fixture,"config.jsonc"),"UNCHANGED_TASKQUAY_FIXTURE");
+  const sidecar=JSON.parse(await readFile(zip+".json","utf8"));
+  const hash=createHash("sha256");let bytes=0;
+  for await(const chunk of createReadStream(zip)){ hash.update(chunk);bytes+=chunk.length; }
+  assert.equal(sidecar.sha256,hash.digest("hex"));
+  assert.equal(sidecar.bytes,bytes);
+  assert.equal(sidecar.artifact,"alink-windows-x64-offline.zip");
   execFileSync("tar.exe",["-xf",zip,"-C",root],{windowsHide:true,stdio:"inherit",timeout:120000});
   const source=join(root,"alink-windows-x64");
+  const build=JSON.parse(await readFile(join(source,"app","build-info.json"),"utf8"));
+  assert.equal(build.sourceSha,sidecar.sourceSha);
+  if(process.env.GITHUB_SHA) {assert.equal(build.sourceSha,process.env.GITHUB_SHA);assert.equal(build.dirty,false);}
+  assert.equal(build.platform,"win32");assert.equal(build.arch,"x64");
+  testPackagedRecovery(source);
   const installer=join(source,"alink-install-windows.ps1"), uninstaller=join(dest,"alink-uninstall-windows.ps1");
   checked(ps(installer,["-Destination",dest,"-DataDirectory",home,"-AutoStart"]));
   receipt=JSON.parse((await readFile(join(dest,"alink-install.json"),"utf8")).replace(/^\uFEFF/,""));

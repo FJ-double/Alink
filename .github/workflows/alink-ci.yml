@@ -1,6 +1,7 @@
 name: Alink validation
 on:
   push:
+    branches: [main, review/alink-native, fix/alink-n25-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -26,6 +27,7 @@ jobs:
             arch: arm64
             archive: alink-macos-arm64-node-required.tar.gz
             chromium: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+    timeout-minutes: 45
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
@@ -34,9 +36,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24.20.0'
-      - uses: pnpm/action-setup@v4
-        with:
-          version: '11.25.0'
+      - uses: pnpm/action-setup@v4 # version comes from package.json
       - name: Check runner architecture
         run: node -e "if (process.platform !== '${{ matrix.platform }}' || process.arch !== '${{ matrix.arch }}') throw new Error('Unexpected Node platform or architecture')"
       - name: Check requested candidate version
@@ -47,12 +47,19 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Installer failure and same-path retry regression
+        run: node scripts/test-alink-installers.mjs
       - name: Test management in Chromium
         env:
           ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
         run: node --import tsx --test src/alink-admin-browser.test.ts
       - run: pnpm audit --prod
-      - run: pnpm build:alink
+      - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
+        if: runner.os == 'Windows'
+        run: pnpm package:alink:windows
+      - name: Build the macOS archive
+        if: runner.os == 'macOS'
+        run: pnpm build:alink
       - name: Extract the built archive
         run: |
           mkdir releases/alink-unpacked
@@ -77,3 +84,9 @@ jobs:
         run: node releases/alink-unpacked/bin/alink.js verify-update-runtime
       - name: Test the extracted runtime
         run: node scripts/smoke-alink-package.mjs releases/alink-unpacked
+      - name: Exercise the final Windows offline ZIP and its bundled Node
+        if: runner.os == 'Windows'
+        run: node scripts/smoke-alink-offline.mjs
+      - name: Exercise installer from the extracted macOS archive
+        if: runner.os == 'macOS'
+        run: node scripts/smoke-alink-macos-install.mjs releases/alink-unpacked/install-macos.mjs

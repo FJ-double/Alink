@@ -70,6 +70,6 @@ MIT. See LICENSE, NOTICE and THIRD_PARTY_NOTICES.md. Original copyright and attr
 
 ## Continuous integration
 
-The GitHub Actions workflow at `.github/workflows/alink-ci.yml` validates Windows x64 and macOS arm64. It uses read-only repository permissions and runs on pushes, pull requests, or manual dispatch.
+The GitHub Actions workflow at `.github/workflows/alink-ci.yml` validates Windows x64 and macOS arm64. It uses read-only permissions and runs on pushes to the integration, review and main branches, on pull requests, or by manual dispatch when available. A workflow definition is not a passing run; check both jobs for the exact commit before publishing.
 
-The candidate run takes the version from `package.json` as an explicit input. The template checks the unpacked archive against the workflow commit, installs its frozen production dependencies and tests the extracted runtime. It also runs the management browser check separately on each platform. To run that check locally, set `ALINK_TEST_CHROMIUM` to the installed Chromium executable and run `node --import tsx --test src/alink-admin-browser.test.ts`.
+Manual dispatch takes the expected package version. The jobs verify the checked-out SHA in the unpacked build, exercise first-install failure and retry, install from the final Windows offline ZIP or extracted macOS archive, simulate an interrupted update and recover via the packaged CLI, then verify safe uninstall and data retention. They do not upload or publish binaries. It also runs the management browser check separately on each platform. To run that check locally, set `ALINK_TEST_CHROMIUM` to the installed Chromium executable and run `node --import tsx --test src/alink-admin-browser.test.ts`.

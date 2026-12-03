@@ -9,7 +9,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import Database from "better-sqlite3";
 import { checkAlinkUpdate, receiveAlinkUpdate } from "./alink-update.js";
@@ -696,11 +696,19 @@ test("Alink preserves launch identity and verifies the updated runtime from its 
   assert.deepEqual(f.readDatabase(), { value: "migrated", migrations: [...f.installedPlan, f.nextMigration] });
 });
 
-test("Alink can restore an interrupted installation switch after the updater process dies", { timeout: 15_000 }, async t => {
+test("Alink can restore an interrupted installation switch after the updater process dies", { timeout: process.env.ALINK_TEST_PACKAGE_ROOT ? 120_000 : 15_000 }, async t => {
   const f = await activationFixture(t);
   const options = { stateDir: f.stateDir, destination: f.destination, workspace: f.workspace, currentVersion: f.currentVersion, version: f.version };
-  const entrypoint = new URL("./alink-update-activation.ts", import.meta.url).href;
-  const updater = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
+  // In the distribution gate, use only the extracted runtime for the updater
+  // and recovery CLI. The outer test still owns a synthetic, disposable database.
+  const bundle = process.env.ALINK_TEST_PACKAGE_ROOT;
+  const windowsOffline = bundle && process.platform === "win32";
+  const app = bundle ? (windowsOffline ? join(bundle, "app") : bundle) : undefined;
+  const node = windowsOffline ? join(bundle!, "runtime", "node.exe") : process.execPath;
+  const entrypoint = app ? pathToFileURL(join(app, "dist", "alink-update-activation.js")).href
+    : new URL("./alink-update-activation.ts", import.meta.url).href;
+  const imports = app ? [] : ["--import", import.meta.resolve("tsx")];
+  const updater = spawn(node, [...imports, "--input-type=module", "--eval", `
     import { activateAlinkInstallation } from ${JSON.stringify(entrypoint)};
     await activateAlinkInstallation({ ...${JSON.stringify(options)}, validate: async () => {
       process.stdout.write('switched');
@@ -719,7 +727,8 @@ test("Alink can restore an interrupted installation switch after the updater pro
   assert.deepEqual(f.readDatabase(), { value: "migrated", migrations: [...f.installedPlan, f.nextMigration] });
   await assert.rejects(assertAlinkInstallationSettled(f.stateDir), /switch was interrupted/);
   const cli = fileURLToPath(new URL("./alink-cli.ts", import.meta.url));
-  const blocked = spawn(process.execPath, ["--import", "tsx", cli, "serve"], { env: f.env, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
+  const packagedOrSourceCLI = app ? join(app, "bin", "alink.js") : cli;
+  const blocked = spawn(node, [...imports, packagedOrSourceCLI, "serve"], { env: f.env, stdio: ["ignore", "ignore", "pipe"], windowsHide: true });
   f.started.push(blocked);
   let stderr = "";
   blocked.stderr?.setEncoding("utf8").on("data", bytes => { stderr += bytes; });
@@ -727,9 +736,9 @@ test("Alink can restore an interrupted installation switch after the updater pro
   assert.equal((await stopped)[0], 1);
   assert.match(stderr, /installation switch was interrupted/);
   const execute = promisify(execFile);
-  const recover = (destination: string, cwd?: string) => execute(process.execPath,
-    ["--import", import.meta.resolve("tsx"), cli, "recover-installation", "--destination", destination],
-    { cwd, env: f.env, windowsHide: true, timeout: 5000 });
+  const recover = (destination: string, cwd?: string) => execute(node,
+    [...imports, packagedOrSourceCLI, "recover-installation", "--destination", destination],
+    { cwd, env: f.env, windowsHide: true, timeout: app ? 20_000 : 5000 });
   await assert.rejects(recover(join(dirname(f.destination), "other")), /targets another directory/);
   await assert.rejects(recover(f.destination, f.destination), /separate Alink package and working directory/);
   assert.equal(await f.readVersion(f.destination), f.version);
