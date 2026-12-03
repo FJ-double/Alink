@@ -31,7 +31,8 @@ test("Alink GUI script parses", () => {
 });
 
 test("Alink local administration saves settings and issues scoped credentials without exposing secrets", async t => {
-  const root = await mkdtemp(join(tmpdir(), "alink-admin-"));
+  // macOS tmpdir can use a /var alias; seed the same physical root the API will store.
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-admin-")));
   const cwd = join(root, "allowed");
   await mkdir(cwd);
   const env = writeTestDevspaceConfig(join(root, "config"), {
