@@ -256,6 +256,30 @@ test("Document workers reuse a warm parser, allow parallel work, and retire afte
   assert.match(await read(a), /updated/);
 });
 
+test("Sparse XLSX document pages preserve range, row order and cross-sheet cursors", async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-sparse-rows-"));
+  const executor = new NativeDocumentExecutor();
+  t.after(async () => { await executor.close(); await rm(root, { recursive: true, force: true }); });
+  const path = join(root, "sparse.xlsx");
+  const book = new ExcelJS.Workbook();
+  const first = book.addWorksheet("Sparse");
+  for (let i = 1; i <= 61; i++) first.getCell("C" + i * 137).value = "发现🙂";
+  first.getCell("A20000").value = "not selected";
+  book.addWorksheet("Second").getCell("B3000").value = "发现🙂";
+  await writeFile(path, Buffer.from(await book.xlsx.writeBuffer()));
+  const input = { action: "search" as const, path, find: "发现🙂" };
+  const head = JSON.parse(await executor.execute(path, input));
+  assert.equal(head.matches.length, 60);
+  assert.equal(head.matches[59].cell, "C8220");
+  const tail = JSON.parse(await executor.execute(path, { ...input, cursor: head.next_cursor }));
+  assert.deepEqual(tail.matches.map(({ sheet, cell }: { sheet: string; cell: string }) => [sheet, cell]), [
+    ["Sparse", "C8357"], ["Second", "B3000"],
+  ]);
+  assert.equal(tail.next_cursor, null);
+  const bounded = JSON.parse(await executor.execute(path, { action: "inspect", path, sheet: "Sparse", range: "B100:C300" }));
+  assert.deepEqual(bounded.cells.map(({ cell }: { cell: string }) => cell), ["C137", "C274"]);
+});
+
 test("Document workers return edited PDF and DOCX bytes and exact source backups", async t => {
   const root = await mkdtemp(join(tmpdir(), "alink-document-transfers-"));
   const executor = new NativeDocumentExecutor();
