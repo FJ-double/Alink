@@ -1080,15 +1080,19 @@ if(q.type==="get_session_stats")reply({sessionId:id,tokens:{input:8,output:2,cac
   const [a,b]=await Promise.all([reserve(),reserve()]);
   const port=(a.address() as {port:number}).port,adminPort=(b.address() as {port:number}).port;
   await Promise.all([a,b].map(s=>new Promise<void>((yes,no)=>s.close(e=>e?no(e):yes()))));
+  const faultTools=["exec_command","write_stdin","terminal_sessions","recover_tasks","agent_task"];
+  // This recovery fixture deliberately enables controlled commands/Agents.
+  // New real profiles must keep the default restricted to read-only tools.
   setDevspaceConfigValues([
     {path:["server","port"],value:port},{path:["ui","liteAdminPort"],value:adminPort},
+    {path:["tools","liteAllowedTools"],value:faultTools},
     {path:["workspaces","allowedRoots"],value:[cwd]},
     {path:["workspaces","liteRootRules"],value:[{path:cwd,read:true,write:true,delete:true,shell:true,agent:true}]},
     {path:["subagents"],value:{enabled:true,instructions:"on-demand",providers:[{id:"pi",enabled:true,writeMode:"read_only",env:{PI_COMMAND:piCommand}}]}},
     {path:["logging","level"],value:"silent"},
   ],env);
   const config=loadAlinkConfig(env),store=new StaticTokenStore(config.stateDir);
-  const {token}=store.create({name:"fault",allowedTools:["exec_command","write_stdin","terminal_sessions","recover_tasks","agent_task"]});
+  const {token}=store.create({name:"fault",allowedTools:faultTools});
   store.close();
   const mcp="http://127.0.0.1:"+port,admin="http://127.0.0.1:"+adminPort;
   const cli=fileURLToPath(new URL("./alink-cli.ts",import.meta.url));
