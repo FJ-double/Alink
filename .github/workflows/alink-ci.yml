@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -61,6 +61,48 @@ jobs:
       - name: Test isolated N32 local consent and MCP revocation
         if: github.ref == 'refs/heads/fix/alink-n32-integration'
         run: node --import tsx --test experiments/n32-device-consent/store.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
+      - name: Test isolated N33 macOS process groups (inert)
+        if: github.ref == 'refs/heads/fix/alink-n33-integration' && runner.os == 'macOS'
+        timeout-minutes: 2
+        env:
+          ALINK_N33_OFFLINE_CLOUDFLARED: ''
+        run: node --import tsx --test experiments/n33-macos-connector-lifecycle/owned-process-group.test.mjs experiments/n33-macos-connector-lifecycle/controller.test.mjs
+      - name: Test isolated N33 Windows Jobs (inert)
+        if: github.ref == 'refs/heads/fix/alink-n33-integration' && runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $lab = Join-Path $env:RUNNER_TEMP ('alink-n33-owned-job-' + [Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($lab)
+          $fixture = $null
+          try {
+            Copy-Item -LiteralPath ./experiments/n33-windows-owned-job/owned-job-fixture.cs -Destination $lab
+            $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+            $exe = Join-Path $lab 'owned-job-fixture.exe'
+            & $csc /nologo /target:exe /platform:x64 /optimize+ ('/out:' + $exe) (Join-Path $lab 'owned-job-fixture.cs')
+            if ($LASTEXITCODE -ne 0) { throw 'Owned Job fixture compile failed' }
+            $fixture = Start-Process -FilePath $exe -NoNewWindow -PassThru
+            if (!$fixture.WaitForExit(45000)) { throw 'Owned Job fixture exceeded its 45-second budget' }
+            if ($fixture.ExitCode -ne 0) { throw "Owned Job fixture failed: $($fixture.ExitCode)" }
+          } finally {
+            $mayRemoveLab = $true
+            if ($null -ne $fixture) {
+              if (!$fixture.HasExited) {
+                try {
+                  $fixture.Kill()
+                  $mayRemoveLab = $fixture.WaitForExit(5000)
+                } catch {
+                  $mayRemoveLab = $fixture.HasExited
+                }
+              }
+              $fixture.Dispose()
+            }
+            if ($mayRemoveLab) {
+              Remove-Item -LiteralPath $lab -Recurse -Force
+            } else {
+              Write-Warning 'Owned fixture exit not confirmed; temporary lab left for runner cleanup'
+            }
+          }
       - run: pnpm audit --prod
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
