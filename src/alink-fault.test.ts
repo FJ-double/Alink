@@ -543,6 +543,8 @@ test("DOCX edits reject illegal XML and preserve exact bytes of untouched parts"
     { bytes: make(word), replacement: "Lone" + String.fromCharCode(0xd800), error: /not permitted in XML 1.0/ },
     { bytes: make(badBytes(word, "Before")), replacement: "after", error: /Invalid DOCX XML encoding in word\/document\.xml/ },
     { bytes: make(word.replace("</w:p>", "")), replacement: "after", error: /Invalid DOCX XML in word\/document\.xml/ },
+    { bytes: make(word, Buffer.from(headerXml.replace("Header note", "Header marker &#x110000;"))),
+      replacement: "after", error: /Invalid DOCX XML in word\/header1\.xml/ },
     { bytes: make(word, badBytes(headerXml.replace("Header note", "Header marker"), "Header")),
       replacement: "after", error: /Invalid DOCX XML encoding in word\/header1\.xml/ },
   ];
@@ -557,7 +559,7 @@ test("DOCX edits reject illegal XML and preserve exact bytes of untouched parts"
 
   // The malformed header is not selected for replacement. It must not prevent
   // the valid body edit or be silently transcoded during the save.
-  const untouchedHeader = badBytes(headerXml, "Header");
+  const untouchedHeader = badBytes(headerXml.replace("Header note", "Header note &#x110000;"), "Header");
   const valid = [
     { bytes: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(word)]), encoding: "utf-8" },
     { bytes: Buffer.from("\uFEFF" + word.replace("UTF-8", "UTF-16"), "utf16le"), encoding: "utf-16le" },
@@ -566,6 +568,8 @@ test("DOCX edits reject illegal XML and preserve exact bytes of untouched parts"
   for (const [i, { bytes, encoding }] of valid.entries()) {
     const original = make(bytes, untouchedHeader), path = join(root, "valid-" + i + ".docx");
     await writeFile(path, original);
+    const before = JSON.parse(await executor.execute(path, { action: "inspect", path }));
+    assert.ok(before.text.startsWith("Before & marker 🙂 �"));
     const replacement = "中文 & <🙂> � $& $$\t\n\r";
     const receipt = JSON.parse(await executor.execute(path, { action: "text_replace", path, find: "marker", replacement }));
     assert.equal(receipt.replacements, 1);
@@ -575,6 +579,11 @@ test("DOCX edits reject illegal XML and preserve exact bytes of untouched parts"
     const expected = "中文 &amp; &lt;🙂&gt; � $&amp; $$\t\n&#13;";
     assert.equal(decode.decode(changed.file(doc)!.asNodeBuffer()), decode.decode(bytes).replace("marker", () => expected));
     assert.deepEqual(changed.file(header)!.asNodeBuffer(), untouchedHeader);
+    const inspection = JSON.parse(await executor.execute(path, { action: "inspect", path }));
+    assert.ok(inspection.text.startsWith(`Before & ${replacement} 🙂 �`));
+    assert.ok(inspection.text.includes("&#x110000;"));
+    const search = JSON.parse(await executor.execute(path, { action: "search", path, find: replacement }));
+    assert.deepEqual(search.parts, [doc]);
   }
 });
 
