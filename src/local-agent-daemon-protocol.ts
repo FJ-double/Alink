@@ -52,6 +52,7 @@ export interface LocalAgentDaemonStatus {
   endpoint: string;
   startedAt: string;
   activeTurns: number;
+  activeAdmissions?: number;
   runtimeCount: number;
   clientConnections: number;
 }
@@ -294,8 +295,15 @@ export function decodeDaemonStatus(value: unknown): LocalAgentDaemonStatus {
   if (state !== "ready" && state !== "stopping") {
     throw new LocalAgentDaemonProtocolError("INVALID_RESULT", "Daemon returned an invalid status.");
   }
+
+  const activeAdmissions = record?.activeAdmissions;
+  if (activeAdmissions !== undefined &&
+    (typeof activeAdmissions !== "number" || !Number.isSafeInteger(activeAdmissions) || activeAdmissions < 0)) {
+    throw new LocalAgentDaemonProtocolError("INVALID_RESULT", "Daemon returned an invalid Agent admission count.");
+  }
   return {
     state,
+    ...(activeAdmissions === undefined ? {} : { activeAdmissions }),
     protocolVersion: requiredInteger(record?.protocolVersion, "protocolVersion"),
     pid: requiredInteger(record?.pid, "pid"),
     endpoint: requiredString(record?.endpoint, "endpoint"),

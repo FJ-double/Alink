@@ -191,6 +191,7 @@ export class LocalAgentDaemon {
       endpoint: this.paths.endpoint,
       startedAt: this.startedAt,
       activeTurns: this.manager.activeTurnCount,
+      ...(this.activeRoots && { activeAdmissions: this.activeTurnRequests }),
       runtimeCount: this.manager.runtimeCount,
       clientConnections: this.sockets.size,
     };

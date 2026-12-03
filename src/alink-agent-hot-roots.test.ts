@@ -28,6 +28,8 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
     return applied;
   });
   const entered = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const admitting = Promise.withResolvers<void>(), admit = Promise.withResolvers<void>();
+  let firstProfileRead = true;
   const dispatched: Array<{ root: string; prompt: string }> = [];
   const driver: LocalAgentDriver = {
     provider: "pi", reportsWorkLifecycle: true, runtimeKey: context => context.agentId,
@@ -47,7 +49,14 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
   };
   const manager = new LocalAgentManager({
     store: new LocalAgentStore(stateDir), drivers: [driver], pool: new LocalAgentRuntimePool(),
-    loadProfiles: async () => [],
+    loadProfiles: async () => {
+      if (firstProfileRead) {
+        firstProfileRead = false;
+        admitting.resolve();
+        await admit.promise;
+      }
+      return [];
+    },
     // Ensure a hot workspace may be admitted even if absent from the
     // daemon's startup roots, and cannot be inherited just from those roots.
     allowedRoots: [a], authorizeWorkspacePath: (path, operation) => policy.authorize(path, operation),
@@ -66,6 +75,7 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
     workspaceRoot, target: "pi", taskKey, prompt, freshContext: true,
   });
   t.after(async () => {
+    admit.resolve();
     release.resolve();
     await daemon.close();
     await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
@@ -75,7 +85,12 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
   assert.ok(unbound.isErr() && unbound.error.code === "DAEMON_CONFIG_CHANGED");
   const denied = await start(b, "before-add", "never");
   assert.ok(denied.isErr() && denied.error.code === "WORKSPACE_NOT_ALLOWED");
-  const running = await start(a, "start", "hold");
+  const preparing = start(a, "start", "hold");
+  await admitting.promise;
+  const preparingStatus = await client.status();
+  assert.ok(preparingStatus.isOk() && preparingStatus.value.activeTurns === 0 && preparingStatus.value.activeAdmissions === 1);
+  admit.resolve();
+  const running = await preparing;
   assert.ok(running.isOk(), running.isErr() ? running.error.message : "");
   await entered.promise;
   applied = snapshot("b", [a, b]);
