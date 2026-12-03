@@ -1,0 +1,2 @@
+# Preserve upstream Cloudflare license bytes for release digest verification.
+scripts/cloudflared-licenses/* -text
