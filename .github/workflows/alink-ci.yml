@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -53,6 +53,11 @@ jobs:
         env:
           ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
         run: node --import tsx --test src/alink-admin-browser.test.ts
+      - name: Test isolated N31 prototypes
+        if: github.ref == 'refs/heads/fix/alink-n31-prototype-integration'
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: node --import tsx --test src/alink-public-connector.test.ts experiments/n31-cloud-broker-prototype/mock-broker.test.mjs experiments/n31-cloud-link-prototype/model.test.mjs experiments/n31-cloud-link-prototype/browser.test.mjs
       - run: pnpm audit --prod
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
