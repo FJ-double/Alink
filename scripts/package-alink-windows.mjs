@@ -5,6 +5,7 @@ import { resolve, join } from "node:path";
 import { spawnSync, execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { writeAlinkLicenseInventory } from "./alink-license-inventory.mjs";
+import { bundleAlinkCloudflared } from "./alink-cloudflared-assets.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 if (process.platform !== "win32" || process.arch !== "x64") throw new Error("Build on Windows x64.");
@@ -43,6 +44,7 @@ await cp(join(root,"docs","ALINK-WINDOWS.md"),join(bundle,"INSTALL.md"));
 // executable embeds that exact final ZIP as a PE resource, so future code
 // signing will cover both code and payload without a trailing archive overlay.
 const setupSupported = !process.env.ALINK_BUILD_GO_HOST;
+const cloudflared = setupSupported ? await bundleAlinkCloudflared(join(bundle, "runtime")) : undefined;
 function compileWindowsWrapper(destination, payload) {
   const compiler = join(process.env.WINDIR ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
   execFileSync(compiler, [
@@ -61,7 +63,7 @@ execFileSync("tar.exe",["-a","-cf",zip,"alink-windows-x64"],{cwd:output,stdio:"i
 const hash=createHash("sha256");
 for await(const chunk of createReadStream(zip)) hash.update(chunk);
 const sha256=hash.digest("hex");
-const info={...JSON.parse(await readFile(join(app,"build-info.json"),"utf8")),artifact:"alink-windows-x64-offline.zip",bytes:(await stat(zip)).size,sha256,node:process.versions.node};
+const info={...JSON.parse(await readFile(join(app,"build-info.json"),"utf8")),artifact:"alink-windows-x64-offline.zip",bytes:(await stat(zip)).size,sha256,node:process.versions.node,...(cloudflared && {cloudflared})};
 await writeFile(zip+".json",JSON.stringify(info,null,2)+"\n");
 console.log(JSON.stringify(info));
 

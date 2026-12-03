@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { basename, dirname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { writeAlinkLicenseInventory } from "./alink-license-inventory.mjs";
+import { bundleAlinkCloudflared } from "./alink-cloudflared-assets.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 if (process.platform !== "darwin" || process.arch !== "arm64") throw new Error("Build on Apple Silicon macOS.");
@@ -51,6 +52,7 @@ try {
   await copyFile(pinnedNode, bundledNode);
   await chmod(bundledNode, 0o755);
   await copyFile(join(scratch, nodeArchiveFolder, "LICENSE"), join(resources, "runtime", "LICENSE"));
+  const cloudflared = await bundleAlinkCloudflared(join(resources, "runtime"));
   for (const name of ["bin", "dist", "package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "patches", "LICENSE", "NOTICE",
     "THIRD_PARTY_NOTICES.md", "licenses", "README.md", "build-info.json"]) {
     await cp(join(stage, name), join(app, name), { recursive: true });
@@ -102,7 +104,7 @@ try {
   run("/usr/bin/ditto", ["-c", "-k", "--keepParent", bundle, zip]);
   await copyFile(zip, finalZip);
   const metadata = { ...info, artifact: "alink-macos-arm64-desktop.zip", bytes: (await stat(finalZip)).size,
-    sha256: await hash(finalZip), node: nodeVersion, nodeArchiveSha256: nodeSha256, developerIdSigned: false, notarized: false };
+    sha256: await hash(finalZip), node: nodeVersion, nodeArchiveSha256: nodeSha256, cloudflared, developerIdSigned: false, notarized: false };
   await writeFile(finalZip + ".json", JSON.stringify(metadata, null, 2) + "\n");
   console.log(JSON.stringify(metadata));
 } finally {

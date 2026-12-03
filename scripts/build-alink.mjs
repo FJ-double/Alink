@@ -89,7 +89,7 @@ async function visit(file) {
     if (files.has(target)) await visit(target);
   }
 }
-for (const entry of ["alink-cli.js", "local-agent-daemon-main.js", "execution-runner-child.js", "provider-turn-child.js", "native-document-worker.js"])
+for (const entry of ["alink-cli.js", "local-agent-daemon-main.js", "execution-runner-child.js", "provider-turn-child.js", "native-document-worker.js", "alink-public-connector.js", "alink-cloudflared-pin.js"])
   await visit(join(dist, entry));
 for (const file of files) if (!retained.has(file)) await rm(file);
 const base = JSON.parse(await readFile(join(root, "package.json"), "utf8"));

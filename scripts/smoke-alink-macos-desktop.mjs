@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { access, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
@@ -59,6 +60,9 @@ try {
   assert.equal(metadata.version, version.version);
   assert.equal(cli(["version"]).trim(), version.version);
   assert.equal(execFileSync(node, ["-p", "process.versions.node"], { env, encoding: "utf8" }).trim(), metadata.node);
+  assert.equal(metadata.cloudflared.activation, "not-wired");
+  await verifyAlinkCloudflaredVersion(runtime);
+  console.log("ALINK_BUNDLED_CLOUDFLARED_OK: official Apple Silicon hash and version; not activated");
   const license = await readFile(join(runtime, "LICENSE"), "utf8");
   assert.ok(license.includes("Node.js"));
   const notices = JSON.parse(await readFile(join(app, "license-inventory.json"), "utf8"));

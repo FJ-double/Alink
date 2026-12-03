@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
@@ -74,6 +75,9 @@ try {
   assert.equal(receipt.startupShortcut, null);
   assert.equal(existsSync(join(destination, "Alink.exe")), true);
   assert.equal(execFileSync(join(destination, "runtime", "node.exe"), ["--version"], opts).trim(), "v" + zipMeta.node);
+  assert.equal(setupMeta.cloudflared.activation, "not-wired");
+  await verifyAlinkCloudflaredVersion(join(destination, "runtime"));
+  console.log("ALINK_BUNDLED_CLOUDFLARED_OK: installed Windows x64 hash and version; not activated");
   const manifest = JSON.parse(await readFile(join(destination, "app", "build-info.json"), "utf8"));
   assert.equal(manifest.sourceSha, setupMeta.sourceSha);
   const duplicate = spawnSync(setup, args, opts);
