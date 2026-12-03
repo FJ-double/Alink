@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+import { access, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
+import { createReadStream } from "node:fs";
+import { createHash } from "node:crypto";
+import { join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { execFileSync, spawn } from "node:child_process";
+import { createServer } from "node:net";
+import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
+import { pathToFileURL } from "node:url";
+
+assert.equal(process.platform + "/" + process.arch, "darwin/arm64");
+const [archiveArg = "releases/alink-macos-arm64-desktop.zip", ...options] = process.argv.slice(2);
+assert.ok(options.every(value => value === "--finder" || value === "--packaging-only"));
+const finder = options.includes("--finder"), packagingOnly = options.includes("--packaging-only");
+const archive = resolve(archiveArg);
+const metadata = JSON.parse(await readFile(archive + ".json", "utf8"));
+const hash = createHash("sha256");
+for await (const chunk of createReadStream(archive)) hash.update(chunk);
+assert.equal(hash.digest("hex"), metadata.sha256);
+assert.equal(metadata.platform + "/" + metadata.arch, "darwin/arm64");
+assert.equal(metadata.developerIdSigned, false);
+assert.equal(metadata.notarized, false);
+if (process.env.GITHUB_SHA && process.env.CI) {
+  assert.equal(metadata.sourceSha, process.env.GITHUB_SHA);
+  assert.equal(metadata.dirty, false);
+}
+const temp = await realpath(await mkdtemp(join(tmpdir(), "Alink Desktop 验证 ")));
+const bundle = join(temp, "Alink.app"), contents = join(bundle, "Contents");
+const runtime = join(contents, "Resources", "runtime"), app = join(runtime, "app"), node = join(runtime, "node");
+const launcher = join(contents, "MacOS", "Alink");
+const home = join(temp, "desktop-data");
+const env = { HOME: process.env.HOME, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ALINK_HOME: home };
+const cli = (args, opts = {}) => execFileSync(node, [join(app, "bin", "alink.js"), ...args], {
+  cwd: temp, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 12000, ...opts,
+});
+const listen = async () => {
+  const s = createServer().listen(0, "127.0.0.1");
+  await once(s, "listening");
+  return s;
+};
+const waitFor = async (label, operation) => {
+  for (let n = 0; n < 100; n++) {
+    if (await operation()) return;
+    await delay(100);
+  }
+  throw new Error(label);
+};
+const request = (url, settings = {}) => fetch(url, { ...settings, signal: AbortSignal.timeout(1000) });
+let service, exited, finderStarted = false, alive;
+try {
+  execFileSync("/usr/bin/ditto", ["-x", "-k", archive, temp], { stdio: "ignore" });
+  assert.match(execFileSync("/usr/bin/file", ["-b", launcher], { encoding: "utf8" }), /Mach-O.*arm64/);
+  execFileSync("/usr/bin/plutil", ["-lint", join(contents, "Info.plist")], { stdio: "ignore" });
+  const version = JSON.parse(await readFile(join(app, "build-info.json"), "utf8"));
+  assert.equal(metadata.sourceSha, version.sourceSha);
+  assert.equal(metadata.version, version.version);
+  assert.equal(cli(["version"]).trim(), version.version);
+  assert.equal(execFileSync(node, ["-p", "process.versions.node"], { env, encoding: "utf8" }).trim(), metadata.node);
+  const license = await readFile(join(runtime, "LICENSE"), "utf8");
+  assert.ok(license.includes("Node.js"));
+  const notices = JSON.parse(await readFile(join(app, "license-inventory.json"), "utf8"));
+  assert.ok(notices.packages.some(({ name }) => name === "better-sqlite3"));
+  assert.ok(notices.packages.some(({ name }) => name === "@koromix/koffi-darwin-arm64"));
+  assert.ok((await readFile(join(app, "THIRD_PARTY_NOTICES.md"), "utf8")).includes("TaskQuay"));
+  await assert.rejects(access(join(app, "node_modules", ".bin")));
+  execFileSync(node, ["-e", "const db=new (require('better-sqlite3'))(':memory:');db.close();require('koffi');"], { cwd: app, env, stdio: "ignore" });
+  if (!packagingOnly) {
+    cli(["init"]);
+    const lib = file => import(pathToFileURL(join(app, "dist", file)).href);
+    const { setDevspaceConfigValues } = await lib("user-config.js");
+    const [mcpReservation, adminReservation] = await Promise.all([listen(), listen()]);
+    const mcpPort = mcpReservation.address().port, adminPort = adminReservation.address().port;
+    const mcp = "http://127.0.0.1:" + mcpPort, admin = "http://127.0.0.1:" + adminPort;
+    setDevspaceConfigValues([{ path: ["server", "port"], value: mcpPort }, { path: ["ui", "liteAdminPort"], value: adminPort }],
+      { ...env, DEVSPACE_CONFIG_DIR: home });
+    await Promise.all([mcpReservation, adminReservation].map(s => new Promise((yes, no) => s.close(e => e ? no(e) : yes()))));
+    alive = async () => request(mcp + "/healthz").then(r => r.ok).catch(() => false);
+    if (finder) {
+      execFileSync("/usr/bin/open", ["-g", "-n", "-a", bundle, "--env", "ALINK_DESKTOP_HOME=" + home], { stdio: "ignore", timeout: 12000 });
+      finderStarted = true;
+    } else {
+      service = spawn(node, [join(app, "bin", "alink.js"), "serve"], { cwd: app, env, stdio: "ignore" });
+      exited = once(service, "exit");
+      void exited.catch(() => undefined);
+    }
+    await waitFor("Bundled MCP listener never reached its isolated port", alive);
+    await waitFor("Bundled admin listener never reached its isolated port", async () => request(admin + "/").then(r => r.ok).catch(() => false));
+    assert.equal((await request(admin + "/api/settings")).status, 401);
+    const grantURL = new URL(cli(["local-ui-url"]));
+    assert.ok(grantURL.origin === admin && grantURL.pathname === "/" && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grantURL.hash), "Setup URL must be an opaque loopback grant");
+    const grant = grantURL.hash.slice(6);
+    const exchange = (origin = admin) => request(admin + "/api/local-ui/exchange", { method: "POST",
+      headers: { Origin: origin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" }, body: JSON.stringify({ grant }) });
+    assert.equal((await exchange("https://outside.invalid")).status, 403);
+    const response = await exchange();
+    assert.equal(response.status, 200);
+    const { session } = await response.json();
+    assert.ok(typeof session === "string" && session.length > 20, "No in-memory management session");
+    assert.ok(!(await exchange()).ok, "Bootstrap grant was accepted a second time");
+    const authenticated = await request(admin + "/api/settings", {
+      headers: { Authorization: "Bearer " + session, "X-Alink-Local-UI": "1" },
+    });
+    assert.equal(authenticated.status, 200);
+    const settings = await authenticated.json();
+    assert.deepEqual(settings.roots, []);
+    assert.equal(settings.agentsEnabled, false);
+    assert.deepEqual([...settings.allowedTools].sort(), ["list_directory", "list_roots", "read", "search"]);
+    cli(["shutdown"]);
+    if (exited) {
+      const boundedWait = new AbortController();
+      try {
+        const result = await Promise.race([exited, delay(6000, "timeout", { signal: boundedWait.signal })]);
+        assert.deepEqual(result, [0, null]);
+      } finally { boundedWait.abort(); }
+    }
+    await waitFor("Bundled MCP listener did not stop", async () => !await alive());
+    await waitFor("Bundled admin listener did not stop", async () => request(admin + "/").then(() => false).catch(() => true));
+    await access(join(home, ".alink-home"));
+  }
+  console.log("ALINK_MACOS_DESKTOP_OK:", packagingOnly ? "archive and relocatable bundle" : finder ? "native Launch Services entry and isolated loopback pairing" : "bundled runtime and isolated loopback pairing");
+} finally {
+  if (service?.exitCode === null && service.signalCode === null) {
+    service.kill("SIGTERM");
+    await Promise.race([exited, delay(5000)]);
+  }
+  if (finderStarted && alive && await alive()) {
+    try {
+      cli(["shutdown"]);
+      await waitFor("Finder test still running", async () => !await alive());
+    } catch {
+      console.error("Isolated Finder fixture could not stop safely; retain only this fixture for reconciliation: " + temp);
+    }
+  }
+  if (!alive || !await alive()) await rm(temp, { recursive: true, force: true });
+}

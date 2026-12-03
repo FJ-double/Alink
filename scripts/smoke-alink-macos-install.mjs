@@ -36,7 +36,7 @@ const reserve=async()=>{const s=createServer().listen(0,"127.0.0.1");await once(
 const [a,b]=await Promise.all([reserve(),reserve()]);const port=a.address().port,admin=b.address().port;
 await Promise.all([a,b].map(s=>new Promise((yes,no)=>s.close(e=>e?no(e):yes()))));
 const env=alinkEnvironment({...process.env,ALINK_HOME:home});
-setDevspaceConfigValues([{path:["server","port"],value:port},{path:["ui","liteAdminPort"],value:admin},{path:["workspaces","allowedRoots"],value:[cwd]},{path:["workspaces","liteRootRules"],value:[{path:cwd,read:true,write:true,delete:false,shell:true,agent:false}]}],env);
+setDevspaceConfigValues([{path:["server","port"],value:port},{path:["ui","liteAdminPort"],value:admin},{path:["tools","liteAllowedTools"],value:["exec_command","write_stdin"]},{path:["workspaces","allowedRoots"],value:[cwd]},{path:["workspaces","liteRootRules"],value:[{path:cwd,read:true,write:true,delete:false,shell:true,agent:false}]}],env);
 const cfg=loadAlinkConfig(env),tokens=new StaticTokenStore(cfg.stateDir);const {token}=tokens.create({name:"install-test",allowedTools:["exec_command","write_stdin"]});tokens.close();
 const plist=join(homedir(),"Library","LaunchAgents",receipt.label+".plist");
 const base="http://127.0.0.1:"+port;
