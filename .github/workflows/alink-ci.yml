@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,13 +62,17 @@ jobs:
         if: github.ref == 'refs/heads/fix/alink-n32-integration'
         run: node --import tsx --test experiments/n32-device-consent/store.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
       - name: Test isolated N33 macOS process groups (inert)
-        if: github.ref == 'refs/heads/fix/alink-n33-integration' && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         env:
           ALINK_N33_OFFLINE_CLOUDFLARED: ''
         run: node --import tsx --test experiments/n33-macos-connector-lifecycle/owned-process-group.test.mjs experiments/n33-macos-connector-lifecycle/controller.test.mjs
-      - name: Test isolated N33 Windows Jobs (inert)
-        if: github.ref == 'refs/heads/fix/alink-n33-integration' && runner.os == 'Windows'
+      - name: Test isolated N34 macOS hard supervisor crash (inert)
+        if: github.ref == 'refs/heads/fix/alink-n34-integration' && runner.os == 'macOS'
+        timeout-minutes: 2
+        run: node --import tsx --test experiments/n33-macos-connector-lifecycle/supervisor-crash.test.mjs
+      - name: Test isolated N33/N34 Windows Jobs (inert)
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration') && runner.os == 'Windows'
         timeout-minutes: 2
         shell: pwsh
         run: |
@@ -81,9 +85,18 @@ jobs:
             $exe = Join-Path $lab 'owned-job-fixture.exe'
             & $csc /nologo /target:exe /platform:x64 /optimize+ ('/out:' + $exe) (Join-Path $lab 'owned-job-fixture.cs')
             if ($LASTEXITCODE -ne 0) { throw 'Owned Job fixture compile failed' }
-            $fixture = Start-Process -FilePath $exe -NoNewWindow -PassThru
-            if (!$fixture.WaitForExit(45000)) { throw 'Owned Job fixture exceeded its 45-second budget' }
-            if ($fixture.ExitCode -ne 0) { throw "Owned Job fixture failed: $($fixture.ExitCode)" }
+            $modes = @('ordinary')
+            if ($env:GITHUB_REF_NAME -eq 'fix/alink-n34-integration') { $modes += '--crash-test' }
+            foreach ($mode in $modes) {
+              $launch = @{ FilePath = $exe; NoNewWindow = $true; PassThru = $true }
+              if ($mode -ne 'ordinary') { $launch.ArgumentList = $mode }
+              Write-Host "Owned Job fixture mode: $mode"
+              $fixture = Start-Process @launch
+              if (!$fixture.WaitForExit(45000)) { throw "$mode fixture exceeded its 45-second budget" }
+              if ($fixture.ExitCode -ne 0) { throw "$mode fixture failed: $($fixture.ExitCode)" }
+              $fixture.Dispose()
+              $fixture = $null
+            }
           } finally {
             $mayRemoveLab = $true
             if ($null -ne $fixture) {
