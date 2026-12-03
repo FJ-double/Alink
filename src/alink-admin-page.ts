@@ -7,8 +7,17 @@ body{margin:0}header{position:sticky;top:0;background:#151820;border-bottom:1px 
 .runtimeFacts{margin:14px 0 0}.runtimeFacts dt{color:#a8b0be}.runtimeFacts dd{margin:4px 0 0;overflow-wrap:anywhere}
 </style></head><body>
 <header><strong>Alink</strong><span>本地 MCP 与 Agent 管理</span><span id="connection" style="margin-left:auto">未登录</span></header>
-<main><section id="auth"><h1>本地管理员登录</h1><p>仅监听本机回环地址。输入安装时设置的 Owner Token，不使用远程 MCP Token。</p><label for="owner">Owner Token</label><input id="owner" type="password" autocomplete="current-password"><p><button id="login" class="primary">连接管理面板</button></p><div id="loginError" class="warn" role="alert"></div></section>
+<main><section id="auth"><h1>本地管理员登录</h1><p>从 Alink 应用打开会自动完成本机配对。也可以手动输入本地 Owner Token；不要在这里使用远程 MCP Token。</p><label for="owner">Owner Token</label><input id="owner" type="password" autocomplete="current-password"><p><button id="login" class="primary">连接管理面板</button></p><div id="loginError" class="warn" role="alert"></div></section>
 <div id="panel" hidden>
+<section id="setupWizard" hidden aria-labelledby="setupHeading">
+  <h1 id="setupHeading">用只读模式开始</h1>
+  <p>先试一个示例，或者指定一个已经存在的本机小文件夹。只有所选目录可读，不开放 Agent、终端、写入和删除。</p>
+  <div class="row" id="setupChoices"><button id="setupSample" class="primary">创建并试读示例</button><button id="setupChoose">选择现有目录</button><button id="setupSkip">跳过，进入高级设置</button></div>
+  <div id="setupDirectoryForm" hidden><label for="setupDirectory">测试目录的绝对路径</label><input id="setupDirectory" type="text" maxlength="4096" placeholder="例如 C:\AlinkTests 或 /Users/你/Documents/AlinkTests"><p>请填写实际目录路径，不要选择整个主目录、磁盘或系统目录。</p><button id="setupSaveDirectory">保存只读目录</button></div>
+  <div id="setupFeedback" role="status"></div><pre id="setupPreview" hidden></pre>
+  <div class="row"><button id="setupApply" class="primary" hidden>安全应用只读设置</button><button id="setupDone" hidden>查看管理面板</button></div>
+  <p>此向导仅配置本机使用，不会创建公开网址或隧道。公网 ChatGPT 不能直接访问这里的本机地址。</p>
+</section>
 <nav><a href="#overview">概览</a><a href="#rootsSection">访问区域</a><a href="#toolsSection">工具</a><a href="#agentSection">Agent</a><a href="#connectionSection">连接</a><a href="#runtimeSection">运行记录</a><button id="logout">退出</button></nav>
 <section id="overview"><h2>当前运行状态</h2><div class="grid"><div><div class="muted">MCP 地址</div><code id="activeUrl"></code></div><div><div class="muted">已生效授权</div><span id="activeCount"></span></div></div><dl class="grid runtimeFacts">
   <div><dt>版本</dt><dd id="installedVersion"></dd></div>
@@ -27,12 +36,17 @@ body{margin:0}header{position:sticky;top:0;background:#151820;border-bottom:1px 
 <div id="message" role="status"></div><div id="savebar"><button id="save" class="primary">保存设置</button><button id="reload">重新加载</button><span class="muted">保存不自动重启</span></div>
 </div></main>
 <script>
-let credential='', settings;
+// A launcher grant is transient and never sent in the HTTP URL. Remove it before any requests.
+const initialPair = /^#pair=([A-Za-z0-9_-]{43})$/.exec(location.hash)?.[1];
+if(location.hash.startsWith('#pair='))history.replaceState(history.state,'',location.pathname+location.search);
+let credential='', settings, paired=false, setupDismissed=false, setupSaved=false;
 const el=id=>document.getElementById(id);
 const node=(tag,text)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;return n};
 const checkbox=(container,text,value,checked)=>{const label=node('label'), input=node('input');input.type='checkbox';input.value=value;input.checked=checked;label.append(input,document.createTextNode(' '+text));container.append(label);return input};
 const field=(container,label,value,type='text')=>{const l=node('label',label),i=node('input');i.type=type;i.value=value||'';l.append(i);container.append(l);return i};
-async function api(path,method='GET',body){const response=await fetch('/api'+path,{method,headers:{Authorization:'Bearer '+credential,'Content-Type':'application/json'},body:body===undefined?undefined:JSON.stringify(body)});const data=await response.json();if(!response.ok)throw Error(data.error||'请求失败');return data}
+async function api(path,method='GET',body){const response=await fetch('/api'+path,{method,cache:'no-store',headers:{Authorization:'Bearer '+credential,'Content-Type':'application/json','X-Alink-Local-UI':'1'},body:body===undefined?undefined:JSON.stringify(body)});if(response.status===204)return;const data=await response.json();if(!response.ok){if(response.status===401&&paired&&!el('panel').hidden){resetLogin();el('loginError').textContent='本机登录已过期，请重新打开 Alink。'}throw Error(data.error||'请求失败')}return data}
+function resetLogin(){credential='';paired=false;settings=undefined;setupDismissed=false;setupSaved=false;el('panel').hidden=true;el('auth').hidden=false;el('connection').textContent='未登录';el('tokenResult').textContent='';el('tokenResult').hidden=true;el('setupPreview').textContent='';el('setupFeedback').textContent='';el('setupDirectory').value='';el('setupDirectoryForm').hidden=true;el('setupChoices').hidden=false;el('setupApply').hidden=true;el('setupDone').hidden=true;el('setupPreview').hidden=true}
+async function showPanel(){await refresh();el('owner').value='';el('auth').hidden=true;el('panel').hidden=false;el('connection').textContent='本地管理已连接';el('loginError').textContent=''}
 function show(text){el('message').textContent=text}
 function selected(id){return Array.from(el(id).querySelectorAll('input:checked'),x=>x.value)}
 const permissions=[['read','读取'],['write','写入'],['delete','删除'],['shell','终端'],['agent','Agent']];
@@ -60,14 +74,22 @@ function renderSystem(system){
   el('serviceUptime').textContent=elapsed===null?'—':Math.floor(elapsed/60)+' 分 '+elapsed%60+' 秒';
   el('macRecovery').hidden=system.platform!=='darwin';
 }
-async function refresh(){settings=await api('/settings');render();renderSystem(settings.system);el('pendingState').textContent=settings.restartRequired?'已保存新配置，当前服务尚未应用；等待安全重启。':'当前运行配置已应用。';el('serviceControls').hidden=!settings.service.controllable;el('serviceState').textContent=({running:'运行中',stopped:'已停止',changing:'正在切换'})[settings.service.state];el('serviceStart').disabled=settings.service.state!=='stopped';el('serviceStop').disabled=settings.service.state!=='running';el('serviceRestart').disabled=settings.service.state!=='running';try{await refreshRuntime()}catch(e){el('runtimeStatus').textContent=e.message}}
+async function refresh(){settings=await api('/settings');el('setupWizard').hidden=setupDismissed||(!setupSaved&&!settings.setupAvailable);render();renderSystem(settings.system);el('pendingState').textContent=settings.restartRequired?'已保存新配置，当前服务尚未应用；等待安全重启。':'当前运行配置已应用。';el('serviceControls').hidden=!settings.service.controllable;el('serviceState').textContent=({running:'运行中',stopped:'已停止',changing:'正在切换'})[settings.service.state];el('serviceStart').disabled=settings.service.state!=='stopped';el('serviceStop').disabled=settings.service.state!=='running';el('serviceRestart').disabled=settings.service.state!=='running';try{await refreshRuntime()}catch(e){el('runtimeStatus').textContent=e.message}}
 async function serviceChange(action){if(action!=='start'&&!confirm('确认停止或重启 MCP 服务？活跃任务将阻止操作。'))return;for(const id of ['serviceStart','serviceStop','serviceRestart'])el(id).disabled=true;try{await api('/service','POST',{action});await refresh();show('服务操作已完成。')}catch(e){try{await refresh()}catch{}show(e.message)}}
 el('serviceStart').onclick=()=>serviceChange('start');
 el('serviceStop').onclick=()=>serviceChange('stop');
 el('serviceRestart').onclick=()=>serviceChange('restart');
 el('refreshRuntime').onclick=async()=>{try{await refreshRuntime()}catch(e){show(e.message)}};
-el('login').onclick=async()=>{credential=el('owner').value;try{await refresh();el('owner').value='';el('auth').hidden=true;el('panel').hidden=false;el('connection').textContent='本地管理已连接';el('loginError').textContent=''}catch(e){credential='';el('loginError').textContent=e.message}};
-el('logout').onclick=()=>{credential='';settings=undefined;el('panel').hidden=true;el('auth').hidden=false;el('connection').textContent='未登录';el('tokenResult').textContent='';el('tokenResult').hidden=true};
+el('login').onclick=async()=>{credential=el('owner').value;try{await showPanel()}catch(e){resetLogin();el('loginError').textContent=e.message}};
+el('logout').onclick=()=>{if(paired)void api('/local-ui/logout','POST',{}).catch(()=>{});resetLogin()};
+el('setupChoose').onclick=()=>{el('setupDirectoryForm').hidden=false;el('setupDirectory').focus()};
+el('setupSkip').onclick=el('setupDone').onclick=()=>{setupDismissed=true;el('setupWizard').hidden=true;el('overview').scrollIntoView()};
+async function saveSetup(directory){for(const id of ['setupSample','setupSaveDirectory','setupSkip','setupChoose'])el(id).disabled=true;try{if(directory!==undefined&&!directory)throw Error('请输入已存在目录的绝对路径。');const result=await api('/setup','POST',{revision:settings.revision,...(directory===undefined?{}:{directory})});setupSaved=true;el('setupChoices').hidden=true;el('setupDirectoryForm').hidden=true;el('setupFeedback').textContent='已保存只读目录：'+result.root+'。安全应用后，MCP 才会按新设置运行。';if(result.sample){el('setupPreview').textContent=result.sample.path+'\n\n'+result.sample.text;el('setupPreview').hidden=false}el('setupApply').hidden=false;el('setupDone').hidden=false;await refresh()}catch(e){el('setupFeedback').textContent=e.message}finally{for(const id of ['setupSample','setupSaveDirectory','setupSkip','setupChoose'])el(id).disabled=false}}
+el('setupSample').onclick=()=>saveSetup();
+el('setupSaveDirectory').onclick=()=>saveSetup(el('setupDirectory').value.trim());
+el('setupApply').onclick=async()=>{el('setupApply').disabled=true;try{await api('/service','POST',{action:settings.service.state==='stopped'?'start':'restart'});await refresh();el('setupFeedback').textContent='只读配置已应用。本机 MCP 地址：'+settings.active.mcpUrl;el('setupApply').hidden=true}catch(e){el('setupFeedback').textContent=e.message}finally{el('setupApply').disabled=false}};
+async function pairFromLauncher(grant){el('login').disabled=true;el('loginError').textContent='正在进行本机配对…';try{const result=await api('/local-ui/exchange','POST',{grant});credential=result.session;paired=true;await showPanel()}catch{resetLogin();el('loginError').textContent='本机配对未完成。请重新打开 Alink，或手动使用本地 Owner Token。'}finally{el('login').disabled=false}}
+if(initialPair)void pairFromLauncher(initialPair);
 el('save').onclick=async()=>{el('save').disabled=true;try{const providers=Array.from(el('providers').children,box=>{const p={id:box.dataset.id,envSet:Object.create(null),envRemove:[]};for(const i of box.querySelectorAll('[data-field]')){if(i.type==='checkbox')p[i.dataset.field]=i.checked;else if(i.value.trim())p[i.dataset.field]=i.value.trim()}for(const row of box.querySelectorAll('[data-env]')){const k=row.querySelector('[data-env-name]'),v=row.querySelector('[data-env-value]');if(!k.value.trim())continue;if(row.dataset.remove==='true')p.envRemove.push(k.value.trim());else if(v.value||!k.readOnly)p.envSet[k.value.trim()]=v.value}return p});const rules=rootRules();await api('/settings','PUT',{revision:settings.revision,roots:rules.map(r=>r.path),rootRules:rules,allowedTools:selected('tools'),agentsEnabled:el('agentsEnabled').checked,providers,staticTokensEnabled:el('staticEnabled').checked,publicBaseUrl:el('publicUrl').value.trim()||null,maxConcurrentAgents:Number(el('maxAgents').value)});await refresh();show('设置已保存。请在任务结束后安全重启 Alink 及 Agent 后台服务。')}catch(e){show(e.message)}finally{el('save').disabled=false}};
 el('reload').onclick=async()=>{try{await refresh();show('已重新加载。')}catch(e){show(e.message)}};
 el('copyUrl').onclick=async()=>{try{await navigator.clipboard.writeText(settings.active.mcpUrl);show('地址已复制。')}catch(e){show('请手动复制概览中的地址。')}};

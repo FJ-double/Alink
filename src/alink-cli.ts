@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { DEVSPACE_VERSION } from "./version.js";
 
-const usage = "Usage: alink [init|serve|shutdown|owner-token|version|help]\n       alink init [--runtime go]\n       alink check-update [--prerelease] [--destination ABSOLUTE_PATH]\n       alink apply-update --destination ABSOLUTE_PATH --confirm FILE [--prerelease]\n       alink prepare-update --build-info PATH\n       alink recover-installation --destination PATH";
+const usage = "Usage: alink [init|serve|local-ui-url|shutdown|owner-token|version|help]\n       alink init [--runtime go]\n       alink check-update [--prerelease] [--destination ABSOLUTE_PATH]\n       alink apply-update --destination ABSOLUTE_PATH --confirm FILE [--prerelease]\n       alink prepare-update --build-info PATH\n       alink recover-installation --destination PATH";
 
 async function installedStateDir() {
   const { loadAlinkConfig } = await import("./alink-home.js");
@@ -90,6 +90,11 @@ async function main() {
   const env = alinkEnvironment();
   const config = loadAlinkConfig(env);
   if (command === "owner-token") { console.log(config.oauth.ownerToken); return; }
+  if (command === "local-ui-url") {
+    const { localUiLaunchUrl } = await import("./alink-local-ui.js");
+    console.log(await localUiLaunchUrl(config.liteAdminPort ?? 7677, config.oauth.ownerToken));
+    return;
+  }
   if (command === "shutdown") {
     const response = await fetch("http://127.0.0.1:" + config.liteAdminPort + "/api/shutdown", {
       method: "POST", headers: { Authorization: "Bearer " + config.oauth.ownerToken },

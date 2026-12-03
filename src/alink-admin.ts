@@ -19,6 +19,8 @@ import { canonicalPathIdentity } from "./roots.js";
 import type { AlinkService } from "./alink-service.js";
 import { AlinkServiceBusy } from "./alink-lifecycle-lock.js";
 import type { Request } from "express";
+import { directLocalUiOrigin, localUiPairing } from "./alink-local-ui.js";
+import { firstRunAvailable, saveFirstRun, SetupDirectoryError } from "./alink-first-run.js";
 
 const hash = (value: string) => createHash("sha256").update(value).digest();
 const providerEdit = z.object({
@@ -58,6 +60,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
   app.disable("x-powered-by");
   const env = { DEVSPACE_CONFIG_DIR: config.configDir };
   const owner = hash(config.oauth.ownerToken);
+  const pairing = bridgedRuntime ? undefined : localUiPairing(config.oauth.ownerToken);
   const store = new StaticTokenStore(config.stateDir);
   const read = () => loadDevspaceFiles(env).config;
   const revision = (stored: ReturnType<typeof read>) => hash(JSON.stringify(stored)).toString("hex");
@@ -100,13 +103,38 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     next();
   });
   app.get("/", (_req, res) => res.type("html").send(ALINK_ADMIN_HTML));
+  app.post("/api/local-ui/:action", express.json({ limit: "1kb" }), (req, res, next) => {
+    if (req.params.action === "logout") { next(); return; }
+    const origin = directLocalUiOrigin(req);
+    const fromBrowser = req.headers.origin !== undefined || req.headers["sec-fetch-site"] !== undefined;
+    if (!pairing || !origin || shuttingDown) { res.sendStatus(403); return; }
+    const input = req.body || {};
+    let result: object | undefined;
+    if (req.params.action === "challenge" && !fromBrowser) result = pairing.challenge(origin, input.nonce);
+    else if (req.params.action === "offer" && !fromBrowser) result = pairing.offer(origin, input.challenge, input.proof);
+    else if (req.params.action === "exchange" && req.headers.origin === origin && req.headers["x-alink-local-ui"] === "1") {
+      result = pairing.exchange(input.grant);
+    }
+    if (!result) { res.status(401).json({ error: "Local pairing is invalid or expired. Reopen Alink to try again." }); return; }
+    res.json(result);
+  });
   app.use("/api", (req, res, next) => {
     const authorization = req.headers.authorization ?? "";
-    if (!authorization.startsWith("Bearer ") || !timingSafeEqual(owner, hash(authorization.slice(7)))) {
+    const secret = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+    const origin = directLocalUiOrigin(req);
+    const matchesOwner = secret !== "" && timingSafeEqual(owner, hash(secret));
+    const session = origin && req.headers["x-alink-local-ui"] === "1" &&
+      (req.method === "GET" || req.headers.origin === origin) && pairing?.session(secret);
+    if (!matchesOwner && !session) {
       res.status(401).json({ error: "Owner authentication required." }); return;
     }
     if (shuttingDown) { res.status(409).json({ error: "Alink is shutting down." }); return; }
+    if (session) res.locals.pairedSession = secret;
     next();
+  });
+  app.post("/api/local-ui/logout", (_req, res) => {
+    if (res.locals.pairedSession) pairing?.logout(res.locals.pairedSession);
+    res.sendStatus(204);
   });
   app.use(express.json({ limit: "256kb" }));
   app.get("/api/settings", (req, res) => {
@@ -117,7 +145,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     const active = status?.config ?? config;
     res.json({ revision: revision(stored), restartRequired: bridged?.restartRequired ?? revision(stored) !== (status ? status.revision : startupRevision),
       service: { controllable: Boolean(service || bridged), state: bridged?.state ?? status?.state ?? "running" },
-      ...publicSettings(stored), tools: ALINK_TOOLS,
+      ...publicSettings(stored), tools: ALINK_TOOLS, setupAvailable: !!(service && directLocalUiOrigin(req) && firstRunAvailable(config, stored)),
       active: bridged?.active ?? { mcpUrl: new URL("/mcp", active.publicBaseUrl).toString(), roots: status && !status.config ? [] : active.allowedRoots,
         allowedTools: status && !status.config ? [] : active.liteAllowedTools ?? ALINK_TOOLS,
         staticTokensEnabled: active.staticTokens?.enabled ?? false },
@@ -125,6 +153,25 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
       availability: getLocalAgentProviderAvailabilitySnapshot(process.env, stored.subagents, true)
         .map(({ name, available, executable }) => ({ name, available, executable })),
       tokens: store.list() });
+  });
+  app.post("/api/setup", (req, res) => {
+    if (!service || !directLocalUiOrigin(req)) { res.status(403).json({ error: "Local application setup is unavailable." }); return; }
+    const input = z.object({ revision: z.string(), directory: z.string().trim().min(1).max(4096).optional() }).strict().parse(req.body);
+    try {
+      const setup = service.stageSettings(() => {
+        const current = read();
+        if (revision(current) !== input.revision || !firstRunAvailable(config, current)) {
+          throw new AlinkServiceBusy("Setup is no longer available; reload settings without overwriting the current configuration.");
+        }
+        return saveFirstRun(config, input.directory);
+      });
+      res.json({ ...setup, restartRequired: true });
+    } catch (error) {
+      if (error instanceof AlinkServiceBusy || error instanceof SetupDirectoryError) {
+        res.status(error instanceof AlinkServiceBusy ? 409 : 400).json({ error: error.message }); return;
+      }
+      throw error;
+    }
   });
   app.post("/api/service", async (req, res) => {
     if (!service) { res.status(409).json({ error: "Service control is unavailable." }); return; }
@@ -140,7 +187,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     }
   });
   app.post("/api/shutdown", async (_req, res) => {
-    if (!service || !onShutdown) { res.status(409).json({ error: "Host shutdown unavailable." }); return; }
+    if (!service || !onShutdown || res.locals.pairedSession) { res.status(409).json({ error: "Host shutdown unavailable." }); return; }
     shuttingDown = true;
     try {
       await service.change("stop");
