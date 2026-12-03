@@ -35,6 +35,11 @@ export function mockActivation({ db, actors, now = Date.now }) {
     const principal = principals.get(handle);
     return principal?.role === role ? principal : undefined;
   };
+  const nativeActor = handle => {
+    const principal = who(handle, "native");
+    return principal && matches(customerPattern, principal.customer) && matches(idPattern, principal.device)
+      ? principal : undefined;
+  };
   db.exec(`CREATE TABLE IF NOT EXISTS n38_entitlements (
     id TEXT PRIMARY KEY, customer TEXT NOT NULL, code_digest TEXT NOT NULL UNIQUE,
     expires INTEGER NOT NULL, tunnel_ref TEXT NOT NULL UNIQUE, dns_ref TEXT NOT NULL UNIQUE,
@@ -87,9 +92,8 @@ export function mockActivation({ db, actors, now = Date.now }) {
     },
     activate(handle, options) {
       const { id, code } = options ?? {};
-      const principal = who(handle, "native");
-      if (!principal || !matches(customerPattern, principal.customer) || !matches(idPattern, principal.device) ||
-          !matches(idPattern, id) || !matches(secretPattern, code)) return false;
+      const principal = nativeActor(handle);
+      if (!principal || !matches(idPattern, id) || !matches(secretPattern, code)) return false;
       return denied(() => atomic(db, () => {
         const row = find.get(id);
         const matched = bind.get(principal.device, id, principal.customer, digest(code), now());
@@ -101,7 +105,7 @@ export function mockActivation({ db, actors, now = Date.now }) {
     },
     getStatus(handle, id) {
       const buyer = who(handle, "buyer");
-      const native = who(handle, "native");
+      const native = nativeActor(handle);
       if (!matches(idPattern, id) || (!buyer && !native)) return false;
       return denied(() => {
         const row = find.get(id);

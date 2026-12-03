@@ -7,6 +7,7 @@ import test from "node:test";
 import { ACTIVATION_TTL_MS, mockActivation } from "./ledger.mjs";
 
 const seller = {}, nativeA = {}, nativeA2 = {}, nativeB = {}, buyerA = {}, buyerB = {}, observer = {};
+const nativeWithoutDevice = {}, nativeInvalidDevice = {};
 const customerA = "fixture-customer-a", customerB = "fixture-customer-b";
 const deviceA = "a".repeat(32), deviceA2 = "f".repeat(32), deviceB = "b".repeat(32);
 const actors = new Map([
@@ -14,6 +15,8 @@ const actors = new Map([
   [nativeA, { role: "native", customer: customerA, device: deviceA }],
   [nativeA2, { role: "native", customer: customerA, device: deviceA2 }],
   [nativeB, { role: "native", customer: customerB, device: deviceB }],
+  [nativeWithoutDevice, { role: "native", customer: customerA, device: null }],
+  [nativeInvalidDevice, { role: "native", customer: customerA, device: "fixture-malformed" }],
   [buyerA, { role: "buyer", customer: customerA }],
   [buyerB, { role: "buyer", customer: customerB }],
   [observer, { role: "observer" }],
@@ -57,6 +60,10 @@ test("N38 seller reserves distinct entitlements and delivers only one scoped con
   assert.notEqual(orderA.activationCode, orderB.activationCode);
   assert.notEqual(f.persisted(orderA.entitlementId).code_digest, orderA.activationCode);
   assert.equal(f.ledger.getStatus(buyerA, orderA.entitlementId).activation, "unactivated");
+  for (const malformedNative of [nativeWithoutDevice, nativeInvalidDevice]) {
+    assert.equal(f.ledger.getStatus(malformedNative, orderA.entitlementId), false, "exact native device required even before binding");
+    assert.equal(f.ledger.activate(malformedNative, exchange(orderA)), false);
+  }
   assert.equal(f.ledger.getStatus(buyerB, orderA.entitlementId), false);
   assert.equal(f.ledger.activate(buyerA, exchange(orderA)), false, "browser role cannot receive connector credentials");
   assert.equal(f.ledger.activate({}, exchange(orderA)), false);
@@ -79,6 +86,7 @@ test("N38 seller reserves distinct entitlements and delivers only one scoped con
   assert.equal(f.ledger.activate(nativeA, exchange(orderA)), false, "exact-context replay does not redisclose");
   assert.equal(f.ledger.activate(nativeA2, exchange(orderA)), false, "same buyer cannot move a consumed entitlement");
   assert.deepEqual(f.ledger.getStatus(nativeA, orderA.entitlementId), first.status);
+  assert.equal(f.ledger.getStatus(nativeA, "fixture-invalid-entitlement"), false);
   assert.equal(f.ledger.getStatus(nativeB, orderA.entitlementId), false);
   assert.equal(f.ledger.activate(nativeB, exchange(orderB)).connector.credential, b.connectorCredential);
   assert.equal(f.ledger.preprovision(seller, { ...assets("3", customerA), connectorCredential: a.connectorCredential }), false,
