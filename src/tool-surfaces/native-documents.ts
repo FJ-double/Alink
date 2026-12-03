@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
 import { isAbsolute, resolve } from "node:path";
 import { AccessDeniedError, canonicalPathIdentity, isPathInsideRoot, resolveAllowedPath, resolveCanonicalAllowedPath, resolvePathInsideCanonicalRoot } from "../roots.js";
-import { authorizeLitePath, type LitePermission } from "../alink-root-policy.js";
+import { authorizeLitePath, currentLiteRootPolicy, type LitePermission } from "../alink-root-policy.js";
 import { documentReply, isDocumentEdit, type DocumentInput } from "../native-documents.js";
 import type { NativeDocumentExecutor } from "../native-document-executor.js";
 import { documentJobCaller, type NativeDocumentJobs } from "../native-document-jobs.js";
@@ -61,7 +61,7 @@ export function registerNativeDocumentTools({ server, config, processSessions }:
     const callerId = documentJobCaller(extra);
     const getScope = async () => {
       if (!isAbsolute(cwd)) throw new Error("An absolute cwd is required.");
-      const root = await resolveCanonicalAllowedPath(cwd, cwd, config.allowedRoots);
+      const root = await resolveCanonicalAllowedPath(cwd, cwd, [...(currentLiteRootPolicy(config) ?? config).allowedRoots]);
       if (!(await stat(root)).isDirectory()) throw new Error("cwd must be a directory.");
       const id = "lite-doc-" + createHash("sha256").update(JSON.stringify([callerId, canonicalPathIdentity(root)])).digest("hex");
       return { id, root, resolvePath: (path: string) => resolvePathInsideCanonicalRoot(path, root, root, root) };

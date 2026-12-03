@@ -2,7 +2,7 @@ import { readdir } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import * as z from "zod/v4";
 import { AccessDeniedError, isPathInsideRoot, resolveAllowedPath } from "../roots.js";
-import { authorizeLitePath, type LitePermission } from "../alink-root-policy.js";
+import { authorizeLitePath, currentLiteRootPolicy, type LitePermission } from "../alink-root-policy.js";
 import { liteScope } from "./lite-scope.js";
 import { readFileTool, writeFileTool } from "../pi-tools.js";
 import { applyPatch, parsePatch } from "../apply-patch.js";
@@ -94,10 +94,11 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
     description: "List directories authorized by the local owner.",
     inputSchema: {},
     annotations: { readOnlyHint: true },
-  }, async () => ({
-    content: [{ type: "text", text: JSON.stringify(config.liteRootRules ? { roots: config.allowedRoots, permissions: config.liteRootRules } : config.allowedRoots) }],
-    structuredContent: { roots: config.allowedRoots, ...(config.liteRootRules ? { permissions: config.liteRootRules } : {}) },
-  }));
+  }, async () => {
+    const { allowedRoots: roots, liteRootRules: permissions } = currentLiteRootPolicy(config) ?? config;
+    return { content: [{ type: "text", text: JSON.stringify(permissions ? { roots, permissions } : roots) }],
+      structuredContent: { roots, ...(permissions ? { permissions } : {}) } };
+  });
   server.registerTool("list_directory", {
     description: "List a page of entries in an authorized absolute directory.",
     inputSchema: {

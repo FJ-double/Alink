@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
 import { createServer as netServer } from "node:net";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { setTimeout as delay } from "node:timers/promises";
@@ -13,6 +13,8 @@ import { AlinkService } from "./alink-service.js";
 import { createAlinkAdmin } from "./alink-admin.js";
 import { localAgentDaemonPaths } from "./local-agent-daemon-lifecycle.js";
 import { ServerDiagnostics } from "./server-diagnostics.js";
+import { describeRootPolicyChange, readActiveLiteRoots } from "./alink-active-roots.js";
+import { loadDevspaceFiles } from "./user-config.js";
 
 test("Diagnostics rotate existing logs and recreate a removed log directory", async t => {
   const stateDir = await mkdtemp(join(tmpdir(), "alink-diagnostics-"));
@@ -37,7 +39,7 @@ test("Diagnostics rotate existing logs and recreate a removed log directory", as
 });
 
 test("Alink administration stays available during idle service stop/start/restart and refuses active work", { timeout: 60000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "alink-service-"));
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-service-")));
   const cwd = join(root, "allowed");
   await mkdir(cwd);
   const reservation = netServer().listen(0, "127.0.0.1");
@@ -110,9 +112,25 @@ test("Alink administration stays available during idle service stop/start/restar
   session = await decode(await mcp("exec_command", { cmd: command, request_key: "busy", yield_time_ms: 100 }));
   assert.ok(session?.running);
   assert.throws(() => service.stageSettings(() => { throw new Error("Unexpected save"); }), /active tasks/);
-  const settings = await (await api("settings")).json();
+  let settings = await (await api("settings")).json();
   assert.equal(settings.system.mcpListener.port, port);
   assert.ok(settings.system.uptimeSeconds >= 0);
+  const other = join(root, "other-workspace");
+  await mkdir(other);
+  const generation = readActiveLiteRoots(config.stateDir).generation;
+  const newRule = { path: other, read: true, write: false, delete: false, shell: false, agent: false };
+  const foldersWhileBusy = { revision: settings.revision, activeRootsRevision: settings.activeRootsRevision, rules: [...settings.rootRules, newRule] };
+  const needsReview = await api("roots", foldersWhileBusy, "PUT");
+  assert.equal(needsReview.status, 409);
+  const { review } = await needsReview.json();
+  const addWhileBusy = await api("roots", { ...foldersWhileBusy, accessReview: review.id }, "PUT");
+  assert.equal(addWhileBusy.status, 200, addWhileBusy.ok ? undefined : await addWhileBusy.clone().text());
+  assert.equal(readActiveLiteRoots(config.stateDir).generation, generation);
+  settings = await (await api("settings")).json();
+  const removeBusy = await api("roots", { revision: settings.revision, activeRootsRevision: settings.activeRootsRevision, rules: [newRule] }, "PUT");
+  assert.equal(removeBusy.status, 409);
+  assert.match(await removeBusy.text(), /Wait for active or queued work/);
+  assert.ok(service.status().rootPolicy?.allowedRoots.includes(cwd));
   const update = { revision: settings.revision, roots: settings.roots, rootRules: settings.rootRules,
     allowedTools: ["read"], agentsEnabled: settings.agentsEnabled,
     providers: settings.providers.map(({ envKeys, ...provider }: { envKeys: string[] }) => provider),
@@ -146,4 +164,117 @@ test("Alink administration stays available during idle service stop/start/restar
   await assert.rejects(fetch(publicBase + "/healthz"));
   assert.equal((await api("service", { action: "start" })).status, 200);
   assert.equal((await fetch(publicBase + "/healthz")).status, 200);
+});
+
+test("Hot folder updates are immediately visible to the same client, review access, and retain cold settings", { timeout: 35000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-hot-folders-")));
+  const oldRoot = join(root, "before"), addedRoot = join(root, "added"), rejectedRoot = join(root, "not-approved");
+  for (const path of [oldRoot, addedRoot, rejectedRoot]) {
+    await mkdir(path);
+    await writeFile(join(path, "example.txt"), path === addedRoot ? "new synthetic folder" : "fixture");
+  }
+  const reserved = netServer().listen(0, "127.0.0.1");
+  await once(reserved, "listening");
+  const address = reserved.address();
+  assert.ok(address && typeof address !== "string");
+  const port = address.port;
+  await new Promise<void>((resolve, reject) => reserved.close(error => error ? reject(error) : resolve()));
+  const rule = (path: string) => ({ path, read: true, write: false, delete: false, shell: false, agent: false });
+  const oldRule = rule(oldRoot), addedRule = rule(addedRoot);
+  const env = writeTestDevspaceConfig(join(root, "config"), { server: { host: "127.0.0.1", port },
+    storage: { stateDir: join(root, "state") }, workspaces: { allowedRoots: [oldRoot], liteRootRules: [oldRule] },
+    tools: { mode: "lite", liteAllowedTools: ["read", "list_roots"] }, staticTokens: { enabled: true }, logging: { level: "silent" } });
+  const config = loadConfig(env), service = new AlinkService(config, env), admin = createAlinkAdmin(config, service);
+  const manager = admin.app.listen(0, "127.0.0.1");
+  await once(manager, "listening");
+  const listening = manager.address();
+  assert.ok(listening && typeof listening !== "string");
+  const local = "http://127.0.0.1:" + listening.port, mcpUrl = "http://127.0.0.1:" + port + "/mcp";
+  t.after(async () => {
+    await service.change("stop").catch(() => undefined);
+    manager.closeAllConnections();
+    await new Promise<void>((resolve, reject) => manager.close(error => error ? reject(error) : resolve()));
+    admin.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+  });
+  const api = (path: string, body?: unknown, method = body === undefined ? "GET" : "POST", token = config.oauth.ownerToken) => fetch(local + "/api/" + path, {
+    method, headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+    body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  });
+  await service.change("start");
+  const firstListener = service.status().listener;
+  const { token } = await (await api("tokens", { name: "existing-reader", allowedTools: ["list_roots", "read"] })).json();
+  const sendMcp = (name: string, args: object) => fetch(mcpUrl, { method: "POST", headers: {
+    Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } }), signal: AbortSignal.timeout(10000) });
+  const before = await (await api("settings")).json(), file = join(addedRoot, "example.txt");
+  const initialDisk = readActiveLiteRoots(config.stateDir);
+  assert.equal(initialDisk.revision, before.activeRootsRevision);
+  assert.ok(Object.isFrozen(initialDisk.allowedRoots));
+  assert.match(await (await sendMcp("read", { path: file })).text(), /outside allowed roots/);
+  assert.doesNotMatch(await (await sendMcp("list_roots", {})).text(), /added/);
+  const proposal = { revision: before.revision, activeRootsRevision: before.activeRootsRevision, rules: [oldRule, addedRule] };
+  assert.equal((await api("roots", proposal, "PUT", token)).status, 401);
+  const unapproved = await api("roots", proposal, "PUT");
+  assert.equal(unapproved.status, 409);
+  const review = await unapproved.json();
+  assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.deepEqual(review.review.paths, [addedRoot]);
+  assert.deepEqual(review.review.tokenNames, ["existing-reader"]);
+  assert.equal(readActiveLiteRoots(config.stateDir).revision, initialDisk.revision);
+  assert.equal((await api("roots", { ...proposal, rules: [oldRule, addedRule, rule(rejectedRoot)], accessReview: review.review.id }, "PUT")).status, 409);
+  assert.equal((await api("tokens", { name: "another-reader", allowedTools: ["read"] })).status, 201);
+  const outdated = await api("roots", { ...proposal, accessReview: review.review.id }, "PUT");
+  assert.equal(outdated.status, 409);
+  const updated = await outdated.json();
+  assert.deepEqual(updated.review.tokenNames.sort(), ["another-reader", "existing-reader"]);
+  const result = await api("roots", { ...proposal, accessReview: updated.review.id }, "PUT");
+  assert.equal(result.status, 200, result.ok ? undefined : await result.clone().text());
+  const granted = await result.json();
+  assert.equal(granted.applied, true);
+  assert.equal(granted.restartRequired, false);
+  assert.deepEqual(granted.roots, [oldRoot, addedRoot]);
+  const activeDisk = readActiveLiteRoots(config.stateDir);
+  assert.equal(activeDisk.generation, initialDisk.generation);
+  assert.equal(activeDisk.revision, granted.activeRootsRevision);
+  assert.notEqual(activeDisk.revision, initialDisk.revision);
+  assert.deepEqual(service.status().listener, firstListener);
+  assert.match(await (await sendMcp("read", { path: file })).text(), /new synthetic folder/);
+  assert.match(await (await sendMcp("list_roots", {})).text(), /added/);
+  assert.equal((await sendMcp("write", { cwd: addedRoot, path: "example.txt", content: "never", request_key: "not-authorized" })).status, 403);
+  let status = await (await api("settings")).json();
+  const cold = { revision: status.revision, roots: status.roots, rootRules: status.rootRules,
+    allowedTools: ["read"], agentsEnabled: status.agentsEnabled, providers: status.providers.map(({ envKeys, ...p }: { envKeys: string[] }) => p),
+    staticTokensEnabled: status.staticTokensEnabled, publicBaseUrl: status.publicBaseUrl, maxConcurrentAgents: 1 };
+  assert.equal((await api("settings", cold, "PUT")).status, 200);
+  status = await (await api("settings")).json();
+  assert.equal(status.restartRequired, true);
+  const revoked = await api("roots", { revision: status.revision, activeRootsRevision: status.activeRootsRevision, rules: [oldRule] }, "PUT");
+  assert.equal(revoked.status, 200, revoked.ok ? undefined : await revoked.clone().text());
+  assert.equal((await revoked.json()).restartRequired, true);
+  assert.deepEqual(service.status().listener, firstListener);
+  assert.equal(readActiveLiteRoots(config.stateDir).generation, initialDisk.generation);
+  assert.match(await (await sendMcp("read", { path: file })).text(), /outside allowed roots/);
+  assert.doesNotMatch(await (await sendMcp("list_roots", {})).text(), /added/);
+  status = await (await api("settings")).json();
+  assert.deepEqual(status.active.allowedTools, ["read", "list_roots"]);
+  assert.deepEqual(loadDevspaceFiles(env).config.tools.liteAllowedTools, ["read"]);
+  const stable = readActiveLiteRoots(config.stateDir);
+  await assert.rejects(service.applyRootPolicy({ allowedRoots: [oldRoot, rejectedRoot], liteRootRules: [oldRule, rule(rejectedRoot)] },
+    stable.revision, () => () => { throw new Error("fixture commit failed"); }), /fixture commit failed/);
+  assert.deepEqual(readActiveLiteRoots(config.stateDir), stable);
+  assert.deepEqual(service.status().rootPolicy, stable);
+});
+
+test("A removed overlapping deny root is not an unreviewed hot restriction", () => {
+  const parent = join(tmpdir(), "fixture"), child = join(parent, "private"), independent = join(tmpdir(), "fixture-sibling");
+  const rule = (path: string, read: boolean) => ({ path, read, write: false, delete: false, shell: false, agent: false });
+  const initial = { allowedRoots: [parent, child], liteRootRules: [rule(parent,true), rule(child,false)] };
+  const removingChild = describeRootPolicyChange(initial, { allowedRoots: [parent], liteRootRules: [rule(parent,true)] });
+  assert.deepEqual(removingChild.potentialExpansion, [child]);
+  assert.equal(removingChild.disjointAdditions, false);
+  const newSibling = describeRootPolicyChange(initial, { allowedRoots: [...initial.allowedRoots, independent],
+    liteRootRules: [...initial.liteRootRules, rule(independent,true)] });
+  assert.deepEqual(newSibling.potentialExpansion, [independent]);
+  assert.equal(newSibling.disjointAdditions, true);
 });

@@ -6,6 +6,7 @@ import type { OAuthConfig } from "./oauth-provider.js";
 import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles, type DevspaceFiles } from "./user-config.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
 import type { LiteRootRule } from "./alink-root-policy.js";
+import type { ActiveLiteRoots } from "./alink-active-roots.js";
 
 export type { ToolMode } from "./config-schema.js";
 
@@ -35,6 +36,8 @@ export interface ServerConfig {
   toolMode: ToolMode;
   liteAllowedTools?: string[];
   liteRootRules?: LiteRootRule[];
+  /** Private Node-host runtime accessor; not part of persisted config. */
+  liteRootPolicy?: () => ActiveLiteRoots;
   /** Runtime-only admission guard supplied by the Alink service controller. */
   liteAgentAdmission?: () => void;
   liteAdminPort?: number;
