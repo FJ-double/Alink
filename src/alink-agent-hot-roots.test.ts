@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -7,7 +7,7 @@ import test from "node:test";
 import { Result } from "better-result";
 import type { ActiveLiteRoots } from "./alink-active-roots.js";
 import { LocalAgentActiveRoots } from "./local-agent-active-roots.js";
-import { LocalAgentClient } from "./local-agent-client.js";
+import { createLocalAgentClient, LocalAgentClient } from "./local-agent-client.js";
 import { LocalAgentDaemon } from "./local-agent-daemon.js";
 import { LocalAgentManager } from "./local-agent-manager.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
@@ -116,4 +116,84 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
   lost = true;
   const unavailable = await client.list(scope(a));
   assert.ok(unavailable.isErr() && unavailable.error.code === "DAEMON_CONFIG_CHANGED");
+});
+
+test("The separate native Agent daemon executes in a hot-added directory without restarting", {
+  skip: !((process.platform === "darwin" && process.arch === "arm64") ||
+    (process.platform === "win32" && process.arch === "x64")), timeout: 35_000,
+}, async t => {
+  const { createActiveLiteRoots, writeActiveLiteRoots } = await import("./alink-active-roots.js");
+  const { alinkEnvironment, initAlink, loadAlinkConfig } = await import("./alink-home.js");
+  const { localAgentDaemonPaths } = await import("./local-agent-daemon-lifecycle.js");
+  const { setDevspaceConfigValues } = await import("./user-config.js");
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-native-hot-")));
+  const a = join(root, "original"), b = join(root, "added"), home = join(root, "data");
+  const env = alinkEnvironment({ ...process.env, ALINK_HOME: home });
+  const shim = join(root, process.platform === "win32" ? "pi-fixture.cmd" : "pi-fixture"), worker = join(root, "fixture.cjs");
+  await Promise.all([mkdir(a), mkdir(b)]);
+  initAlink(env);
+  await writeFile(worker, String.raw`
+const sessionId = process.argv[process.argv.indexOf("--session-id") + 1];
+const send = value => process.stdout.write(JSON.stringify(value) + "\n");
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const q = JSON.parse(line);
+  const reply = data => send({ id: q.id, type: "response", success: true, data });
+  if (q.type === "get_state") reply({ sessionId, isStreaming: false });
+  if (q.type === "prompt") {
+    reply({ disposition: "started" });
+    send({ type: "message_end", message: { role: "assistant", content: [
+      { type: "text", text: require("node:path").basename(process.cwd()) + ":" + q.message }
+    ], stopReason: "stop" } });
+    send({ type: "agent_settled", aborted: false });
+  }
+  if (q.type === "get_session_stats") reply({ sessionId, tokens: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 } });
+});
+`);
+  await writeFile(shim, process.platform === "win32"
+    ? '@"' + process.execPath + '" "' + worker + '" %*\r\n'
+    : '#!/bin/sh\nexec "' + process.execPath + '" "' + worker + '" "$@"\n', { mode: 0o755 });
+  const rules = (allowedRoots: string[]) => ({ allowedRoots,
+    liteRootRules: allowedRoots.map(path => ({ path, read: true, write: false, delete: false, shell: false, agent: true })) });
+  setDevspaceConfigValues([
+    { path: ["workspaces", "allowedRoots"], value: [a] },
+    { path: ["workspaces", "liteRootRules"], value: rules([a]).liteRootRules },
+    { path: ["subagents"], value: { enabled: true, instructions: "on-demand",
+      providers: [{ id: "pi", enabled: true, writeMode: "read_only", env: { PI_COMMAND: shim } }] } },
+  ], env);
+  const config = loadAlinkConfig(env);
+  await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
+  let applied = createActiveLiteRoots(rules([a]));
+  const publish = (roots: string[]) => {
+    applied = createActiveLiteRoots(rules(roots), applied.generation);
+    writeActiveLiteRoots(config.stateDir, applied);
+  };
+  publish([a]);
+  const client = createLocalAgentClient(config, () => applied.revision);
+  const hasLock = () => access(localAgentDaemonPaths(config.stateDir).lockPath).then(() => true, () => false);
+  t.after(async () => {
+    if (await hasLock()) {
+      const stopped = await client.stop(true);
+      assert.ok(stopped.isOk(), "isolated Agent daemon refused an idle stop");
+      for (let i = 0; i < 100 && await hasLock(); i++) await delay(30);
+    }
+    assert.equal(await hasLock(), false, "isolated Agent daemon left its dedicated lock");
+    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
+  });
+  const ready = await client.ensureReady();
+  assert.ok(ready.isOk() && ready.value.pid !== process.pid, ready.isErr() ? ready.error.message : "not a separate process");
+  const run = (taskKey: string) => client.start({ workspaceRoot: b, target: "pi", prompt: "fixture",
+    taskKey, writeMode: "read_only", freshContext: true });
+  const before = await run("before");
+  assert.ok(before.isErr() && before.error.code === "WORKSPACE_NOT_ALLOWED");
+  publish([a, b]);
+  const after = await run("after");
+  assert.ok(after.isOk(), after.isErr() ? after.error.message : "");
+  const done = await client.wait([after.value.id], { workspaceRoot: b }, 10_000);
+  assert.ok(done.isOk(), done.isErr() ? done.error.message : "");
+  assert.deepEqual(done.value, [{ id: after.value.id, status: "completed", response: "added:fixture" }]);
+  publish([a]);
+  const removed = await run("removed");
+  assert.ok(removed.isErr() && removed.error.code === "WORKSPACE_NOT_ALLOWED");
+  const reused = await client.status();
+  assert.ok(reused.isOk() && reused.value.pid === ready.value.pid && reused.value.startedAt === ready.value.startedAt);
 });

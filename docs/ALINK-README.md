@@ -20,7 +20,9 @@ Open http://127.0.0.1:7687 and use the owner token locally. Do not send or publi
 
 Data lives under the user's `.alink` directory; `ALINK_HOME` can select a separate empty directory. The installation never imports the existing TaskQuay configuration. New installations authorize no directories and disable Agents. Shell and Agent permissions are entry permissions, not OS-level sandboxes. A remote client with shell or Agent access may be able to access anything its local OS account can access. Keep the management listener local; expose the MCP endpoint only through an appropriately secured connection.
 
-Configuration changes are staged until a safe restart. Active jobs block shutdown or restart; do not force-kill the runtime to apply settings. Provider-observed Token usage is available where supported, otherwise unknown.
+For the local Node runtime, use the WebUI’s folder apply action to make directory changes active for new MCP and Agent requests without restarting the listener or the Agent daemon. If a change grants existing clients more directory access, review that effect before confirming. Removing or narrowing active access is blocked while work may still use it; the app does not kill tasks. Shell and Agent processes are not filesystem sandboxes.
+
+Other settings are staged until a safe restart. Optional Go/hybrid and stopped services do not hot-apply changes. Active jobs block shutdown or restart; do not force-kill the runtime to apply settings. Provider-observed Token usage is available where supported, otherwise unknown.
 
 Codex uses the installed CLI's app-server protocol, including native thread identity, exact turn control and observed usage. It does not register Desktop projects or require a bundled Codex binary. Set `CODEX_COMMAND` if the executable is not on PATH. The installed CLI must support app-server; actual model access depends on its configured authentication and provider.
 
