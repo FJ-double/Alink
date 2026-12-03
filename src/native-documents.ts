@@ -219,6 +219,7 @@ function validateEditValue(edit: DocumentCellEdit): void {
   if (typeof edit.value !== "string" && typeof edit.value !== "number" && typeof edit.value !== "boolean") throw new Error("Cell value must be a string, finite number or boolean.");
   if (typeof edit.value === "number" && !Number.isFinite(edit.value)) throw new Error("Cell value must be finite.");
   if (typeof edit.value === "string" && edit.value.length > 32767) throw new Error("Cell strings must be <= 32767 UTF-16 characters.");
+  if (typeof edit.value === "string" && /[\uD800-\uDFFF]/u.test(edit.value)) throw new Error("Cell strings must contain well-formed Unicode; no write performed.");
   if (edit.expected !== undefined && (typeof edit.expected !== "string" || edit.expected.length > 131072)) throw new Error("Cell expected must be a string <= 131072 characters.");
 }
 /** Project supplementary Unicode text with its sheet/cell/property identity, ignoring unrelated model normalization. */

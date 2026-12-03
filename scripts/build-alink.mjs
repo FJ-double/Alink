@@ -117,7 +117,7 @@ const manifest = {
   repository: { type: "git", url: "git+https://github.com/FJ-double/Alink.git" },
   license: base.license, engines: base.engines, packageManager: base.packageManager,
   bin: { alink: "bin/alink.js" },
-  files: ["bin", "dist", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses", "README.md", "build-info.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", ...(platform==="darwin"?["install-macos.mjs"]:[])],
+  files: ["bin", "dist", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses", "README.md", "build-info.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "patches", ...(platform==="darwin"?["install-macos.mjs"]:[])],
   dependencies, devDependencies: base.devDependencies, overrides: base.overrides,
   os: [platform], cpu: [arch],
 };
@@ -131,6 +131,7 @@ if (native) {
   if (native.workerScript) await writeFile(join(dist, "alink-worker-bootstrap.mjs"), native.workerScript);
 }
 for (const file of ["LICENSE", "pnpm-lock.yaml", "pnpm-workspace.yaml"]) await cp(join(root, file), join(stage, file));
+await cp(join(root, "patches"), join(stage, "patches"), { recursive: true });
 await cp(join(root,"docs","ALINK-THIRD-PARTY-NOTICES.md"),join(stage,"THIRD_PARTY_NOTICES.md"));
 await cp(join(root,"licenses","alink"),join(stage,"licenses"),{recursive:true});
 if (native) {
@@ -174,6 +175,6 @@ console.log("Alink staging: " + stage + "; retained " + retained.size + " runtim
 const archive = join(output, "alink-"+target+"-node-required."+(platform==="win32"?"zip":"tar.gz"));
 await rm(archive, { force: true });
 execFileSync(platform==="win32"?"tar.exe":"tar", [platform==="win32"?"-a":"-z", "-cf", archive, "bin", "dist", "package.json",
-  "pnpm-lock.yaml", "pnpm-workspace.yaml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses",
+  "pnpm-lock.yaml", "pnpm-workspace.yaml", "patches", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "licenses",
   "README.md", "build-info.json", ...(platform==="darwin"?["install-macos.mjs"]:[])], { cwd: stage, stdio: "inherit" });
 console.log("Alink development archive: " + archive + " (" + (await stat(archive)).size + " bytes)");

@@ -20,6 +20,9 @@ overrides:
   exceljs>uuid: 11.1.1
   exceljs>unzipper: 0.12.5
 
+patchedDependencies:
+  jszip@3.10.2: 05a97c9d572a0f19f78d8a45562736ea5909d2bb0f19029cc42d8934d871aa75
+
 importers:
 
   .:
@@ -3925,7 +3928,7 @@ snapshots:
       archiver: 5.3.2
       dayjs: 1.11.23
       fast-csv: 4.3.6
-      jszip: 3.10.2
+      jszip: 3.10.2(patch_hash=05a97c9d572a0f19f78d8a45562736ea5909d2bb0f19029cc42d8934d871aa75)
       readable-stream: 3.6.2
       saxes: 5.0.1
       tmp: 0.2.7
@@ -4144,7 +4147,7 @@ snapshots:
     optionalDependencies:
       graceful-fs: 4.2.11
 
-  jszip@3.10.2:
+  jszip@3.10.2(patch_hash=05a97c9d572a0f19f78d8a45562736ea5909d2bb0f19029cc42d8934d871aa75):
     dependencies:
       lie: 3.3.0
       pako: 1.0.11

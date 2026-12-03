@@ -10,7 +10,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 if(process.platform!=="darwin"||process.arch!=="arm64"||process.getuid()===0)throw Error("Run as a regular macOS arm64 user.");
 const source=await realpath(import.meta.dirname);
-const receiptFile="alink-install.json", ownFiles=["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json","install-macos.mjs"];
+const receiptFile="alink-install.json", ownFiles=["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","patches","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json","install-macos.mjs"];
 const exists=async path=>lstat(path).then(()=>true,e=>{if(e.code==="ENOENT")return false;throw e;});
 const inside=(parent,child)=>{const rel=relative(parent,child);return rel===""||(rel!==".."&&!rel.startsWith("../")&&!isAbsolute(rel));};
 async function canonicalFuture(path){

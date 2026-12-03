@@ -57,6 +57,7 @@ try {
     await cp(join(scripts, "alink-install-macos.mjs"), join(source, "install-macos.mjs"));
     await mkdir(join(app, "bin"));
     await mkdir(join(app, "licenses"));
+    await mkdir(join(app, "patches"));
     for (const name of ["pnpm-lock.yaml", "pnpm-workspace.yaml", "LICENSE", "NOTICE", "THIRD_PARTY_NOTICES.md", "README.md"]) {
       await writeFile(join(app, name), "");
     }

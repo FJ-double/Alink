@@ -338,6 +338,80 @@ test("Sparse XLSX row index stays budgeted and preserves fragments and narrow ra
   assert.deepEqual(coordinates, ["B11400", "F11400", "C11500", "C11750", "B12000", "C12000"]);
 });
 
+test("XLSX saves supplementary Unicode at exact ZIP chunk boundaries without touching rejected edits", async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-xlsx-unicode-"));
+  const executor = new NativeDocumentExecutor();
+  t.after(async () => { await executor.close(); await rm(root, { recursive: true, force: true, maxRetries: 5 }); });
+  const { default: PizZip } = await import("pizzip");
+  const part = "xl/sharedStrings.xml", placeholder = "alink-boundary-fixture";
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const rawStrings = (bytes: Buffer) => {
+    const entry = new PizZip(bytes).file(part);
+    assert.ok(entry, "Expected shared strings in the workbook ZIP");
+    return decoder.decode(entry.asUint8Array());
+  };
+  const worksheet = "Unicode", control = "汉字·é·�";
+  const book = new ExcelJS.Workbook(), sheet = book.addWorksheet(worksheet);
+  sheet.getCell("A1").value = control;
+  sheet.getCell("B1").value = placeholder;
+  sheet.getCell("C1").value = 10;
+  const seed = Buffer.from(await book.xlsx.writeBuffer());
+  const template = rawStrings(seed);
+  const start = template.indexOf(placeholder);
+  assert.ok(start > 0 && start < 16382);
+
+  for (const boundary of [16382, 16383, 16384, 32767]) {
+    const original = "a".repeat(boundary - start) + "🙂";
+    const xml = template.replace(placeholder, original);
+    assert.equal(xml.indexOf("🙂"), boundary);
+    const zip = new PizZip(seed);
+    // Encode the XML ourselves, so a buggy ExcelJS writer cannot poison the fixture.
+    zip.file(part, Buffer.from(xml, "utf8"));
+    const bytes = zip.generate({ type: "nodebuffer", compression: "DEFLATE" });
+    const path = join(root, "boundary-" + boundary + ".xlsx");
+    await writeFile(path, bytes);
+    assert.equal(rawStrings(await readFile(path)), xml);
+
+    const readCell = async (range: string) => {
+      let cursor: string | undefined, fragments = "";
+      for (let page = 0; page < 8; page++) {
+        const result = JSON.parse(await executor.execute(path, { action: "inspect", path, sheet: worksheet, range, cursor }));
+        assert.equal(result.cells.length, 1);
+        const cell = result.cells[0];
+        if (cell.value_fragment === undefined) return cell.value;
+        fragments += cell.value_fragment;
+        if (cell.value_complete) return JSON.parse(fragments);
+        assert.ok(result.next_cursor && result.next_cursor !== cursor);
+        cursor = result.next_cursor;
+      }
+      throw new Error("XLSX fixture did not complete within the reply page limit.");
+    };
+    assert.ok(await readCell("B1") === original, "First load must preserve the raw XML text");
+    const unrelated = JSON.parse(await executor.execute(path, { action: "cell_set", path, sheet: worksheet, cell: "C1", value: 11 }));
+    assert.deepEqual(await readFile(unrelated.backup), bytes);
+    const after = rawStrings(await readFile(path));
+    assert.ok(after.includes(original), "Unrelated edit must preserve the exact raw Unicode text");
+    assert.equal([...after].filter(character => character === "�").length, 1);
+    assert.equal(await readCell("A1"), control);
+    assert.equal(await readCell("C1"), 11);
+
+    if (boundary === 16383) {
+      const deliberate = original.slice(0, -2) + "🐙";
+      const deliberateEdit = JSON.parse(await executor.execute(path, { action: "cell_set", path, sheet: worksheet, cell: "B1", value: deliberate }));
+      assert.ok(rawStrings(await readFile(path)).includes(deliberate), "An intentional emoji edit must be saved");
+      assert.ok(await readCell("B1") === deliberate);
+      assert.ok(rawStrings(await readFile(deliberateEdit.backup)).includes(original));
+      const beforeFailure = await readFile(path);
+      const directoryBefore = (await readdir(root)).sort();
+      await assert.rejects(executor.execute(path, { action: "cells_set", path, sheet: worksheet, edits: [
+        { cell: "C1", value: 99 }, { cell: "D1", value: "invalid\uD800text" },
+      ] }), /well-formed Unicode; no write performed/);
+      assert.deepEqual(await readFile(path), beforeFailure);
+      assert.deepEqual((await readdir(root)).sort(), directoryBefore, "Rejected edits must not leave a backup or temporary file");
+    }
+  }
+});
+
 test("Document workers return edited PDF and DOCX bytes and exact source backups", async t => {
   const root = await mkdtemp(join(tmpdir(), "alink-document-transfers-"));
   const executor = new NativeDocumentExecutor();

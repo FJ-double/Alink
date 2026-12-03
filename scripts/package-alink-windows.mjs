@@ -14,7 +14,7 @@ const stage = join(output, "alink-package");
 const bundle = join(output, "alink-windows-x64"), app = join(bundle, "app");
 await rm(bundle, { recursive: true, force: true });
 await mkdir(app, { recursive: true });
-for (const name of ["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json"])
+for (const name of ["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","patches","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json"])
   await cp(join(stage,name),join(app,name),{recursive:true});
 const install = spawnSync("pnpm.cmd",["install","--prod","--offline","--frozen-lockfile","--config.node-linker=hoisted"],{cwd:app,shell:true,stdio:"inherit"});
 if (install.error || install.status !== 0) throw install.error ?? new Error("Offline dependency install failed.");

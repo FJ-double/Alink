@@ -7,6 +7,9 @@ allowBuilds:
   protobufjs: false
 # pnpm ignores package.json "overrides" (npm syntax); keep these security pins
 # in sync with that field, which still applies to npm installs of the checkout.
+# JSZip encodes each chunk independently; this patch keeps supplementary Unicode intact.
+patchedDependencies:
+  jszip@3.10.2: patches/jszip@3.10.2.patch
 overrides:
   cross-spawn: 7.1.0
   protobufjs: 7.6.4

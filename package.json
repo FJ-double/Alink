@@ -19,6 +19,7 @@
   "files": [
     "bin",
     "dist",
+    "patches",
     "LICENSE",
     "NOTICE",
     "THIRD_PARTY_NOTICES.md",
