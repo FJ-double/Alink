@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,17 +62,17 @@ jobs:
         if: github.ref == 'refs/heads/fix/alink-n32-integration'
         run: node --import tsx --test experiments/n32-device-consent/store.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
       - name: Test isolated N33 macOS process groups (inert)
-        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration') && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         env:
           ALINK_N33_OFFLINE_CLOUDFLARED: ''
         run: node --import tsx --test experiments/n33-macos-connector-lifecycle/owned-process-group.test.mjs experiments/n33-macos-connector-lifecycle/controller.test.mjs
       - name: Test isolated N34 macOS hard supervisor crash (inert)
-        if: github.ref == 'refs/heads/fix/alink-n34-integration' && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         run: node --import tsx --test experiments/n33-macos-connector-lifecycle/supervisor-crash.test.mjs
-      - name: Test isolated N33/N34 Windows Jobs (inert)
-        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration') && runner.os == 'Windows'
+      - name: Test isolated Windows Jobs and N35 recipe (inert)
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'Windows'
         timeout-minutes: 2
         shell: pwsh
         run: |
@@ -80,13 +80,19 @@ jobs:
           [void][IO.Directory]::CreateDirectory($lab)
           $fixture = $null
           try {
-            Copy-Item -LiteralPath ./experiments/n33-windows-owned-job/owned-job-fixture.cs -Destination $lab
+            $isN35 = $env:GITHUB_REF_NAME -eq 'fix/alink-n35-integration'
+            $sources = @('owned-job-fixture.cs')
+            if ($isN35) { $sources += 'n35-windows-offline-recipe.cs' }
+            foreach ($source in $sources) {
+              Copy-Item -LiteralPath (Join-Path ./experiments/n33-windows-owned-job $source) -Destination $lab
+            }
+            $sourcePaths = @($sources | ForEach-Object { Join-Path $lab $_ })
             $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
             $exe = Join-Path $lab 'owned-job-fixture.exe'
-            & $csc /nologo /target:exe /platform:x64 /optimize+ ('/out:' + $exe) (Join-Path $lab 'owned-job-fixture.cs')
+            & $csc /nologo /target:exe /langversion:5 /platform:x64 /optimize+ ('/out:' + $exe) @sourcePaths
             if ($LASTEXITCODE -ne 0) { throw 'Owned Job fixture compile failed' }
             $modes = @('ordinary')
-            if ($env:GITHUB_REF_NAME -eq 'fix/alink-n34-integration') { $modes += '--crash-test' }
+            if ($isN35 -or $env:GITHUB_REF_NAME -eq 'fix/alink-n34-integration') { $modes += '--crash-test' }
             foreach ($mode in $modes) {
               $launch = @{ FilePath = $exe; NoNewWindow = $true; PassThru = $true }
               if ($mode -ne 'ordinary') { $launch.ArgumentList = $mode }
@@ -96,6 +102,16 @@ jobs:
               if ($fixture.ExitCode -ne 0) { throw "$mode fixture failed: $($fixture.ExitCode)" }
               $fixture.Dispose()
               $fixture = $null
+            }
+            if ($isN35) {
+              $env:ALINK_N35_HELPER = $exe
+              try {
+                node --experimental-transform-types --test ./experiments/n33-windows-owned-job/n35-windows.test.mjs
+                if ($LASTEXITCODE -ne 0) { throw 'N35 inert/negative Windows recipe test failed' }
+              } finally {
+                Remove-Item Env:ALINK_N35_HELPER
+              }
+              Write-Host 'ALINK_N35_WINDOWS_OFFICIAL_RECIPE_SKIPPED: private Job does not deny egress'
             }
           } finally {
             $mayRemoveLab = $true
@@ -123,6 +139,28 @@ jobs:
       - name: Build the macOS desktop ZIP and Node-required archive
         if: runner.os == 'macOS'
         run: node scripts/package-alink-macos-desktop.mjs
+      - name: Test isolated N35 macOS deny-network version recipe
+        if: github.ref == 'refs/heads/fix/alink-n35-integration' && runner.os == 'macOS'
+        timeout-minutes: 2
+        env:
+          ALINK_N35_OFFLINE_PINNED_APP: ''
+        run: |
+          set -euo pipefail
+          suite=experiments/n35-macos-offline-connector/darwin-version-proof.test.mjs
+          lab=$(mktemp -d "$RUNNER_TEMP/alink-n35-offline.XXXXXX")
+          trap 'rm -rf -- "$lab"' EXIT
+          if node --experimental-transform-types --test --test-isolation=none --test-reporter=tap \
+            --test-name-pattern='^Native sandbox refuses loopback' "$suite" > "$lab/witness.tap" 2>&1 &&
+            grep -Eq '^ok [0-9]+ - Native sandbox refuses loopback socket creation without needing external traffic[[:space:]]*$' "$lab/witness.tap"; then
+            cat "$lab/witness.tap"
+            /usr/bin/ditto -x -k releases/alink-macos-arm64-desktop.zip "$lab"
+            test -f "$lab/Alink.app/Contents/Resources/runtime/cloudflared/cloudflared"
+            ALINK_N35_OFFLINE_PINNED_APP="$lab/Alink.app" node --experimental-transform-types --test --test-isolation=none "$suite"
+          else
+            cat "$lab/witness.tap"
+            echo '::warning::ALINK_N35_MAC_OFFICIAL_RECIPE_SKIPPED: deny-network OS sandbox witness did not pass'
+            node --experimental-transform-types --test --test-isolation=none --test-name-pattern='^Offline recipe|^Tampered bundle' "$suite"
+          fi
       - name: Extract the built archive
         run: |
           mkdir releases/alink-unpacked
