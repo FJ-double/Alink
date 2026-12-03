@@ -20,6 +20,7 @@ import { createHmac, randomBytes } from "node:crypto";
 import { initAlink, loadAlinkConfig, loadAlinkConfigSnapshot } from "./alink-home.js";
 import { AlinkService } from "./alink-service.js";
 import { localUiPairing } from "./alink-local-ui.js";
+import { isRestrictedSetupDirectory } from "./alink-first-run.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -235,4 +236,25 @@ test("Alink launcher challenge, unused grant and tab session expire at their own
   assert.equal(pairing.session(session), true);
   time++;
   assert.equal(pairing.session(session), false);
+});
+
+test("Alink folder setup rejects protected ancestors and complete mounts without blocking dedicated fixtures", () => {
+  const fakeAliases: Record<string, string> = { "/etc": "/private/etc", "/tmp": "/private/tmp", "/Library": "/FixtureOS/SystemLibrary" };
+  const physicalAlias = (path: string) => fakeAliases[path] ?? path;
+  const mac = (path: string) => isRestrictedSetupDirectory(path, "darwin", {}, physicalAlias);
+  for (const path of ["/", "/private", "/PRIVATE/ETC/config", "/private/var", "/private/var/folders", "/private/tmp", "/tmp", "/Volumes", "/System/Volumes/Data/private", "/System/Volumes/Data/Volumes", "/Volumes/Fixture Disk", "/Users", "/FixtureOS", "/FixtureOS/SystemLibrary/preferences"]) {
+    assert.equal(mac(path), true, path);
+  }
+  for (const path of ["/private/tmp/alink-fixture", "/private/var/folders/abc/fixture", "/Volumes/Fixture Disk/alink-fixture", "/Users/Fixture/Documents/alink-fixture", "/FixtureOS/SampleFiles", "/FixtureOS-other"]) {
+    assert.equal(mac(path), false, path);
+  }
+  const windows = (path: string) => isRestrictedSetupDirectory(path, "win32", {
+    SystemDrive: "C:", LOCALAPPDATA: "C:/Users/Fixture/AppData/Local", ProgramData: "D:/Fixture/ProgramData",
+  }, source => source);
+  for (const path of ["C:/", "c:/wIndows/System32", "C:/Users", "C:/Users/Fixture/AppData", "D:/Fixture", "D:/Fixture/ProgramData/data"]) {
+    assert.equal(windows(path), true, path);
+  }
+  for (const path of ["C:/AlinkFixture", "C:/Users/Fixture/Documents/Alink", "D:/Fixture/Sample", "D:/Fixture-other"]) {
+    assert.equal(windows(path), false, path);
+  }
 });
