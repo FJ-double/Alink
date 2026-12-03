@@ -18,8 +18,9 @@ export interface PublicConnectorStatus {
   readonly reason?: "invalid-lease" | "start-failed" | "exited" | "lease-expired" | "stop-unconfirmed";
 }
 export interface OwnedConnectorChild {
-  /** Closure for one owned child only; never reattach by a PID from disk. */
+  /** Request shutdown of this owned instance only. An acknowledgement is not proof of exit. */
   stop(): Promise<void>;
+  /** Resolve only when all processes owned by this instance are gone; reject if proof is lost. */
   readonly closed: Promise<unknown>;
 }
 interface ConnectorOptions {
@@ -30,12 +31,16 @@ interface ConnectorOptions {
   validateLease(value: unknown): Promise<PublicConnectorLease>;
   startOwned(lease: PublicConnectorLease): Promise<OwnedConnectorChild>;
   now?: () => number;
+  /** Internal test seam; no UI/network input. */
+  stopTimeoutMs?: number;
 }
 interface ConnectionRun {
   cancelled: boolean;
   child?: OwnedConnectorChild;
   timer?: ReturnType<typeof setTimeout>;
   stop?: Promise<void>;
+  signalling?: Promise<void>;
+  proofLost?: boolean;
   ready: Promise<void>;
   stopped?: PublicConnectorStatus["reason"];
 }
@@ -46,6 +51,9 @@ export class AlinkPublicConnector {
   private statusValue: PublicConnectorStatus;
 
   constructor(private readonly options?: ConnectorOptions) {
+    if (options?.stopTimeoutMs !== undefined &&
+      (!Number.isSafeInteger(options.stopTimeoutMs) || options.stopTimeoutMs < 1 || options.stopTimeoutMs > 30_000))
+      throw new RangeError("Invalid stop confirmation budget.");
     this.statusValue = Object.freeze({ phase: options ? "idle" : "unsupported", publicReady: false });
   }
 
@@ -69,9 +77,24 @@ export class AlinkPublicConnector {
     }
     run.cancelled = true;
     if (run.timer) clearTimeout(run.timer);
-    this.set("stopping");
-    await run.ready;
-    if (this.current === run) await this.stopOwned(run);
+    // One bounded attempt for concurrent requests. Even if the caller times out
+    // during validation/spawn, late completion still observes cancelled and
+    // the continuation below stops the newly owned child.
+    if (!run.stop) {
+      this.set("stopping");
+      const shutdown = run.ready.then(() => this.stopOwned(run));
+      const attempt = withDeadline(shutdown, this.options!.stopTimeoutMs ?? 3000)
+        .catch(() => { if (this.current === run) this.set("failed", "stop-unconfirmed"); });
+      run.stop = attempt;
+      // Timeout only bounds the caller. Keep the original shutdown obligation
+      // alive and shared: repeated clicks must not queue additional signals
+      // or Promise reactions indefinitely. A real adapter failure may retry.
+      void shutdown.catch(async () => {
+        await attempt;
+        if (run.stop === attempt) run.stop = undefined;
+      });
+    }
+    await run.stop;
     return this.status();
   }
 
@@ -106,12 +129,19 @@ export class AlinkPublicConnector {
       run.child = child;
       const exited = () => this.finish(run, run.cancelled && !run.stopped ? "idle" : "failed",
         run.cancelled ? run.stopped : "exited");
-      void child.closed.then(exited, exited);
+      void child.closed.then(exited, () => {
+        if (this.current !== run) return;
+        // Loss of monitoring cannot prove exit. Request shutdown immediately
+        // on the same owned handle instead of leaving it running until expiry.
+        run.proofLost = true;
+        void this.disconnect();
+        this.set("failed", "stop-unconfirmed");
+      });
       if (clock() >= lease.expiresAt) {
         run.cancelled = true;
         run.stopped = "lease-expired";
       }
-      if (run.cancelled) await this.stopOwned(run);
+      if (run.cancelled) { void this.disconnect(); }
       else if (this.current === run) this.set("running");
     } catch {
       // Do not return subprocess errors, which may contain sensitive data.
@@ -123,16 +153,24 @@ export class AlinkPublicConnector {
   private async stopOwned(run: ConnectionRun): Promise<void> {
     if (this.current !== run) return;
     if (!run.child) { this.finish(run, run.stopped ? "failed" : "idle", run.stopped); return; }
-    run.stop ??= Promise.resolve().then(() => run.child!.stop());
-    try {
-      await run.stop;
-      this.finish(run, run.stopped ? "failed" : "idle", run.stopped);
-    } catch {
-      if (this.current === run) {
-        run.stop = undefined;
-        // Keep ownership and reject other starts until stop/exit is proven.
-        this.set("failed", "stop-unconfirmed");
-      }
+    const child = run.child;
+    // A successful shutdown signal is sticky (even if exit proof was lost).
+    // Retry only after a genuine signal failure, always on the same handle.
+    if (!run.signalling) {
+      const signal = Promise.resolve().then(() => child.stop()).catch(error => {
+        if (run.signalling === signal) run.signalling = undefined;
+        throw error;
+      });
+      run.signalling = signal;
+    }
+    // A rejected signal is actionable and can be retried on the same handle.
+    // A fulfilled signal only says the request was sent. Only closed's
+    // fulfillment releases ownership (in the observer registered by start).
+    if (run.proofLost) {
+      await run.signalling;
+      if (this.current === run) this.set("failed", "stop-unconfirmed");
+    } else {
+      await Promise.race([child.closed, run.signalling.then(() => child.closed)]);
     }
   }
 
@@ -146,6 +184,13 @@ export class AlinkPublicConnector {
   private set(phase: PublicConnectorPhase, reason?: PublicConnectorStatus["reason"]): void {
     this.statusValue = Object.freeze({ phase, publicReady: false, ...(reason ? { reason } : {}) });
   }
+}
+
+function withDeadline<T>(operation: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Stop not confirmed.")), ms);
+    operation.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
 }
 
 function validHost(host: string): boolean {

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { resolve } from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
 import { AlinkPublicConnector, isolatedCloudflaredStartPlan, type PublicConnectorLease } from "./alink-public-connector.js";
 
 const token = "not_a_real_cloudflared_token_012345";
@@ -66,7 +68,8 @@ test("Disconnect stops a late-owned child; subprocess errors cannot leak into st
   const starting = connector.connect({});
   await entered.promise;
   const stopping = connector.disconnect();
-  pending.resolve({ closed: new Promise(() => undefined), stop: async () => { stops++; } });
+  const exited = Promise.withResolvers<void>();
+  pending.resolve({ closed: exited.promise, stop: async () => { stops++; exited.resolve(); } });
   await Promise.all([starting, stopping]);
   assert.deepEqual(connector.status(), { phase: "idle", publicReady: false });
   assert.equal(stops, 1);
@@ -91,4 +94,93 @@ test("An expired active lease stops the owned child and is never reactivated", a
   assert.deepEqual(connector.status(), { phase: "failed", publicReady: false, reason: "lease-expired" });
   assert.equal(stops, 1);
   assert.equal((await connector.connect(null)).reason, "invalid-lease");
+});
+
+test("An acknowledged stop retains ownership until the real fixture child closes", async t => {
+  // IPC handshake; no tunnel, token, sockets, third-party processes or PID-based kills.
+  const child = spawn(process.execPath, ["-e",
+    "process.on('message',m=>{if(m==='exit')process.exit(0)});process.send('ready')"], {
+    stdio: ["ignore", "ignore", "ignore", "ipc"],
+  });
+  const actualClose = once(child, "close");
+  t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await actualClose; });
+  await once(child, "message");
+  let launches = 0, stops = 0;
+  const connector = new AlinkPublicConnector({
+    deviceId: lease.deviceId, expectedPublicHost: lease.publicHost, now: () => 1000, stopTimeoutMs: 80,
+    validateLease: async input => input as PublicConnectorLease,
+    startOwned: async () => {
+      launches++;
+      return { closed: actualClose, stop: async () => { stops++; } };
+    },
+  });
+  assert.equal((await connector.connect(lease)).phase, "running");
+  const [a, b] = await Promise.all([connector.disconnect(), connector.disconnect()]);
+  assert.deepEqual(a, { phase: "failed", publicReady: false, reason: "stop-unconfirmed" });
+  assert.deepEqual(b, a);
+  assert.deepEqual(await connector.disconnect(), a);
+  assert.equal(stops, 1);
+  assert.deepEqual(await connector.connect({ ...lease, generation: 2 }), a);
+  assert.equal(launches, 1);
+  child.send("exit");
+  await actualClose;
+  assert.equal(connector.status().phase, "idle");
+});
+
+test("Lost exit proof fails closed, does not expose errors and cannot arm a second generation", async () => {
+  const closed = Promise.withResolvers<void>();
+  const signal = Promise.withResolvers<void>();
+  let launches = 0, stops = 0;
+  const connector = new AlinkPublicConnector({
+    deviceId: lease.deviceId, expectedPublicHost: lease.publicHost, now: () => 1000, stopTimeoutMs: 50,
+    validateLease: async input => input as PublicConnectorLease,
+    startOwned: async () => { launches++; return { closed: closed.promise, stop: async () => { stops++; signal.resolve(); } }; },
+  });
+  await connector.connect(lease);
+  closed.reject(new Error(token));
+  await signal.promise;
+  assert.deepEqual(connector.status(), { phase: "failed", publicReady: false, reason: "stop-unconfirmed" });
+  for (let i = 0; i < 3; i++) assert.equal((await connector.disconnect()).reason, "stop-unconfirmed");
+  await connector.connect({ ...lease, generation: 2 });
+  assert.equal(stops, 1);
+  assert.equal(launches, 1);
+});
+
+test("A bounded disconnect during delayed spawn still stops the late child", async () => {
+  const late = Promise.withResolvers<{ closed: Promise<void>; stop(): Promise<void> }>();
+  const entered = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  let stops = 0;
+  const connector = new AlinkPublicConnector({
+    deviceId: lease.deviceId, expectedPublicHost: lease.publicHost, now: () => 1000, stopTimeoutMs: 40,
+    validateLease: async () => lease,
+    startOwned: async () => { entered.resolve(); return late.promise; },
+  });
+  const starting = connector.connect(null);
+  await entered.promise;
+  assert.equal((await connector.disconnect()).reason, "stop-unconfirmed");
+  assert.equal((await connector.connect(null)).reason, "stop-unconfirmed");
+  late.resolve({ closed: closed.promise, stop: async () => { stops++; closed.resolve(); } });
+  await starting;
+  await closed.promise;
+  assert.equal(connector.status().phase, "idle");
+  assert.equal(stops, 1);
+});
+
+test("A genuine stop failure retries on the same handle, not on a new process", async () => {
+  const closed = Promise.withResolvers<void>();
+  let stops = 0, launches = 0;
+  const connector = new AlinkPublicConnector({
+    deviceId: lease.deviceId, expectedPublicHost: lease.publicHost, now: () => 1000, stopTimeoutMs: 50,
+    validateLease: async () => lease,
+    startOwned: async () => { launches++; return { closed: closed.promise, stop: async () => {
+      if (++stops === 1) throw new Error(token);
+      closed.resolve();
+    } }; },
+  });
+  await connector.connect(null);
+  assert.equal((await connector.disconnect()).reason, "stop-unconfirmed");
+  assert.equal((await connector.disconnect()).phase, "idle");
+  assert.equal(launches, 1);
+  assert.equal(stops, 2);
 });
