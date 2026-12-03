@@ -72,7 +72,10 @@ try {
     assert.ok(await exists(receipt.startupShortcut));
     assert.ok(await exists(join(home,".alink-home")));
   };
-  const {acquireAlinkLifecycleLock}=await import(pathToFileURL(join(dest,"app","dist","alink-lifecycle-lock.js")).href);
+  // Do not map the installed native addon into the test process: Windows may
+  // keep that image locked after close(). This lease caller is outside the install.
+  const {acquireAlinkLifecycleLock}=await import(pathToFileURL(join(source,"app","dist","alink-lifecycle-lock.js")).href);
+  console.log("ALINK_OFFLINE_INSTALL: junction install and owner CLI verified");
   const release=acquireAlinkLifecycleLock(join(home,"state"));
   try {
     const blocked=ps(uninstaller);
@@ -80,6 +83,7 @@ try {
     assert.match(blocked.stdout+blocked.stderr,/Another Alink host or maintenance operation/);
     await retained();
   } finally {release();}
+  console.log("ALINK_OFFLINE_INSTALL: external lifecycle lease blocked uninstall");
   const legacyPort=createServer().listen({host:"127.0.0.1",port:adminPort});
   await once(legacyPort,"listening");
   try {
@@ -88,6 +92,7 @@ try {
     assert.match(blocked.stdout+blocked.stderr,/Cannot reserve the Alink management port/);
     await retained();
   } finally {await new Promise((yes,no)=>legacyPort.close(e=>e?no(e):yes()));}
+  console.log("ALINK_OFFLINE_INSTALL: occupied legacy management port blocked uninstall");
   child=spawn(node,[cli,"serve"],{env:childEnv,cwd:dest,stdio:["ignore","pipe","pipe"],windowsHide:true});
   let output="";
   child.stdout.on("data",x=>output+=x);child.stderr.on("data",x=>output+=x);
@@ -119,6 +124,7 @@ try {
   }
   assert.equal(run.exit_code,0);
   assert.match(commandOutput,/OFFLINE_OK/);
+  console.log("ALINK_OFFLINE_INSTALL: active command finished; verifying idle uninstall");
   checked(ps(uninstaller));
   for(let i=0;child.exitCode===null&&i<20;i++) await delay(100);
   assert.equal(child.exitCode,0,"Installed host must exit gracefully before uninstall completes");
