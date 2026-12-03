@@ -1,6 +1,7 @@
 import { open, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import type ExcelJS from "exceljs";
@@ -538,24 +539,61 @@ function docxParts(zip: PizZip): string[] {
   return Object.keys(zip.files).filter(name => name === "word/document.xml" || /^word\/(header|footer)\d+\.xml$/.test(name));
 }
 const WORD_TEXT_RUN = /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g;
-function checkedDocxParts(zip: PizZip): Map<string, string> {
+function checkedDocxPartNames(zip: PizZip): string[] {
   let expandedBytes = 0;
-  // Check ZIP metadata before inflating XML, then check the actual decoded bytes too.
+  // Check ZIP metadata before inflating XML; callers also bound decoded parts.
   for (const [name, file] of Object.entries(zip.files)) {
     if (!name.endsWith(".xml")) continue;
     const size = (file as unknown as { _data?: { uncompressedSize?: number } })._data?.uncompressedSize;
     if (size !== undefined) expandedBytes += size;
     if (expandedBytes > MAX_EXPANDED_DOCX_BYTES) throw new Error("Expanded DOCX XML exceeds 40 MiB.");
   }
+  const parts = docxParts(zip);
+  if (!parts.includes("word/document.xml")) throw new Error("Invalid DOCX: missing word/document.xml.");
+  return parts;
+}
+function countDocxXmlBytes(xml: string, previous: number): number {
+  const actual = previous + Buffer.byteLength(xml);
+  if (xml.length > MAX_XML_CHARS || actual > MAX_EXPANDED_DOCX_BYTES) throw new Error("Expanded DOCX XML is too large.");
+  return actual;
+}
+function checkedDocxParts(zip: PizZip): Map<string, string> {
   const result = new Map<string, string>(); let actualBytes = 0;
-  for (const part of docxParts(zip)) {
+  for (const part of checkedDocxPartNames(zip)) {
     const xml = zip.file(part)!.asText();
-    actualBytes += Buffer.byteLength(xml);
-    if (xml.length > MAX_XML_CHARS || actualBytes > MAX_EXPANDED_DOCX_BYTES) throw new Error("Expanded DOCX XML is too large.");
+    actualBytes = countDocxXmlBytes(xml, actualBytes);
     result.set(part, xml);
   }
-  if (!result.has("word/document.xml")) throw new Error("Invalid DOCX: missing word/document.xml.");
   return result;
+}
+// XML 1.0 character ranges exclude lone surrogates but allow supplementary pairs.
+const INVALID_WORD_XML_CHARACTER = /[\u0000-\u0008\u000B\u000C\u000E-\u001F\uD800-\uDFFF\uFFFE\uFFFF]/u;
+function wordXmlEncoding(bytes: Buffer): "utf-8" | "utf-16le" | "utf-16be" {
+  const bom = bytes.length > 1 ? bytes.readUInt16BE(0) : 0;
+  return bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+}
+function checkDocxXml(xml: string, part: string, Parser: typeof import("saxes").SaxesParser): void {
+  const fail = () => { throw new Error(`Invalid DOCX XML in ${part}; no write performed.`); };
+  const parser = new Parser({ xmlns: true, defaultXMLVersion: "1.0", forceXMLVersion: true });
+  parser.on("error", fail);
+  parser.on("doctype", fail);
+  parser.write(xml).close();
+}
+function checkDocxXmlSource(bytes: Buffer, xml: string, encoding: ReturnType<typeof wordXmlEncoding>, part: string): void {
+  const invalid = () => new Error(`Invalid DOCX XML encoding in ${part}; no write performed.`);
+  if (encoding === "utf-8") {
+    if (!isUtf8(bytes)) throw invalid();
+  } else {
+    try { new TextDecoder(encoding, { fatal: true }).decode(bytes); }
+    catch { throw invalid(); }
+  }
+  const declaration = xml.match(/^\uFEFF?<\?xml(?=[ \t\r\n])[^?]*\?>/)?.[0];
+  const name = declaration?.match(/\bencoding\s*=\s*(["'])([^"']+)\1/i)?.[2]?.toLowerCase();
+  if (name && name !== (encoding === "utf-8" ? "utf-8" : "utf-16")) throw invalid();
+}
+function encodeWordXml(xml: string, encoding: ReturnType<typeof wordXmlEncoding>): Buffer {
+  const bytes = Buffer.from(xml, encoding === "utf-8" ? "utf8" : "utf16le");
+  return encoding === "utf-16be" ? bytes.swap16() : bytes;
 }
 interface WordReadSnapshot {
   readonly format: "docx";
@@ -601,24 +639,36 @@ function readWordSnapshot(snapshot: WordReadSnapshot, input: DocumentInput, sour
 }
 async function prepareWordEdit(input: DocumentInput, bytes: Buffer, sourceHash: string, metrics: DocumentPrepareMetrics): Promise<PreparedBody> {
   if (input.action !== "text_replace") throw new Error(input.action === "pdf_append_blank" ? "pdf_append_blank applies only to PDF." : "cell_set/cells_set apply only to XLSX.");
-  const parseStart = performance.now();
-  const { default: PizZip } = await import("pizzip");
-  const zip = new PizZip(bytes); const xmlParts = checkedDocxParts(zip);
-  metrics.parse_ms += performance.now() - parseStart;
   const find = requireNonempty(input.find, "find");
-  if (input.replacement === undefined || input.replacement.length > 2_000) throw new Error("replacement is required, <= 2000 characters.");
-  let count = 0;
-  for (const [part, xml] of xmlParts) {
+  const { replacement } = input;
+  if (replacement === undefined || replacement.length > 2_000) throw new Error("replacement is required, <= 2000 characters.");
+  if (INVALID_WORD_XML_CHARACTER.test(replacement)) throw new Error("DOCX replacement contains a character not permitted in XML 1.0; no write performed.");
+  const parseStart = performance.now();
+  const [{ default: PizZip }, { SaxesParser }] = await Promise.all([import("pizzip"), import("saxes")]);
+  const zip = new PizZip(bytes), pending = new Map<string, Buffer>();
+  let count = 0, actualBytes = 0;
+  for (const part of checkedDocxPartNames(zip)) {
+    const raw = zip.file(part)!.asNodeBuffer(), encoding = wordXmlEncoding(raw);
+    // A tolerant preview selects parts to change; unmodified entries retain their exact original bytes.
+    const xml = new TextDecoder(encoding, { ignoreBOM: true }).decode(raw);
+    actualBytes = countDocxXmlBytes(xml, actualBytes);
     const changed = xml.replace(WORD_TEXT_RUN, (_all, start: string, value: string, end: string) => {
       const decoded = unescapeXml(value);
       if (!decoded.includes(find)) return start + value + end;
       count += decoded.split(find).length - 1;
-      return start + escapeXml(decoded.replaceAll(find, input.replacement!)) + end;
+      const next = decoded.replaceAll(find, () => replacement);
+      return next === decoded ? start + value + end : start + escapeXml(next).replaceAll("\r", "&#13;") + end;
     });
-    if (changed !== xml) zip.file(part, changed);
+    if (changed === xml) continue;
+    checkDocxXmlSource(raw, xml, encoding, part);
+    checkDocxXml(xml, part, SaxesParser);
+    checkDocxXml(changed, part, SaxesParser);
+    pending.set(part, encodeWordXml(changed, encoding));
   }
+  metrics.parse_ms += performance.now() - parseStart;
   if (count === 0) throw new Error("Text not found in an individual DOCX text run. Split-run replacements are not applied.");
   const serializeStart = performance.now();
+  for (const [part, raw] of pending) zip.file(part, raw);
   const output = zip.generate({ type: "nodebuffer", compression: "DEFLATE" });
   metrics.serialize_ms += performance.now() - serializeStart;
   return { kind: "write", output, sourceHash, response: { replacements: count, warning: "Edits preserve XML outside matching text runs; verify layout in Word." } };

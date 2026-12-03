@@ -67,6 +67,9 @@ importers:
       pizzip:
         specifier: ^3.3.0
         version: 3.3.0
+      saxes:
+        specifier: 5.0.1
+        version: 5.0.1
       semver:
         specifier: ^7.8.4
         version: 7.8.4
