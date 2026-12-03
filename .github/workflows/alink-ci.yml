@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -62,17 +62,17 @@ jobs:
         if: github.ref == 'refs/heads/fix/alink-n32-integration'
         run: node --import tsx --test experiments/n32-device-consent/store.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
       - name: Test isolated N33 macOS process groups (inert)
-        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration' || github.ref == 'refs/heads/fix/alink-n36-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         env:
           ALINK_N33_OFFLINE_CLOUDFLARED: ''
         run: node --import tsx --test experiments/n33-macos-connector-lifecycle/owned-process-group.test.mjs experiments/n33-macos-connector-lifecycle/controller.test.mjs
       - name: Test isolated N34 macOS hard supervisor crash (inert)
-        if: (github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration' || github.ref == 'refs/heads/fix/alink-n36-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         run: node --import tsx --test experiments/n33-macos-connector-lifecycle/supervisor-crash.test.mjs
       - name: Test isolated Windows Jobs and N35 recipe (inert)
-        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration') && runner.os == 'Windows'
+        if: (github.ref == 'refs/heads/fix/alink-n33-integration' || github.ref == 'refs/heads/fix/alink-n34-integration' || github.ref == 'refs/heads/fix/alink-n35-integration' || github.ref == 'refs/heads/fix/alink-n36-integration') && runner.os == 'Windows'
         timeout-minutes: 2
         shell: pwsh
         run: |
@@ -80,7 +80,7 @@ jobs:
           [void][IO.Directory]::CreateDirectory($lab)
           $fixture = $null
           try {
-            $isN35 = $env:GITHUB_REF_NAME -eq 'fix/alink-n35-integration'
+            $isN35 = $env:GITHUB_REF_NAME -in @('fix/alink-n35-integration', 'fix/alink-n36-integration')
             $sources = @('owned-job-fixture.cs')
             if ($isN35) { $sources += 'n35-windows-offline-recipe.cs' }
             foreach ($source in $sources) {
@@ -132,6 +132,10 @@ jobs:
               Write-Warning 'Owned fixture exit not confirmed; temporary lab left for runner cleanup'
             }
           }
+      - name: Test isolated N36 broker enrollment (synthetic)
+        if: github.ref == 'refs/heads/fix/alink-n36-integration'
+        timeout-minutes: 2
+        run: node --test experiments/n36-broker-enrollment/flow.test.mjs
       - run: pnpm audit --prod
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
@@ -140,7 +144,7 @@ jobs:
         if: runner.os == 'macOS'
         run: node scripts/package-alink-macos-desktop.mjs
       - name: Test isolated N35 macOS deny-network version recipe
-        if: github.ref == 'refs/heads/fix/alink-n35-integration' && runner.os == 'macOS'
+        if: (github.ref == 'refs/heads/fix/alink-n35-integration' || github.ref == 'refs/heads/fix/alink-n36-integration') && runner.os == 'macOS'
         timeout-minutes: 2
         env:
           ALINK_N35_OFFLINE_PINNED_APP: ''
@@ -197,3 +201,21 @@ jobs:
       - name: Exercise the macOS desktop ZIP and local pairing
         if: runner.os == 'macOS'
         run: node scripts/smoke-alink-macos-desktop.mjs
+      - name: Test isolated N36 Windows AppContainer loopback denial
+        if: github.ref == 'refs/heads/fix/alink-n36-integration' && runner.os == 'Windows'
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          $lab = Join-Path $env:RUNNER_TEMP ('alink-n36-appcontainer-' + [Guid]::NewGuid().ToString('N'))
+          [void][IO.Directory]::CreateDirectory($lab)
+          try {
+            $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
+            $source = './experiments/n36-windows-appcontainer-denial/appcontainer-denial-fixture.cs'
+            $exe = Join-Path $lab 'alink-n36-witness.exe'
+            & $csc /nologo /target:exe /langversion:5 /platform:x64 ('/out:' + $exe) $source
+            if ($LASTEXITCODE -ne 0) { throw 'N36 AppContainer fixture build blocked; no alternate execution.' }
+            & $exe
+            if ($LASTEXITCODE -ne 0) { throw 'N36 AppContainer denial not proven on this runner; no policy change or fallback.' }
+          } finally {
+            Remove-Item -LiteralPath $lab -Recurse -Force
+          }
