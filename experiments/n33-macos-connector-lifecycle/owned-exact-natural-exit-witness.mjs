@@ -114,6 +114,19 @@ function sanitizeTrace(value) {
   return { phases: value.phases.map(({ phase, ms }) => ({ phase, ms })), samples: value.samples };
 }
 
+export function summarizeWitness(trace, code, signal, timedOut = false, processErrored = false) {
+  const outcome = { inheritedExitCode: code, interrupted: signal !== null || timedOut || processErrored };
+  const safeTrace = sanitizeTrace(trace);
+  if (!safeTrace?.phases.some(entry => entry.phase === "observer-parent-exit-callback"))
+    return { status: "observation-unavailable", ...outcome };
+  return { status: "observed", ...outcome, ...safeTrace };
+}
+
+export function witnessExitCode(result) {
+  if (Number.isInteger(result.inheritedExitCode) && result.inheritedExitCode !== 0) return result.inheritedExitCode;
+  return result.status === "observed" && result.inheritedExitCode === 0 && result.interrupted === false ? 0 : 2;
+}
+
 async function runInherited() {
   if (process.platform !== "darwin") return { status: "unsupported-platform" };
   for (const [path, digest] of expected)
@@ -122,9 +135,10 @@ async function runInherited() {
   // Pass only the environment needed by the exact inert test. No provisioner
   // opt-ins, NODE_OPTIONS, historical sessions or secrets are inherited.
   const env = { HOME: process.cwd(), TMPDIR: process.cwd(), LANG: "C", [gate]: "1" };
+  const timeout = AbortSignal.timeout(12500);
   const test = cp.spawn(process.execPath, ["--import", self, "--test", "--test-isolation=none",
     testPattern, fixture], {
-      env, stdio: ["ignore", "pipe", "pipe"], signal: AbortSignal.timeout(12500),
+      env, stdio: ["ignore", "pipe", "pipe"], signal: timeout,
     });
   test.stderr.resume(); // discard the inherited Node reporter's raw stack
   const lines = createInterface({ input: test.stdout });
@@ -132,13 +146,13 @@ async function runInherited() {
   lines.on("line", line => {
     if (line.startsWith(prefix)) try { trace = sanitizeTrace(JSON.parse(line.slice(prefix.length))); } catch {}
   });
-  const summary = await new Promise(resolve => {
-    test.once("error", () => {});
-    test.once("close", (code, signal) => resolve({ code, interrupted: signal !== null }));
+  let processErrored = false;
+  return new Promise(resolve => {
+    test.once("error", () => { processErrored = true; });
+    test.once("close", (code, signal) => {
+      resolve(summarizeWitness(trace, code, signal, timeout.aborted, processErrored));
+    });
   });
-  if (!trace || !trace.phases.some(entry => entry.phase === "observer-parent-exit-callback"))
-    return { status: "observation-unavailable", inheritedExitCode: summary.code };
-  return { status: "observed", inheritedExitCode: summary.code, interrupted: summary.interrupted, ...trace };
 }
 
 if (process.platform === "darwin" && process.env[gate] === "1" &&
@@ -150,6 +164,5 @@ if (process.platform === "darwin" && process.env[gate] === "1" &&
   let result;
   try { result = await runInherited(); } catch { result = { status: "observation-error" }; }
   console.log(JSON.stringify(result));
-  process.exitCode = Number.isInteger(result.inheritedExitCode) && result.inheritedExitCode !== 0 ?
-    result.inheritedExitCode : result.status === "observed" ? 0 : 2;
+  process.exitCode = witnessExitCode(result);
 }

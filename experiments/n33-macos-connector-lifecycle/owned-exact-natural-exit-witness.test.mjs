@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isOwnSupervisorSpawn, sampleSupplemental, signalZeroLabel } from "./owned-exact-natural-exit-witness.mjs";
+import { isOwnSupervisorSpawn, sampleSupplemental, signalZeroLabel, summarizeWitness, witnessExitCode } from "./owned-exact-natural-exit-witness.mjs";
 
 const node = "/fixture/node", adapter = "/fixture/owned-process-group.mjs";
 const args = [adapter, "--alink-isolated-group-worker", "350"];
@@ -29,4 +29,38 @@ test("accepted or denied live observations never exceed twelve samples", async (
   const count = await sampleSupplemental(() => {}, () => {}, () => clock, async ms => { clock+=ms });
   assert.equal(count,12);
   assert.equal(clock,300);
+});
+
+const observed = { phases: [{ phase: "observer-parent-exit-callback", ms: 80 }], samples: 0 };
+test("an observed trace with a signal and null exit status cannot normalize to zero", () => {
+  const result = summarizeWitness(observed, null, "SIGTERM");
+  assert.equal(result.status, "observed");
+  assert.equal(result.inheritedExitCode, null);
+  assert.equal(result.interrupted, true);
+  assert.equal(witnessExitCode(result), 2);
+  assert.equal(witnessExitCode(summarizeWitness(observed, null, null)), 2);
+});
+test("an observed trace is nonzero when a timeout or child error accompanies even real zero", () => {
+  const timedOut = summarizeWitness(observed, 0, null, true);
+  const errored = summarizeWitness(observed, 0, null, false, true);
+  for (const result of [timedOut, errored]) {
+    assert.equal(result.status, "observed");
+    assert.equal(result.inheritedExitCode, 0);
+    assert.equal(result.interrupted, true);
+    assert.equal(witnessExitCode(result), 2);
+  }
+});
+test("an actual nonzero child exit code is preserved, with or without a trace", () => {
+  assert.equal(witnessExitCode(summarizeWitness(observed, 37, null, true)), 37);
+  const unavailable = summarizeWitness(undefined, 23, "SIGTERM");
+  assert.deepEqual(unavailable, { status: "observation-unavailable", inheritedExitCode: 23, interrupted: true });
+  assert.equal(witnessExitCode(unavailable), 23);
+});
+test("only a validated observed trace with clean inherited zero returns zero", () => {
+  const clean = summarizeWitness(observed, 0, null);
+  assert.equal(clean.interrupted, false);
+  assert.equal(witnessExitCode(clean), 0);
+  const unavailable = summarizeWitness({ phases: [], samples: 0 }, 0, null);
+  assert.deepEqual(unavailable, { status: "observation-unavailable", inheritedExitCode: 0, interrupted: false });
+  assert.equal(witnessExitCode(unavailable), 2);
 });

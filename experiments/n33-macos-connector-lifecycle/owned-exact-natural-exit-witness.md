@@ -21,7 +21,8 @@ original signal-zero probe and returns or rethrows the same result to the
 inherited test. After an original EPERM, it separately collects at most 12
 label-only probes, at 25 ms spacing and a 320 ms budget. Supplemental sampling
 cannot affect the assertion or make the gate accept EPERM. The launcher
-retains the inherited test process's nonzero exit code. It emits allowlisted
+retains the inherited test process's nonzero exit code and returns zero only
+with a validated trace, an exact zero test exit and no interruption. It emits allowlisted
 phase labels and 10 ms-bucketed relative times, not the raw Node reporter,
 PIDs, paths, IPC values, credentials, or raw OS errors. It does not inspect
 system processes, change permissions, publish, or start a network service.
