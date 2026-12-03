@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { generateOwnerToken, loadDevspaceFiles, writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
 import { resolveServerConfig, type ServerConfig } from "./config.js";
 import { canonicalPathIdentity, expandHomePath } from "./roots.js";
+import { FIRST_RUN_MARKER, FIRST_RUN_TOOLS, FIRST_RUN_VERSION } from "./alink-first-run.js";
 
 const marker = "Alink data directory v1\n";
 export function alinkHome(env: NodeJS.ProcessEnv = process.env) {
@@ -30,12 +31,13 @@ export function initAlink(env: NodeJS.ProcessEnv = process.env) {
     configVersion: 1, server: { host: "127.0.0.1", port: 7686 },
     storage: { stateDir: join(root, "state") },
     workspaces: { allowedRoots: [], liteRootRules: [], worktreeRoot: join(root, "worktrees") },
-    tools: { mode: "lite" }, ui: { enabled: true, liteAdminPort: 7687 },
+    tools: { mode: "lite", liteAllowedTools: [...FIRST_RUN_TOOLS] }, ui: { enabled: true, liteAdminPort: 7687 },
     console: { enabled: false }, skills: { enabled: false },
     staticTokens: { enabled: true }, subagents: { enabled: false, instructions: "on-demand", providers: [] },
     oauth: { scopes: ["alink"] },
   }, isolated);
   writeDevspaceAuth({ ownerToken: generateOwnerToken() }, isolated);
+  writeFileSync(join(home, FIRST_RUN_MARKER), FIRST_RUN_VERSION, { flag: "wx", mode: 0o600 });
   writeFileSync(identity, marker, { flag: "wx", mode: 0o600 });
   return home;
 }

@@ -1,19 +1,27 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { once } from "node:events";
-import { mkdtemp, mkdir, rm } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
+import { join, parse } from "node:path";
 import { tmpdir } from "node:os";
 import { Script } from "node:vm";
 import { request } from "node:http";
 import type { Server } from "node:http";
 import { loadConfig } from "./config.js";
 import { writeTestDevspaceConfig } from "./test-support/config.test.js";
-import { loadDevspaceFiles } from "./user-config.js";
+import { loadDevspaceFiles, setDevspaceConfigValues } from "./user-config.js";
 import { createAlinkAdmin } from "./alink-admin.js";
 import { createAlinkServer as createServer } from "./alink-server.js";
 import { ALINK_ADMIN_HTML } from "./alink-admin-page.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { createHmac, randomBytes } from "node:crypto";
+import { initAlink, loadAlinkConfig, loadAlinkConfigSnapshot } from "./alink-home.js";
+import { AlinkService } from "./alink-service.js";
+import { localUiPairing } from "./alink-local-ui.js";
+
+const execFileAsync = promisify(execFile);
 
 test("Alink GUI script parses", () => {
   const script = ALINK_ADMIN_HTML.match(/<script>([\s\S]*?)<\/script>/)?.[1];
@@ -70,6 +78,7 @@ test("Alink local administration saves settings and issues scoped credentials wi
   assert.ok(!raw.includes(config.oauth.ownerToken));
   const data = JSON.parse(raw);
   assert.equal(data.restartRequired, false);
+  assert.equal(data.setupAvailable, false);
   assert.equal(data.system.version, DEVSPACE_VERSION);
   assert.equal(data.system.platform, process.platform);
   assert.equal(data.system.arch, process.arch);
@@ -126,4 +135,104 @@ test("Alink local administration saves settings and issues scoped credentials wi
   assert.equal((await post("tools/call", { name: "exec_command", arguments: { cwd, cmd: "echo denied", request_key: "no" } })).status, 403);
   assert.equal((await api("/api/tokens/" + token.id, "DELETE")).status, 200);
   assert.equal((await post("tools/list", {})).status, 401);
+});
+
+test("Alink launch CLI pairs only with its own profile; first-run setup is read-only and one-time", { timeout: 30000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-onboarding-")));
+  const home = join(root, "setup"), wrongHome = join(root, "other"), selected = join(root, "selected");
+  const admin = await listenFixtureServer(home);
+  t.after(async () => {
+    await admin.close();
+    await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+  });
+  const { origin, port, config, env } = admin;
+  await mkdir(selected);
+  initAlink({ ALINK_HOME: wrongHome });
+  setDevspaceConfigValues([{ path: ["ui","liteAdminPort"], value: port }], { DEVSPACE_CONFIG_DIR: wrongHome });
+  const command = (ALINK_HOME: string) => execFileAsync(process.execPath, ["bin/alink.js", "local-ui-url"],
+    { cwd: new URL("../", import.meta.url), env: { ...process.env, ALINK_HOME }, windowsHide: true, timeout: 10000 });
+  await assert.rejects(command(wrongHome), (error: any) => error.stdout === "" && /not ready/.test(error.stderr));
+  const { stdout, stderr } = await command(home);
+  const url = new URL(stdout.trim());
+  assert.equal(stderr, "");
+  assert.equal(url.origin, origin);
+  assert.equal(url.search, "");
+  assert.match(url.hash, /^#pair=[A-Za-z0-9_-]{43}$/);
+  assert.ok(!stdout.includes(config.oauth.ownerToken));
+  const browser = { "Content-Type": "application/json", "X-Alink-Local-UI": "1", Origin: origin };
+  const post = (path: string, value: unknown, headers = browser) => fetch(origin + path, { method: "POST", headers, body: JSON.stringify(value) });
+  const grant = url.hash.slice(6);
+  assert.equal((await post("/api/local-ui/exchange", { grant }, { ...browser, Origin: "https://example.test" })).status, 403);
+  assert.equal((await post("/api/local-ui/exchange", { grant }, { ...browser, "X-Alink-Local-UI": "" })).status, 401);
+  const responses = await Promise.all([post("/api/local-ui/exchange", { grant }), post("/api/local-ui/exchange", { grant })]);
+  assert.deepEqual(responses.map(x => x.status).sort(), [200, 401]);
+  const paired = responses.find(x => x.ok)!;
+  assert.equal(paired.headers.get("cache-control"), "no-store");
+  assert.equal(paired.headers.get("set-cookie"), null);
+  const { session } = await paired.json() as { session: string };
+  assert.notEqual(session, grant);
+  assert.notEqual(session, config.oauth.ownerToken);
+  const authentication = { ...browser, Authorization: "Bearer " + session };
+  const getSettings = (headers = authentication) => fetch(origin + "/api/settings", { headers });
+  assert.equal((await getSettings({ ...authentication, "X-Alink-Local-UI": "" })).status, 401);
+  const settings = await (await getSettings()).json();
+  assert.equal(settings.setupAvailable, true);
+  assert.deepEqual(settings.roots, []);
+  const before = await readFile(join(home, "config.jsonc"));
+  for (const directory of ["./", parse(selected).root, home]) {
+    assert.equal((await post("/api/setup", { revision: settings.revision, directory }, authentication)).status, 400);
+  }
+  assert.equal((await post("/api/setup", { revision: settings.revision, directory: selected }, { ...authentication, Origin: "" })).status, 401);
+  assert.deepEqual(await readFile(join(home, "config.jsonc")), before);
+  const success = await post("/api/setup", { revision: settings.revision, directory: selected }, authentication);
+  assert.equal(success.status, 200);
+  assert.deepEqual(await success.json(), { root: selected, restartRequired: true });
+  assert.equal((await post("/api/setup", { revision: settings.revision }, authentication)).status, 409);
+  const saved = loadDevspaceFiles(env).config;
+  assert.deepEqual(saved.tools.liteAllowedTools, ["list_roots", "list_directory", "read", "search"]);
+  assert.deepEqual(saved.workspaces.liteRootRules, [{ path: selected, read: true, write: false, delete: false, shell: false, agent: false }]);
+  assert.equal(saved.subagents.enabled, false);
+  assert.equal(saved.server.publicBaseUrl, null);
+  assert.equal((await (await getSettings()).json()).setupAvailable, false);
+  assert.equal((await post("/api/local-ui/logout", {}, authentication)).status, 204);
+  assert.equal((await getSettings()).status, 401);
+});
+
+async function listenFixtureServer(home: string) {
+  const env = { ALINK_HOME: home, DEVSPACE_CONFIG_DIR: home };
+  initAlink(env);
+  const config = loadAlinkConfig(env);
+  const service = new AlinkService(config, env, loadAlinkConfigSnapshot);
+  const admin = createAlinkAdmin(config, service);
+  const listener = admin.app.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const address = listener.address();
+  assert(address && typeof address !== "string");
+  setDevspaceConfigValues([{ path: ["ui","liteAdminPort"], value: address.port }], env);
+  return { port: address.port, origin: "http://127.0.0.1:" + address.port, config, env, async close() {
+    listener.closeAllConnections();
+    await new Promise<void>((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
+    admin.close();
+  } };
+}
+
+test("Alink launcher challenge, unused grant and tab session expire at their own limits", () => {
+  const owner = "local-fixture-owner-key-which-is-not-a-live-credential", origin = "http://127.0.0.1:7687";
+  let time = 0;
+  const pairing = localUiPairing(owner, () => time);
+  const nonce = randomBytes(32).toString("base64url");
+  const challenge = () => pairing.challenge(origin, nonce)!.challenge;
+  const offer = (value: string) => pairing.offer(origin, value, createHmac("sha256", owner)
+    .update(JSON.stringify(["Alink local UI v1", "offer", origin, nonce, value])).digest("base64url"));
+  const first = challenge();
+  time = 15000;
+  assert.equal(offer(first), undefined);
+  const { grant } = offer(challenge())!;
+  time += 60000;
+  assert.equal(pairing.exchange(grant), undefined);
+  const { session } = pairing.exchange(offer(challenge())!.grant)!;
+  time += 30 * 60000 - 1;
+  assert.equal(pairing.session(session), true);
+  time++;
+  assert.equal(pairing.session(session), false);
 });

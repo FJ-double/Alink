@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -8,14 +8,15 @@ import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
 import { createAlinkAdmin } from "./alink-admin.js";
 import { loadConfig } from "./config.js";
-import { writeTestDevspaceConfig } from "./test-support/config.test.js";
-import { loadDevspaceFiles } from "./user-config.js";
+import { initAlink } from "./alink-home.js";
+import { localUiLaunchUrl } from "./alink-local-ui.js";
+import { loadDevspaceFiles, setDevspaceConfigValues } from "./user-config.js";
 import { createServer as netServer } from "node:net";
 import { AlinkService } from "./alink-service.js";
 
 const browser = process.env.ALINK_TEST_CHROMIUM;
-test("Alink real browser edits roots and Agent settings", { skip: !browser, timeout: 60000 }, async t => {
-  const root = await mkdtemp(join(tmpdir(), "alink-browser-"));
+test("Alink real browser pairs, tries a read-only sample, then edits advanced settings", { skip: !browser, timeout: 60000 }, async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-browser-")));
   const allowed = join(root, "allowed");
   await mkdir(allowed);
   const reservation = netServer().listen(0, "127.0.0.1");
@@ -24,10 +25,9 @@ test("Alink real browser edits roots and Agent settings", { skip: !browser, time
   assert.ok(reserved && typeof reserved !== "string");
   const mcpPort = reserved.port;
   await new Promise<void>((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
-  const env = writeTestDevspaceConfig(join(root, "config"), {
-    storage: { stateDir: join(root, "state") }, workspaces: { allowedRoots: [] },
-    tools: { mode: "lite" }, server: { port: mcpPort }, staticTokens: { enabled: true }, logging: { level: "silent" },
-  });
+  const env = { ALINK_HOME: join(root, "config"), DEVSPACE_CONFIG_DIR: join(root, "config") };
+  initAlink(env);
+  setDevspaceConfigValues([{ path: ["server", "port"], value: mcpPort }, { path: ["logging", "level"], value: "silent" }], env);
   const config = loadConfig(env);
   const service = new AlinkService(config, env);
   await service.change("start");
@@ -37,9 +37,10 @@ test("Alink real browser edits roots and Agent settings", { skip: !browser, time
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const profile = join(root, "browser");
+  const grantUrl = await localUiLaunchUrl(address.port, config.oauth.ownerToken);
   const proc = spawn(browser!, ["--headless=new", "--remote-debugging-port=0",
     "--user-data-dir=" + profile, "--disable-background-networking", "--disable-sync",
-    "--no-first-run", "--no-default-browser-check", "http://127.0.0.1:" + address.port],
+    "--no-first-run", "--no-default-browser-check", grantUrl],
   { stdio: "ignore", windowsHide: true });
   let socket: WebSocket | undefined;
   let sequence = 0;
@@ -89,9 +90,32 @@ test("Alink real browser edits roots and Agent settings", { skip: !browser, time
     for (let i = 0; i < 100; i++) { if (await evaluate(expression)) return; await delay(100); }
     throw new Error("Browser condition failed: " + expression);
   };
-  await waitFor("!!document.getElementById('owner')");
-  await evaluate("document.getElementById('owner').value=" + JSON.stringify(config.oauth.ownerToken) + ";document.getElementById('login').click()");
-  await waitFor("!document.getElementById('panel').hidden");
+  await waitFor("!!document.getElementById('panel')&&!document.getElementById('panel').hidden");
+  assert.equal(await evaluate("location.hash"), "");
+  assert.equal(await evaluate("localStorage.length+sessionStorage.length"), 0);
+  assert.equal(await evaluate("document.cookie"), "");
+  assert.equal(await evaluate("document.getElementById('owner').value"), "");
+  assert.equal(await evaluate("document.getElementById('setupWizard').hidden"), false);
+  await evaluate("document.getElementById('setupSample').click()");
+  await waitFor("!document.getElementById('setupPreview').hidden");
+  assert.match(await evaluate("document.getElementById('setupPreview').textContent"), /不包含任何个人数据/);
+  const readOnly = loadDevspaceFiles(env).config;
+  assert.deepEqual(readOnly.tools.liteAllowedTools, ["list_roots", "list_directory", "read", "search"]);
+  assert.equal(readOnly.workspaces.liteRootRules?.[0]?.shell, false);
+  assert.equal(readOnly.workspaces.liteRootRules?.[0]?.write, false);
+  assert.equal(readOnly.subagents.enabled, false);
+  await evaluate("document.getElementById('setupApply').click()");
+  await waitFor("document.getElementById('setupApply').hidden&&document.getElementById('setupFeedback').textContent.includes('已应用')");
+  const token = await evaluate("api('/tokens','POST',{name:'isolated-browser-reader',allowedTools:['read']})");
+  const read = await fetch("http://127.0.0.1:" + mcpPort + "/mcp", { method: "POST", headers: {
+    Authorization: "Bearer " + token.token, "Content-Type": "application/json", Accept: "application/json, text/event-stream",
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: {
+    name: "read", arguments: { path: join(readOnly.workspaces.allowedRoots[0]!, "welcome.txt") },
+  } }) });
+  assert.equal(read.status, 200);
+  assert.match(await read.text(), /不包含任何个人数据/);
+  await evaluate("api('/tokens/'+" + JSON.stringify(token.id) + ",'DELETE')");
+  await evaluate("document.getElementById('setupDone').click(); document.querySelector('#roots button').click()");
   await waitFor("document.getElementById('installedVersion').textContent.length>0");
   assert.match(await evaluate("document.getElementById('mcpListener').textContent"), new RegExp(":" + mcpPort + "$"));
   assert.match(await evaluate("document.getElementById('adminListener').textContent"), new RegExp(":" + address.port + "$"));
