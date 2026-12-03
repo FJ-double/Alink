@@ -57,7 +57,7 @@ jobs:
         if: github.ref == 'refs/heads/fix/alink-n31-prototype-integration'
         env:
           ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
-        run: node --import tsx --test src/alink-public-connector.test.ts experiments/n31-cloud-broker-prototype/mock-broker.test.mjs experiments/n31-cloud-link-prototype/model.test.mjs experiments/n31-cloud-link-prototype/browser.test.mjs
+        run: node --import tsx --test src/alink-public-connector.test.ts experiments/n31-cloud-broker-prototype/mock-broker.test.mjs experiments/n31-cloud-link-prototype/model.test.mjs experiments/n31-cloud-link-prototype/browser.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
       - run: pnpm audit --prod
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
