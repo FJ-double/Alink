@@ -215,7 +215,7 @@ jobs:
           [void][IO.Directory]::CreateDirectory($lab)
           try {
             $csc = Join-Path $env:SystemRoot 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
-            $source = './experiments/n36-windows-appcontainer-denial/appcontainer-denial-fixture.cs'
+            $source = (Resolve-Path -LiteralPath '.\experiments\n36-windows-appcontainer-denial\appcontainer-denial-fixture.cs').Path
             $exe = Join-Path $lab 'alink-n36-witness.exe'
             & $csc /nologo /target:exe /langversion:5 /platform:x64 ('/out:' + $exe) $source
             if ($LASTEXITCODE -ne 0) { throw 'N36 AppContainer fixture build blocked; no alternate execution.' }
