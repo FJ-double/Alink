@@ -14,7 +14,7 @@ import { StaticTokenStore } from "./static-token-store.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 import { NativeDocumentJobs, type DocumentJobScope } from "./native-document-jobs.js";
 import { DocumentCanceledBeforeCommitError, NativeDocumentExecutor } from "./native-document-executor.js";
-import { loadDocumentSource } from "./native-documents.js";
+import { loadDocumentSource, NativeDocumentProcessor } from "./native-documents.js";
 import { nativePosixBootIdentity } from "./posix-boot-identity.js";
 import { nativeRecoveryProbe } from "./windows-recovery-observer.js";
 import { recoverCommandClaims } from "./command-claim-recovery.js";
@@ -278,6 +278,64 @@ test("Sparse XLSX document pages preserve range, row order and cross-sheet curso
   assert.equal(tail.next_cursor, null);
   const bounded = JSON.parse(await executor.execute(path, { action: "inspect", path, sheet: "Sparse", range: "B100:C300" }));
   assert.deepEqual(bounded.cells.map(({ cell }: { cell: string }) => cell), ["C137", "C274"]);
+});
+
+test("Sparse XLSX row index stays budgeted and preserves fragments and narrow ranges", async t => {
+  const indexed = new NativeDocumentProcessor();
+  const transient = new NativeDocumentProcessor({ maxBytes: 0 });
+  t.after(() => { indexed.close(); transient.close(); });
+  const path = join(tmpdir(), "sparse-fragments.xlsx");
+  const book = new ExcelJS.Workbook(), sheet = book.addWorksheet("Sparse");
+  for (let i = 1; i <= 80; i++) sheet.getCell("C" + i * 250).value = i;
+  sheet.getCell("B11400").value = "before";
+  const large = "x".repeat(25000) + "长🙂" + "y".repeat(6500);
+  sheet.getCell("D11400").value = large;
+  sheet.getCell("F11400").value = "same row";
+  sheet.getCell("B12000").value = "after";
+  const bytes = Buffer.from(await book.xlsx.writeBuffer());
+  const narrow = { action: "inspect" as const, path, range: "A11999:F12001" };
+  const wide = { action: "inspect" as const, path, range: "B11399:F12001" };
+  const warmup = await indexed.prepare(path, narrow, bytes);
+  const maxBytes = warmup.metrics.cache_bytes - 100;
+  const unindexed = new NativeDocumentProcessor({ maxBytes });
+  t.after(() => unindexed.close());
+  await unindexed.prepare(path, narrow, bytes);
+  const narrowIndexed = await indexed.prepare(path, narrow, bytes);
+  const narrowUnindexed = await unindexed.prepare(path, narrow, bytes);
+  assert.equal(narrowIndexed.kind, "read");
+  assert.equal(narrowUnindexed.kind, "read");
+  assert.equal(narrowIndexed.metrics.cache_hit, true);
+  assert.equal(narrowUnindexed.metrics.cache_hit, true, "The base snapshot should fit without the optional index");
+  assert.ok(narrowUnindexed.metrics.cache_bytes <= maxBytes);
+  assert.ok(narrowIndexed.metrics.cache_bytes > maxBytes, "The retained index must count against cache budget");
+  assert.equal(narrowIndexed.result, narrowUnindexed.result);
+  assert.deepEqual(JSON.parse(narrowIndexed.result).cells.map(({ cell }: { cell: string }) => cell), ["B12000", "C12000"]);
+
+  let cursor: string | undefined, fragments = "", fragmentPages = 0, pageCount = 0;
+  const coordinates: string[] = [];
+  do {
+    const input = { ...wide, cursor };
+    const [a, b, c] = await Promise.all([indexed, unindexed, transient].map(p => p.prepare(path, input, bytes)));
+    assert.equal(a.kind, "read");
+    assert.equal(b.kind, "read");
+    assert.equal(c.kind, "read");
+    assert.equal(a.result, b.result);
+    assert.equal(a.result, c.result);
+    const page = JSON.parse(a.result);
+    for (const entry of page.cells) {
+      if (entry.value_fragment === undefined) coordinates.push(entry.cell);
+      else {
+        assert.equal(entry.cell, "D11400");
+        fragments += entry.value_fragment;
+        fragmentPages++;
+      }
+    }
+    cursor = page.next_cursor ?? undefined;
+    assert.ok(++pageCount < 16, "Continuation must terminate");
+  } while (cursor);
+  assert.ok(fragmentPages > 1);
+  assert.equal(JSON.parse(fragments), large);
+  assert.deepEqual(coordinates, ["B11400", "F11400", "C11500", "C11750", "B12000", "C12000"]);
 });
 
 test("Document workers return edited PDF and DOCX bytes and exact source backups", async t => {
