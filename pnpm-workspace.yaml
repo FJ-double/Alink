@@ -9,6 +9,7 @@ allowBuilds:
 # in sync with that field, which still applies to npm installs of the checkout.
 # JSZip encodes each chunk independently; this patch keeps supplementary Unicode intact.
 patchedDependencies:
+  exceljs@4.4.0: patches/exceljs@4.4.0.patch
   jszip@3.10.2: patches/jszip@3.10.2.patch
 overrides:
   cross-spawn: 7.1.0

@@ -412,6 +412,75 @@ test("XLSX saves supplementary Unicode at exact ZIP chunk boundaries without tou
   }
 });
 
+test("XLSX mutations reject malformed XML encoding and preserve valid BOM inputs", async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-xlsx-encoding-"));
+  const executor = new NativeDocumentExecutor();
+  t.after(async () => { await executor.close(); await rm(root, { recursive: true, force: true, maxRetries: 5 }); });
+  const { default: PizZip } = await import("pizzip");
+  const part = "xl/sharedStrings.xml", worksheet = "Encoding";
+  const value = "汉字·é·�·🙂";
+  const book = new ExcelJS.Workbook(), sheet = book.addWorksheet(worksheet);
+  sheet.getCell("A1").value = value;
+  sheet.getCell("B1").value = 10;
+  const seed = Buffer.from(await book.xlsx.writeBuffer());
+  const utf8 = new TextDecoder("utf-8", { fatal: true });
+  const getPart = (bytes: Buffer, name: string): Buffer => {
+    const entry = new PizZip(bytes).file(name);
+    assert.ok(entry, `Missing fixture part ${name}`);
+    return entry.asNodeBuffer();
+  };
+  const setPart = (name: string, data: Buffer): Buffer => {
+    const zip = new PizZip(seed);
+    zip.file(name, data);
+    return zip.generate({ type: "nodebuffer", compression: "DEFLATE" });
+  };
+  const xml = utf8.decode(getPart(seed, part));
+  const badText = Buffer.from(xml.replace(value, "decoded-as-a-replacement"), "utf8");
+  badText[badText.indexOf("decoded-as-a-replacement")] = 0xc3;
+  const rels = "xl/_rels/workbook.xml.rels", theme = "xl/theme/theme1.xml";
+  const invalid = [
+    { name: part, data: badText },
+    { name: "xl/worksheets/sheet1.xml", data: Buffer.concat([getPart(seed, "xl/worksheets/sheet1.xml"), Buffer.from([0xf0, 0x9f])]) },
+    { name: rels, data: Buffer.concat([getPart(seed, rels), Buffer.from([0xc3])]) },
+    { name: theme, data: Buffer.concat([getPart(seed, theme), Buffer.from([0x80])]) },
+    { name: part, data: Buffer.from(xml.replace(/encoding="UTF-8"/i, 'encoding="UTF-16"'), "utf8") },
+    { name: part, data: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml.replace(/encoding="UTF-8"/i, 'encoding="UTF-16"'), "utf16le"), Buffer.from([0x00])]) },
+  ];
+  for (const [i, {name, data}] of invalid.entries()) {
+    const path = join(root, "invalid-" + i + ".xlsx"), original = setPart(name, data);
+    await writeFile(path, original);
+    const beforeNames = (await readdir(root)).sort();
+    await assert.rejects(executor.execute(path, {
+      action: i % 2 === 0 ? "cell_set" : "cells_set", path, sheet: worksheet, cell: "B1", value: 11,
+      edits: [{ cell: "B1", value: 11 }, { cell: "C1", value: 12 }],
+    }), error => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Invalid XLSX XML encoding.*no write performed/);
+      assert.ok(error.message.includes(name));
+      return true;
+    });
+    assert.deepEqual(await readFile(path), original);
+    assert.deepEqual((await readdir(root)).sort(), beforeNames, "Rejected mutation must not write a backup or temp file");
+  }
+
+  const xml16 = xml.replace(/encoding="UTF-8"/i, 'encoding="UTF-16"');
+  const variants = [
+    Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(xml, "utf8")]),
+    Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(xml16, "utf16le")]),
+    Buffer.concat([Buffer.from([0xfe, 0xff]), Buffer.from(xml16, "utf16le").swap16()]),
+  ];
+  for (const [i, data] of variants.entries()) {
+    const path = join(root, "valid-" + i + ".xlsx"), original = setPart(part, data);
+    await writeFile(path, original);
+    const receipt = JSON.parse(await executor.execute(path, { action: "cell_set", path, sheet: worksheet, cell: "B1", value: 11 }));
+    assert.deepEqual(await readFile(receipt.backup), original);
+    const saved = await readFile(path);
+    assert.ok(utf8.decode(getPart(saved, part)).includes(value));
+    assert.deepEqual(JSON.parse(await executor.execute(path, { action: "inspect", path, sheet: worksheet, range: "A1:B1" }))
+      .cells.map(({ value }: { value: unknown }) => value), [value, 11]);
+  }
+});
+
 test("Document workers return edited PDF and DOCX bytes and exact source backups", async t => {
   const root = await mkdtemp(join(tmpdir(), "alink-document-transfers-"));
   const executor = new NativeDocumentExecutor();

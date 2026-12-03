@@ -1,6 +1,8 @@
 import { open, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type ExcelJS from "exceljs";
 import type PizZip from "pizzip";
 import { documentCompletion as completion, documentReply, encodeDocumentResult, fitsDocumentResult, pageDocumentText, pageDocumentTextView } from "./native-document-replies.js";
@@ -240,9 +242,63 @@ function nonBmpProjection(workbook: ExcelJS.Workbook): string | null {
   });
   return entries ? hash.digest("hex") : null;
 }
-async function loadWorkbook(workbook: ExcelJS.Workbook, bytes: Uint8Array): Promise<ExcelJS.Workbook> {
-  // ExcelJS forwards the input to JSZip, which accepts a byte view directly.
-  await workbook.xlsx.load(bytes as unknown as ArrayBuffer);
+function invalidExcelXml(name: string, detail: string): Error {
+  return new Error(`Invalid XLSX XML encoding in ${JSON.stringify(name.slice(0, 256))}: ${detail}; no write performed.`);
+}
+
+/** Decode once, as JSZip inflates the part. Keep code units across chunk boundaries. */
+async function decodeExcelXml(source: Readable, name: string): Promise<string> {
+  let prefix: Buffer | undefined, decoder: TextDecoder | undefined;
+  const text: string[] = [];
+  try {
+    // pipeline adapts JSZip's legacy Node stream and aborts it on a decoder error.
+    await pipeline(source, async chunks => {
+      for await (const bytes of chunks as AsyncIterable<Buffer>) {
+        if (!bytes.length) continue;
+        let chunk = bytes;
+        if (!decoder) {
+          if (prefix) chunk = Buffer.concat([prefix, chunk]);
+          if (chunk.length < 2) { prefix = chunk; continue; }
+          const bom = chunk.readUInt16BE(0);
+          const encoding = bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+          decoder = new TextDecoder(encoding, { fatal: true });
+        }
+        text.push(decoder.decode(chunk, { stream: true }));
+      }
+      if (decoder) text.push(decoder.decode());
+      else if (prefix) text.push(new TextDecoder("utf-8", { fatal: true }).decode(prefix));
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ERR_ENCODING_INVALID_ENCODED_DATA") throw error;
+    throw invalidExcelXml(name, `${decoder?.encoding ?? "utf-8"} contains malformed bytes`);
+  }
+  const xml = text.join("");
+  const declaration = xml.match(/^<\?xml(?=[ \t\r\n])[^?]*\?>/)?.[0];
+  const declared = declaration?.match(/\bencoding\s*=\s*(["'])([^"']+)\1/i);
+  const isUtf16 = decoder?.encoding.startsWith("utf-16") ?? false;
+  if (declared && declared[2].toLowerCase() !== (isUtf16 ? "utf-16" : "utf-8"))
+    throw invalidExcelXml(name, "unsupported declaration or mismatch with byte order mark");
+  // Themes are retained as XML strings and emitted as UTF-8. Align their declaration.
+  if (isUtf16 && declared && declaration) {
+    const normalized = declaration.replace(declared[0], 'encoding="UTF-8"');
+    return normalized + xml.slice(declaration.length);
+  }
+  return xml;
+}
+
+async function loadWorkbook(workbook: ExcelJS.Workbook, bytes: Uint8Array, strictEdit = false): Promise<ExcelJS.Workbook> {
+  // The pinned loader calls the hook on ZIP XML bytes before any tolerant conversion.
+  let decoded = false;
+  const options: (Partial<ExcelJS.XlsxReadOptions> & {
+    alinkDecodeXmlEntry(source: Readable, name: string): Promise<string>;
+  }) | undefined = strictEdit ? {
+    alinkDecodeXmlEntry: async (source: Readable, name: string) => {
+      decoded = true;
+      return decodeExcelXml(source, name);
+    },
+  } : undefined;
+  await workbook.xlsx.load(bytes as unknown as ArrayBuffer, options);
+  if (strictEdit && !decoded) throw new Error("XLSX write protection could not verify source XML; no write performed.");
   return workbook;
 }
 async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash: string, metrics: DocumentPrepareMetrics): Promise<PreparedBody> {
@@ -250,7 +306,7 @@ async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash:
   if (input.action === "text_replace") throw new Error("Use cell_set or cells_set to edit XLSX; bulk text_replace is unsupported.");
   const parseStart = performance.now();
   const { default: ExcelJS } = await import("exceljs");
-  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes);
+  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes, true);
   metrics.parse_ms += performance.now() - parseStart;
   const worksheet = input.sheet ? workbook.getWorksheet(input.sheet) : workbook.worksheets[0];
   if (!worksheet) throw new Error("Worksheet not found.");
@@ -284,7 +340,7 @@ async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash:
       // ExcelJS/JSZip can split a surrogate pair while serializing long XML strings.
       // Verify only documents at risk; ordinary BMP workbooks retain one parse/save.
       const verifyStart = performance.now();
-      const verified = await loadWorkbook(new ExcelJS.Workbook(), output);
+      const verified = await loadWorkbook(new ExcelJS.Workbook(), output, true);
       metrics.parse_ms += performance.now() - verifyStart;
       if (nonBmpProjection(verified) !== unicodeProjection)
         throw new Error("XLSX Unicode integrity check failed after serialization; no write performed.");
