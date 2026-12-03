@@ -1,4 +1,4 @@
-import koffi from "koffi";
+import { loadWindowsLibrary } from "./windows-native-library.js";
 import type Database from "better-sqlite3";
 import { windowsBootIdentity } from "./windows-boot-identity.js";
 import { windowsProcessCreatedAt, windowsProcessIdentityStatus } from "./windows-job-object.js";
@@ -59,17 +59,24 @@ function probeProcess(pid: number, createdAt: string): ProcessProbe {
     return "unknown";
   }
 }
+function bindJobProbe() {
+  const api = loadWindowsLibrary("kernel32.dll");
+  return {
+    open: api.func("OpenJobObjectW", "void *", ["uint32", "int", "str16"]),
+    query: api.func("QueryInformationJobObject", "int", ["void *", "int", "void *", "uint32", "void *"]),
+    close: api.func("CloseHandle", "int", ["void *"]),
+    lastError: api.func("GetLastError", "uint32", []),
+  };
+}
+let jobProbe: ReturnType<typeof bindJobProbe> | undefined;
+
 /** Open only QUERY rights to the EXACT named Job. No termination APIs.
  * A handle is never intentionally kept: retained handles delay kill-on-close.
  */
 function probeJob(name: string): JobProbe {
   if (process.platform !== "win32" || process.arch !== "x64" || !nativeName.test(name)) return "unknown";
   try {
-    const api = koffi.load("kernel32.dll");
-    const open = api.func("OpenJobObjectW", "void *", ["uint32", "int", "str16"]);
-    const query = api.func("QueryInformationJobObject", "int", ["void *", "int", "void *", "uint32", "void *"]);
-    const close = api.func("CloseHandle", "int", ["void *"]);
-    const lastError = api.func("GetLastError", "uint32", []);
+    const { open, query, close, lastError } = jobProbe ??= bindJobProbe();
     const handle = open(0x0004, 0, name);
     if (!handle) {
       const error = lastError();

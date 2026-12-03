@@ -2,12 +2,12 @@ import type Database from "better-sqlite3";
 import { inspectManagedRecovery } from "./windows-recovery-transaction.js";
 import { nativeRecoveryProbe, type RecoveryOsProbe } from "./windows-recovery-observer.js";
 import { failInterruptedCommand } from "./work-ledger.js";
-
-export const commandClaimIdPattern = /^claim_[a-f0-9]{32}$/;
+import { recoverPosixAgentClaim } from "./alink-posix-agent-recovery.js";
 
 interface CommandClaim {
   id: string; checkout_root: string; owner_id: string; owner_pid: number;
   acquired_at: string; execution_id: string | null;
+  kind: "command" | "agent";
 }
 interface Operation { id: string; run_id: string; created_at: string }
 interface RecoveryItem {
@@ -22,8 +22,11 @@ interface RecoveryRequest {
   root?: string;
   claimId?: string;
   legacyOnly?: boolean;
+  includePosixAgents?: boolean;
+  agentWorkspaceId?: string;
   afterClaimId?: string;
   isCleaningUp?: (executionId: string) => boolean;
+  isPosixClaimActive?: (claimId: string) => boolean;
 }
 
 function bootTime(probe: RecoveryOsProbe): number | undefined {
@@ -42,9 +45,9 @@ function matchingOperations(sqlite: Database.Database, root: string): Operation[
     limit 2`).all(root) as Operation[];
 }
 
-/** Only a different kernel boot on the same machine proves all old processes
- * are gone. Same-boot PID/group disappearance is not crash recovery proof. */
-function recoverPosix(sqlite:Database.Database,claim:CommandClaim,apply:boolean,probe:RecoveryOsProbe):RecoveryItem|undefined{
+/** Same-boot recovery is possible only before the durable dispatch gate. */
+function recoverPosix(sqlite:Database.Database,claim:CommandClaim,apply:boolean,probe:RecoveryOsProbe,
+  isActive:RecoveryRequest["isPosixClaimActive"]):RecoveryItem|undefined{
   const saved=sqlite.prepare("select operation_id,machine_id,boot_id from alink_posix_command_claims where claim_id=?")
     .get(claim.id) as {operation_id:string;machine_id:string;boot_id:string}|undefined;
   if(!saved)return;
@@ -53,8 +56,8 @@ function recoverPosix(sqlite:Database.Database,claim:CommandClaim,apply:boolean,
   if(!current || !/^[a-f0-9]{64}$/.test(saved.boot_id) || !/^[a-f0-9]{64}$/.test(saved.machine_id) ||
     !/^[a-f0-9]{64}$/.test(current.boot) || current.machine!==saved.machine_id)
     return {...item,status:"quarantined",reason:"POSIX_MACHINE_OR_BOOT_UNVERIFIED"};
-  if(current.boot===saved.boot_id)
-    return {...item,status:claim.owner_pid===process.pid?"active":"quarantined",reason:"POSIX_SAME_BOOT_REQUIRES_RECONCILIATION"};
+  const sameBoot = current.boot === saved.boot_id;
+  if (sameBoot && isActive?.(claim.id)) return { ...item, status: "active", reason: "POSIX_COMMAND_SESSION_ACTIVE" };
   const decide=():RecoveryItem=>{
     const exact=sqlite.prepare(`select o.id,o.run_id,o.status,r.status as run_status
       from alink_posix_command_claims a join execution_claims c on c.id=a.claim_id
@@ -67,9 +70,14 @@ function recoverPosix(sqlite:Database.Database,claim:CommandClaim,apply:boolean,
     if(!exact || (!["starting","queued","running","completed","failed"].includes(exact.status)) ||
        (["starting","queued","running"].includes(exact.status)&&exact.run_status!=="running"))
       return {...item,status:"quarantined",reason:"POSIX_OPERATION_IDENTITY_UNVERIFIED"};
-    if(!apply)return {...item,status:"candidate",reason:"POSIX_PREVIOUS_BOOT_VERIFIED"};
+    if (sameBoot && exact.status !== "starting") {
+      return { ...item, status: "quarantined", reason: "POSIX_SAME_BOOT_REQUIRES_RECONCILIATION",
+        resourceState: "reconcile_required" };
+    }
+    const reason = sameBoot ? "POSIX_COMMAND_NEVER_DISPATCHED" : "POSIX_PREVIOUS_BOOT_VERIFIED";
+    if(!apply)return {...item,status:"candidate",reason};
     const verifiedAt=new Date().toISOString();
-    const evidence={claimId:claim.id,outcome:"interrupted",verifiedAt,recoveryReason:"POSIX_PREVIOUS_BOOT_VERIFIED",
+    const evidence={claimId:claim.id,outcome:"interrupted",verifiedAt,recoveryReason:reason,
       previousBoot:saved.boot_id,currentBoot:current.boot};
     if(["starting","queued","running"].includes(exact.status))failInterruptedCommand(sqlite,exact.id,exact.run_id,verifiedAt,evidence);
     if(sqlite.prepare("delete from execution_claims where id=? and owner_id=? and execution_id is null").run(claim.id,claim.owner_id).changes!==1)
@@ -127,20 +135,29 @@ export function recoverCommandClaims(sqlite: Database.Database, request: Recover
   if (request.action === "recover" && probe !== nativeRecoveryProbe && !process.env.NODE_TEST_CONTEXT) {
     throw new Error("RECOVERY_SYNTHETIC_OS_PROBE_FORBIDDEN_OUTSIDE_TESTS");
   }
-  const clauses = ["kind='command'"];
   const values: string[] = [];
+  const clauses = ["kind='command'"];
+  if (request.includePosixAgents) {
+    const scope = request.agentWorkspaceId === undefined ? "" : " and r.workspace_id=?";
+    if (request.agentWorkspaceId !== undefined) values.push(request.agentWorkspaceId);
+    clauses[0] = `(kind='command' or (kind='agent' and exists (select 1 from alink_posix_agent_claims a
+      join console_executions e on e.id=a.agent_execution_id join console_work_runs r on r.id=e.run_id
+      where a.claim_id=execution_claims.id${scope})))`;
+  }
   if (request.root !== undefined) { clauses.push("checkout_root=?"); values.push(request.root); }
   if (request.claimId !== undefined) { clauses.push("id=?"); values.push(request.claimId); }
   if (request.legacyOnly) clauses.push("execution_id is null");
   if (request.afterClaimId) { clauses.push("id>?"); values.push(request.afterClaimId); }
-  const claims = sqlite.prepare(`select id,checkout_root,owner_id,owner_pid,acquired_at,execution_id
+  const claims = sqlite.prepare(`select id,checkout_root,owner_id,owner_pid,acquired_at,execution_id,kind
     from execution_claims where ${clauses.join(" and ")} order by id limit 26`).all(...values) as CommandClaim[];
   const page = claims.slice(0, 25);
-  const boot = page.some((claim) => !claim.execution_id) ? bootTime(probe) : undefined;
+  const boot = page.some((claim) => claim.kind === "command" && !claim.execution_id) ? bootTime(probe) : undefined;
   const items: RecoveryItem[] = page.map((claim) => {
     try {
       const apply = request.action === "recover";
-      if (!claim.execution_id) return recoverPosix(sqlite,claim,apply,probe) ?? recoverLegacy(sqlite, claim, boot, apply, probe);
+      if (claim.kind === "agent") return recoverPosixAgentClaim(sqlite, claim.id, apply, probe.posixBoot?.(), request.root, request.agentWorkspaceId);
+      if (!claim.execution_id) return recoverPosix(sqlite,claim,apply,probe,request.isPosixClaimActive) ??
+        recoverLegacy(sqlite, claim, boot, apply, probe);
       const result = inspectManagedRecovery(sqlite, claim.execution_id,
         { apply, expectedCommandClaimId: claim.id, isCleaningUp: request.isCleaningUp }, probe);
       const state = sqlite.prepare("select resource_state,recovery_reason from managed_executions where id=?")
@@ -153,9 +170,12 @@ export function recoverCommandClaims(sqlite: Database.Database, request: Recover
     }
   });
   if (request.claimId && items.length === 0) {
-    const recovered = request.root !== undefined && sqlite.prepare(
-      "select 1 from command_claim_recoveries where claim_id=? and checkout_root=?")
-      .get(request.claimId, request.root);
+    const recovered = request.root !== undefined && (
+      sqlite.prepare("select 1 from command_claim_recoveries where claim_id=? and checkout_root=?").get(request.claimId, request.root) ||
+      (request.includePosixAgents && sqlite.prepare(`select 1 from alink_posix_agent_recoveries a
+        join console_executions e on e.id=a.agent_execution_id join console_work_runs r on r.id=e.run_id
+        where a.claim_id=? and a.checkout_root=? and (? is null or r.workspace_id=?)`)
+        .get(request.claimId, request.root, request.agentWorkspaceId ?? null, request.agentWorkspaceId ?? null)));
     items.push({ claimId: request.claimId, status: recovered ? "released" : "not_found" });
   }
   return { items, nextCursor: claims.length > page.length ? page.at(-1)?.id : undefined };

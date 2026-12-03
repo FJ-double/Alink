@@ -17,7 +17,7 @@ export function validateContextShape(value: unknown): HostPreparedContext | unde
 }
 
 /** Explicit files only. No recursive scan, model call, environment dump or automatic context ingestion. */
-export function readContextFile(root: string, path: string): { path: string; bytes: Buffer; sha256: string } {
+export function readContextSource(root: string, path: string): { path: string; bytes: Buffer } {
   if (!path || /[\x00-\x1f]/.test(path) || isAbsolute(path) || /^[A-Za-z]:/.test(path)) throw new Error("Context paths must be workspace-relative.");
   const base = realpathSync(root);
   const real = realpathSync(resolve(base, path));
@@ -32,7 +32,12 @@ export function readContextFile(root: string, path: string): { path: string; byt
   }
   if (bytes.includes(0)) throw new Error("Binary context inputs are not accepted.");
   if (!isUtf8(bytes)) throw new Error("Context input must be valid UTF-8; invalid bytes cannot be paged losslessly.");
-  return { path: local.split(sep).join("/"), bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
+  return { path: local.split(sep).join("/"), bytes };
+}
+
+export function readContextFile(root: string, path: string): { path: string; bytes: Buffer; sha256: string } {
+  const source = readContextSource(root, path);
+  return { ...source, sha256: createHash("sha256").update(source.bytes).digest("hex") };
 }
 
 export function verifyHostContext(root: string, context?: HostPreparedContext): void {

@@ -8,6 +8,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\alink-install-windows.
 
 The installer does not download Node.js, npm packages or Agent CLIs. It installs into `%LOCALAPPDATA%\Alink\app`, initializes the independent `%USERPROFILE%\.alink` data directory, and optionally creates a current-user Startup shortcut. No administrator rights or system-wide service registration are required. The shortcut starts Alink at user logon, not before logon.
 
+Use `-Runtime go` with a hybrid package to select the Go host for `-Start` and the Startup shortcut. The installed CLI manages shutdown for either runtime.
+
 Get the administrator token from the installed directory:
 
 ```powershell

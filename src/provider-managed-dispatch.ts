@@ -12,6 +12,7 @@ import {
 } from "./provider-turn-runner.js";
 import type { LocalAgentRunCallbacks, LocalAgentRunInput, LocalAgentRuntimeContext } from "./local-agent-runtime.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
+import { AgentProviderExecutionError, agentErrorFromPayload, isAgentProviderError, type AgentProviderError } from "./local-agent-errors.js";
 import { WorkLedger } from "./work-ledger.js";
 
 export type ProviderTurnStarter = (input: IsolatedProviderStart) =>
@@ -27,12 +28,24 @@ export interface ProviderManagedTurn {
   context: LocalAgentRuntimeContext;
   input: LocalAgentRunInput;
   callbacks: LocalAgentRunCallbacks;
-  resources: string[];
   subagents: SubagentsConfig;
 }
 export interface ProviderManagedCompletion {
   executionId: string;
   completion: IsolatedProviderResult;
+}
+
+/** Decode only provider errors from the child receipt. The managed turn has
+ * already been dispatched, so a receipt must not make it eligible for replay. */
+export function isolatedProviderError(context: Pick<LocalAgentRuntimeContext, "provider" | "agentId">,
+  error: IsolatedProviderResult["error"]): AgentProviderError {
+  const fields = { provider: context.provider, agentId: context.agentId, operation: "isolated_turn", retryable: false };
+  if (typeof error?.code === "string" && typeof error.message === "string" && error.message.trim()) {
+    const decoded = agentErrorFromPayload({ ...fields, code: error.code, message: error.message });
+    if (isAgentProviderError(decoded)) return decoded;
+  }
+  return new AgentProviderExecutionError({ ...fields, code: "PROVIDER_EXECUTION_ERROR",
+    message: "Isolated Provider failed after Job cleanup." });
 }
 
 export interface AtomicProviderAdmission {
@@ -58,8 +71,7 @@ export interface AtomicProviderAdmissionInput {
 /**
  * Agent Claim + WorkLedger execution + managed_executions are committed
  * in ONE SQLite transaction, before any Provider process starts.
- * LocalAgentStore turn state still lives on a separate SQLite connection;
- * cross-store atomicity and managed queue leasing are later phases.
+ * LocalAgentStore uses the same connection for managed turn state.
  *
  * Never release an adopted claim through the old release() callback before
  * the OS proof and ledger outcome are committed together.
@@ -125,20 +137,8 @@ export class ManagedProviderDispatcher {
       value: { executionId: string; agentExecutionId: string; workRunId: string };
     } {
       const ledger = new WorkLedger(this.stateDir, database);
-      ledger.assertAgentUsable(input.agentId);
-      const previous = ledger.latestExecution(input.agentId);
-      const priorRun = previous ? ledger.run(previous.run_id) : undefined;
-      const reusable = !input.workRunId && priorRun?.status === "running" &&
-        JSON.parse(priorRun.origin).entryPoint === "devspace_cli" ? priorRun.id : undefined;
-      const work = input.workRunId || reusable
-        ? ledger.requireScope(input.workRunId ?? reusable!, input.requirement.workspaceRoot, input.workspaceId)
-        : ledger.begin({
-          root: input.requirement.workspaceRoot, workspaceId: input.workspaceId,
-          workItemId: input.workItemId ?? `agent-${input.agentId}`,
-          runKey: `cli-${randomUUID()}`,
-          title: `DevSpace · ${input.workItemId ?? input.agentId}`.slice(0, 160),
-          origin: { entryPoint: "devspace_cli", evidence: "server_entry" },
-        });
+      const work = ledger.agentWorkRun({ agentId: input.agentId, root: input.requirement.workspaceRoot,
+        workspaceId: input.workspaceId, workRunId: input.workRunId, workItemId: input.workItemId });
       const requestHash = createHash("sha256").update(JSON.stringify({
         agentId: input.agentId, workRunId: work.id, provider: input.provider,
         session: input.providerSessionId ?? null,
@@ -189,16 +189,9 @@ export class ManagedProviderDispatcher {
       const current = store.get(admission.executionId);
       if (!current || current.phase !== "starting" || current.armed_evidence ||
           current.runner_pid !== null) throw new Error("PROVIDER_DISPATCH_MAY_HAVE_STARTED");
-      let row = store.transition({
-        executionId: admission.executionId, expectedGeneration: current.generation,
-        expectedVersion: current.state_version, phase: "terminal", outcome: "failed",
-        resourceState: "cleanup_pending", recoveryReason: reason,
-      });
-      row = store.transition({
-        executionId: admission.executionId, expectedGeneration: row.generation,
-        expectedVersion: row.state_version, resourceState: "released",
-        exitEvidence: { kind: "never_dispatched_verified", verifiedAt: new Date().toISOString(),
-          verifier: "ManagedProviderDispatcher.abandonUndispatched", detail: reason },
+      store.finishVerified(current, { outcome: "failed", recoveryReason: reason }, {
+        kind: "never_dispatched_verified", verifiedAt: new Date().toISOString(),
+        verifier: "ManagedProviderDispatcher.abandonUndispatched", detail: reason,
       });
       const ledger = new WorkLedger(this.stateDir, database);
       ledger.providerNotRequested(admission.agentExecutionId);
@@ -237,23 +230,11 @@ export class ManagedProviderDispatcher {
       executionId: execution.id, generation: execution.generation,
       provider: context.provider, context, input,
       subagents: turn.subagents, callbacks: turn.callbacks,
-      persistArmed: (proof) => this.coordinator.withManagedState((sqlite) => {
-        const store = new ExecutionStateStore(sqlite);
-        const armed = store.arm({
-          executionId: execution.id,
-          expectedGeneration: execution.generation,
-          expectedVersion: execution.state_version,
-          pid: proof.runnerPid,
-          createdAt: proof.runnerCreatedAt,
-          bootId: this.owner.bootId,
-          jobIdentity: proof.jobIdentity,
-          evidence: JSON.stringify({ kind: "os_job_membership",
-            memberCount: 1, createdAt: proof.runnerCreatedAt, job: proof.jobIdentity }),
-        });
-        store.transition({
-          executionId: execution.id, expectedGeneration: execution.generation,
-          expectedVersion: armed.state_version, phase: "running",
-        });
+      persistArmed: (proof) => new ExecutionStateStore(this.coordinator.sharedDatabaseHandle.sqlite).armForDispatch({
+        executionId: execution.id, expectedGeneration: execution.generation, expectedVersion: execution.state_version,
+        pid: proof.runnerPid, createdAt: proof.runnerCreatedAt, bootId: this.owner.bootId, jobIdentity: proof.jobIdentity,
+        evidence: JSON.stringify({ kind: "os_job_membership",
+          memberCount: 1, createdAt: proof.runnerCreatedAt, job: proof.jobIdentity }),
       }),
     });
     this.inFlight.add(runner);
@@ -280,38 +261,28 @@ export class ManagedProviderDispatcher {
     await Promise.allSettled([...this.inFlight].map((runner) => runner.cancel?.()));
   }
 
-  /** Called AFTER LocalAgentStore has durably recorded the finished turn. */
-  finalize(outcome: ProviderManagedCompletion, status: "completed" | "failed" | "cancelled",
-    persistTurn?: () => void): void {
+  /** Commit the turn, work receipt and verified Job release together. */
+  finalize<T>(outcome: ProviderManagedCompletion, status: "completed" | "failed" | "cancelled",
+    persistTurn: () => T): T {
     const { executionId, completion } = outcome;
     const proof: ProviderTurnJobProof = completion.proof;
-    this.coordinator.completeManaged(executionId, (sqlite, database) => {
-      // Do not release the claim until the AgentStore terminal turn state
-      // and WorkLedger work receipt have committed together.
-      persistTurn?.();
+    return this.coordinator.completeManaged(executionId, (sqlite, database) => {
       const store = new ExecutionStateStore(sqlite);
-      let row = store.get(executionId);
+      const row = store.get(executionId);
       if (!row || row.phase !== "running" || row.job_identity !== proof.jobIdentity ||
           row.runner_pid !== proof.runnerPid || row.generation !== proof.generation ||
           row.owner_id !== this.owner.id || row.resource_state !== "held" ||
-          proof.activeProcesses !== 0) {
+          proof.activeProcesses !== 0 || !row.agent_execution_id) {
         throw new Error("PROVIDER_MANAGED_RELEASE_UNVERIFIED");
       }
-      row = store.transition({
-        executionId, expectedGeneration: row.generation, expectedVersion: row.state_version,
-        phase: "terminal", outcome: status, resourceState: "cleanup_pending",
+      const agentExecutionId = row.agent_execution_id;
+      const result = persistTurn();
+      store.finishVerified(row, { outcome: status }, {
+        kind: "job_empty_verified", verifiedAt: proof.verifiedAt,
+        verifier: "WindowsProviderTurnRunner", detail: JSON.stringify(proof),
       });
-      store.transition({
-        executionId, expectedGeneration: row.generation, expectedVersion: row.state_version,
-        resourceState: "released", exitEvidence: {
-          kind: "job_empty_verified", verifiedAt: proof.verifiedAt,
-          verifier: "WindowsProviderTurnRunner", detail: JSON.stringify(proof),
-        },
-      });
-      const ledger = new WorkLedger(this.stateDir, database);
-      const agentId = sqlite.prepare("select agent_execution_id from managed_executions where id=?")
-        .get(executionId) as { agent_execution_id: string };
-      ledger.endExecution(agentId.agent_execution_id, status);
+      new WorkLedger(this.stateDir, database).endExecution(agentExecutionId, status);
+      return result;
     });
   }
 }

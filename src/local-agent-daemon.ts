@@ -1,10 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
-import { appendFileSync, chmodSync, readFileSync, rmSync } from "node:fs";
+import { once } from "node:events";
+import { appendFileSync, chmodSync, closeSync, fstatSync, openSync, readSync, rmSync } from "node:fs";
 import { createServer, type Server as NetServer, type Socket } from "node:net";
 import {
   AgentDaemonInternalError,
   AgentDaemonInvalidRequestError,
-  AgentDaemonInvalidResponseError,
   AgentDaemonProtocolMismatchError,
   AgentDaemonTimeoutError,
   AgentDaemonUnauthorizedError,
@@ -25,6 +25,7 @@ import {
 import {
   decodeLocalAgentDaemonRequest,
   encodeLocalAgentDaemonResponse,
+  readLocalAgentDaemonLine,
   type LocalAgentDaemonRequest,
   type LocalAgentDaemonErrorPayload,
   type LocalAgentDaemonResponse,
@@ -44,9 +45,10 @@ import type {
   RunOverrides,
   StartLocalAgentInput,
 } from "./local-agent-manager.js";
-import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "./local-agent-store.js";
+import type { LocalAgentRecord, LocalAgentSummary, LocalAgentWorkspaceScope } from "./local-agent-store.js";
 
 const MAX_REQUEST_BYTES = 512 * 1024;
+const LIST_RESPONSE_CHUNK_LENGTH = 64 * 1024;
 const DEFAULT_DAEMON_IDLE_SHUTDOWN_MS = 30_000;
 const DEFAULT_IDLE_CHECK_INTERVAL_MS = 1_000;
 const DEFAULT_REQUEST_READ_TIMEOUT_MS = 5_000;
@@ -55,8 +57,9 @@ const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 export interface LocalAgentDaemonManager {
   start(input: StartLocalAgentInput): Promise<Result<LocalAgentRecord, AgentStartError>>;
   continue(agentId: string, prompt: string, overrides: RunOverrides | undefined, scope: LocalAgentWorkspaceScope): Promise<Result<LocalAgentRecord, AgentContinueError>>;
-  get(agentId: string, scope: LocalAgentWorkspaceScope): Result<LocalAgentRecord, AgentLookupError>;
+  get(agentId: string, scope: LocalAgentWorkspaceScope, omitResponse?: boolean): Result<LocalAgentRecord, AgentLookupError>;
   list(scope: LocalAgentWorkspaceScope): Result<LocalAgentRecord[], AgentListError>;
+  listSummaries?(scope: LocalAgentWorkspaceScope, limit: number): Result<LocalAgentSummary[], AgentListError>;
   cancelQueued?(agentId: string, scope: LocalAgentWorkspaceScope): Result<LocalAgentRecord, AgentContinueError>;
   control?(input: LocalAgentControlInput): Promise<Result<LocalAgentControlReceipt, AgentContinueError>>;
   wait(
@@ -64,6 +67,7 @@ export interface LocalAgentDaemonManager {
     scope: LocalAgentWorkspaceScope,
     timeoutMs?: number,
     signal?: AbortSignal,
+    omitResponse?: boolean,
   ): Promise<Result<LocalAgentWaitResult[], AgentWaitError>>;
   evictIdle(now?: number): Promise<void>;
   close(): Promise<void>;
@@ -81,6 +85,7 @@ export interface LocalAgentDaemonOptions {
   shutdownTimeoutMs?: number;
   now?: () => number;
   paths?: LocalAgentDaemonPaths;
+  useKernelLease?: boolean;
   onLockAcquired?: () => void | Promise<void>;
   onClosed?: () => void;
 }
@@ -113,7 +118,7 @@ export class LocalAgentDaemon {
     this.paths = options.paths ?? localAgentDaemonPaths(options.stateDir);
     this.manager = options.manager;
     this.configRevision = options.configRevision;
-    this.lock = new LocalAgentDaemonLock(this.paths);
+    this.lock = new LocalAgentDaemonLock(this.paths, options.useKernelLease);
     this.idleShutdownMs = options.idleShutdownMs ?? DEFAULT_DAEMON_IDLE_SHUTDOWN_MS;
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? DEFAULT_IDLE_CHECK_INTERVAL_MS;
     this.requestReadTimeoutMs = options.requestReadTimeoutMs ?? DEFAULT_REQUEST_READ_TIMEOUT_MS;
@@ -164,9 +169,9 @@ export class LocalAgentDaemon {
       this.server = undefined;
       this.authToken = undefined;
       if (lockAcquired) {
-        this.lock.release();
         this.ownsLock = false;
-        removeLocalAgentDaemonFiles(this.paths);
+        try { removeLocalAgentDaemonFiles(this.paths); }
+        finally { this.lock.release(); }
       }
       if (error instanceof LocalAgentDaemonAlreadyRunningError) throw error;
       throw error;
@@ -228,7 +233,8 @@ export class LocalAgentDaemon {
     this.sockets.add(socket);
     const disconnected = new AbortController();
     socket.setEncoding("utf8");
-    let buffer = "";
+    const fragments: string[] = [];
+    let receivedBytes = 0;
     let handled = false;
     const requestTimer = setTimeout(() => {
       if (handled) return;
@@ -239,14 +245,15 @@ export class LocalAgentDaemon {
         retryable: true,
         operation: "request",
       })));
-      socket.destroy();
     }, this.requestReadTimeoutMs);
     requestTimer.unref();
-    socket.on("data", (chunk: string | Buffer) => {
+    socket.on("data", (chunk: string) => {
       if (handled) return;
-      buffer += chunk.toString();
-      if (Buffer.byteLength(buffer, "utf8") > MAX_REQUEST_BYTES) {
+      receivedBytes += Buffer.byteLength(chunk, "utf8");
+      if (receivedBytes > MAX_REQUEST_BYTES) {
         handled = true;
+        clearTimeout(requestTimer);
+        fragments.length = 0;
         this.writeError(socket, "", toAgentErrorPayload(new AgentDaemonInvalidRequestError({
           code: "DAEMON_INVALID_REQUEST",
           message: "Daemon request is too large.",
@@ -255,19 +262,19 @@ export class LocalAgentDaemon {
         })));
         return;
       }
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) return;
+      const line = readLocalAgentDaemonLine(fragments, chunk);
+      if (line === undefined) return;
       handled = true;
       clearTimeout(requestTimer);
-      const line = buffer.slice(0, newline);
       void this.handleLine(socket, line, disconnected.signal);
     });
     socket.on("error", () => undefined);
     socket.on("close", () => {
+      clearTimeout(requestTimer);
+      fragments.length = 0;
       disconnected.abort();
       this.sockets.delete(socket);
     });
-    socket.on("error", () => clearTimeout(requestTimer));
   }
 
   private async handleLine(socket: Socket, line: string, signal: AbortSignal): Promise<void> {
@@ -282,15 +289,17 @@ export class LocalAgentDaemon {
       requestId = readRequestId(parsed);
       const request = decodeLocalAgentDaemonRequest(parsed);
       const response = await this.dispatch(request, signal);
-      socket.end(encodeLocalAgentDaemonResponse({
-        requestId: request.requestId,
-        protocolVersion: LOCAL_AGENT_DAEMON_PROTOCOL_VERSION,
-        ok: true,
-        result: response,
-      }));
+      const header = { requestId, protocolVersion: LOCAL_AGENT_DAEMON_PROTOCOL_VERSION, ok: true as const };
+      if (request.method === "agent.list" && request.params.summaryLimit === undefined && Array.isArray(response) && response.length > 1) {
+        await writeListResponse(socket, header, response, signal);
+      } else {
+        socket.end(encodeLocalAgentDaemonResponse({ ...header, result: response }));
+      }
       if (request.method === "daemon.stop") setImmediate(() => { void this.close(); });
     } catch (error) {
-      this.writeError(socket, requestId, daemonErrorPayload(error));
+      if (socket.destroyed) return;
+      if (socket.bytesWritten > 0) socket.destroy();
+      else this.writeError(socket, requestId, daemonErrorPayload(error));
     }
   }
 
@@ -336,11 +345,14 @@ export class LocalAgentDaemon {
         if (!this.manager.control) throw new LocalAgentDaemonProtocolError("INVALID_REQUEST", "Active-turn control is unavailable.");
         return unwrapManagerResult(await this.manager.control(request.params));
       case "agent.get":
-        return unwrapManagerResult(this.manager.get(request.params.id, request.params.scope));
+        return unwrapManagerResult(this.manager.get(request.params.id, request.params.scope, request.params.omitResponse));
       case "agent.cancelQueued":
         if (!this.manager.cancelQueued) throw new LocalAgentDaemonProtocolError("INVALID_REQUEST", "Queued cancellation is unavailable.");
         return unwrapManagerResult(this.manager.cancelQueued(request.params.id, request.params.scope));
       case "agent.list":
+        if (request.params.summaryLimit !== undefined && this.manager.listSummaries) {
+          return unwrapManagerResult(this.manager.listSummaries(request.params, request.params.summaryLimit));
+        }
         return unwrapManagerResult(this.manager.list(request.params));
       case "agent.wait":
         return unwrapManagerResult(await this.manager.wait(
@@ -348,6 +360,7 @@ export class LocalAgentDaemon {
           request.params.scope,
           request.params.timeoutMs,
           signal,
+          request.params.omitResponse,
         ));
       case "daemon.status":
         return this.status();
@@ -409,6 +422,23 @@ export class LocalAgentDaemon {
     this.idleSince ??= now;
     if (now - this.idleSince >= this.idleShutdownMs) await this.close();
   }
+}
+
+async function writeListResponse(
+  socket: Socket,
+  header: Omit<Extract<LocalAgentDaemonResponse, { ok: true }>, "result">,
+  records: readonly LocalAgentRecord[],
+  signal: AbortSignal,
+): Promise<void> {
+  // Keep the original single JSON frame while avoiding a second whole-list copy.
+  let chunk = JSON.stringify(header).slice(0, -1) + ',"result":[';
+  for (let index = 0; index < records.length; index++) {
+    chunk += (index === 0 ? "" : ",") + JSON.stringify(records[index]);
+    if (chunk.length < LIST_RESPONSE_CHUNK_LENGTH) continue;
+    if (!socket.write(chunk)) await once(socket, "drain", { signal });
+    chunk = "";
+  }
+  socket.end(chunk + "]}\n");
 }
 
 async function listen(server: NetServer, endpoint: string): Promise<void> {
@@ -481,9 +511,45 @@ export function writeLocalAgentDaemonLog(
 }
 
 export function readLocalAgentDaemonLogs(paths: LocalAgentDaemonPaths, lines = 200): string {
+  const limit = Math.floor(Math.max(1, lines)) || Infinity;
   try {
-    const content = readFileSync(paths.logPath, "utf8");
-    return content.split(/\r?\n/).filter(Boolean).slice(-Math.max(1, lines)).join("\n");
+    const fd = openSync(paths.logPath, "r");
+    try {
+      let position = fstatSync(fd).size;
+      const records: string[] = [];
+      const fragments: Buffer[] = [];
+      let followedByNewline = false;
+      const collect = (first?: Buffer) => {
+        if (first?.length) fragments.push(first);
+        if (!fragments.length) return;
+        const line = (fragments.length === 1 ? fragments[0]! : Buffer.concat(fragments.reverse())).toString("utf8");
+        fragments.length = 0;
+        const text = followedByNewline && line.endsWith("\r") ? line.slice(0, -1) : line;
+        if (text) records.push(text);
+      };
+      while (position > 0 && records.length < limit) {
+        const bytes = Buffer.allocUnsafe(Math.min(position, 64 * 1024));
+        position -= bytes.length;
+        for (let read = 0; read < bytes.length;) {
+          const count = readSync(fd, bytes, read, bytes.length - read, position + read);
+          if (!count) return ""; // The file shrank after the size snapshot.
+          read += count;
+        }
+        let end = bytes.length;
+        while (end > 0 && records.length < limit) {
+          const newline = bytes.lastIndexOf(0x0a, end - 1);
+          if (newline === -1) {
+            fragments.push(bytes.subarray(0, end));
+            break;
+          }
+          collect(bytes.subarray(newline + 1, end));
+          followedByNewline = true;
+          end = newline;
+        }
+      }
+      if (records.length < limit) collect();
+      return records.reverse().join("\n");
+    } finally { closeSync(fd); }
   } catch {
     return "";
   }

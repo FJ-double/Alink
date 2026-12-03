@@ -13,7 +13,9 @@ import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
 import { LocalAgentStore } from "./local-agent-store.js";
 import { localAgentProviderConfigRevision } from "./local-agent-config.js";
 
-const config = process.env.ALINK_RUNTIME === "1" ? loadAlinkConfig() : loadConfig();
+const isAlink = process.env.ALINK_RUNTIME === "1";
+const macosAlink = isAlink && process.platform === "darwin";
+const config = isAlink ? loadAlinkConfig() : loadConfig();
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 const paths = localAgentDaemonPaths(config.stateDir);
 const log = (
@@ -21,27 +23,30 @@ const log = (
   event: string,
   fields: Record<string, unknown>,
 ) => writeLocalAgentDaemonLog(paths, level, event, fields);
+const drivers = await createLocalAgentDrivers({ subagents: config.subagents, ...(isAlink ? { alinkStateDir: config.stateDir } : {}) });
 const store = new LocalAgentStore(paths.stateDir);
 const manager = new LocalAgentManager({
   store,
-  drivers: createLocalAgentDrivers({ subagents: config.subagents, ...(process.env.ALINK_RUNTIME === "1" ? { alinkStateDir: config.stateDir } : {}) }),
+  drivers,
   pool: new LocalAgentRuntimePool({ logger: log }),
   loadProfiles: (workspaceRoot) => loadLocalAgentProfiles(config, workspaceRoot, { includeDisabled: true }),
   agentDir: config.agentDir,
   allowedRoots: config.allowedRoots,
   logger: log,
   subagents: config.subagents,
+  posixAgentRecovery: macosAlink,
   // Alink requires Job-contained Windows Provider execution. Preserve the
   // existing opt-in policy for the separate Taskquay Full product.
   isolatedProviderTurns: {
     enabled: process.platform === "win32" &&
-      (process.env.ALINK_RUNTIME === "1" || process.env.TASKQUAY_EXPERIMENTAL_PROVIDER_JOB_TURNS === "1"),
+      (isAlink || process.env.TASKQUAY_EXPERIMENTAL_PROVIDER_JOB_TURNS === "1"),
   },
 });
 const daemon = new LocalAgentDaemon({
   stateDir: paths.stateDir,
   manager,
   configRevision: localAgentProviderConfigRevision(config.subagents),
+  useKernelLease: macosAlink,
   onLockAcquired: () => {
     const reconciled = manager.reconcileActiveRuns();
     if (reconciled.isErr()) throw reconciled.error;

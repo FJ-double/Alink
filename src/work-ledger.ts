@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from "node:crypto";
 import { basename } from "node:path";
+import type { Statement } from "better-sqlite3";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
-import { canonicalExecutionRoot, overlaps } from "./execution-coordinator.js";
-import type { AgentUsageObservation, TokenCounts } from "./agent-usage.js";
+import { canonicalExecutionRoot } from "./execution-coordinator.js";
+import { tokenGrowth, type AgentUsageObservation, type TokenCounts } from "./agent-usage.js";
 import { managedSessionTitle } from "./managed-session-title.js";
 
 export type UsageQuality = "complete" | "partial" | "unavailable" | "not_used";
@@ -36,16 +37,18 @@ export interface ProviderThreadObservation {
   instanceId: string; identityVerified: boolean; threadId: string; createdHere: boolean;
   priorTurnIds: string[] | null; priorTurnsClosed: boolean; title?: string;
 }
-export interface UsageSummary {
-  usageStatus: UsageQuality; codexUsage: TokenCounts | null; missingExecutions: number;
-  executions: number; pendingExecutions: number;
-}
 const now = () => new Date().toISOString();
 export const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const id = (prefix: string) => `${prefix}_${randomUUID().replaceAll("-", "")}`;
-const countKeys = ["inputTokens", "cachedInputTokens", "cacheWriteInputTokens", "outputTokens", "reasoningOutputTokens", "totalTokens"] as const;
+const projectIdForRoot = (root: string) => `prj_${digest(root).slice(0, 24)}`;
 const zero = (): TokenCounts => ({ inputTokens: 0, outputTokens: 0, totalTokens: 0 });
 const active = (status: string) => ["starting", "queued", "running"].includes(status);
+
+function usageDelta(total: TokenCounts, baseline: TokenCounts | null, zeroMissing = false): TokenCounts | null {
+  if (!baseline || !(total.inputTokens >= baseline.inputTokens && total.outputTokens >= baseline.outputTokens
+      && total.totalTokens >= baseline.totalTokens)) return null;
+  return tokenGrowth(total, baseline, zeroMissing) as TokenCounts;
+}
 
 /** Called inside the same immediate transaction that releases the exact command claim. */
 export function failInterruptedCommand(sqlite: DatabaseHandle["sqlite"], operationId: string, runId: string,
@@ -71,44 +74,11 @@ export function failInterruptedCommand(sqlite: DatabaseHandle["sqlite"], operati
   if (closed.changes === 0) sqlite.prepare("update console_work_runs set revision=revision+1 where id=?").run(runId);
 }
 
-export class WorkFinishBlockedError extends Error {
-  readonly nextAction = "Observe active children, then retry finish. Use recover_tasks for an interrupted command claim. Ask the owner to reconcile other claims or waiters.";
-  constructor(readonly blocking: "active_execution" | "active_operation" | "same_run_claim" | "unproven_claim", message: string) {
-    super(message);
-  }
-}
-
-/** Absence of a callback is not proof that no request was sent. Old pooled
- * executions can have a successful result with all lifecycle fields missing. */
-export function executionUsage(row: ExecutionRow): { usageStatus: UsageQuality; codexUsage: TokenCounts | null } {
-  const possiblyUsed = row.requested !== 0 || row.provider_turn_id !== null || row.provider_finished !== 0 ||
-    row.cumulative !== null || row.delta !== null || row.usage_quality !== "not_used" ||
-    row.status === "completed" || row.boundary_reason === "provider_dispatch_unconfirmed";
-  if (!possiblyUsed) return { usageStatus: "not_used", codexUsage: zero() };
-  if (!row.delta) return { usageStatus: "unavailable", codexUsage: null };
-  return { usageStatus: row.usage_quality === "complete" ? "complete" : "partial", codexUsage: JSON.parse(row.delta) as TokenCounts };
-}
-
-export function summarizeExecutions(rows: ExecutionRow[]): UsageSummary {
-  const codex = rows.filter((row) => row.provider === "codex");
-  const requested = codex.filter((row) => executionUsage(row).usageStatus !== "not_used");
-  const contributing = requested.filter((row) => row.delta !== null);
-  const missing = requested.filter((row) => executionUsage(row).usageStatus !== "complete").length;
-  let totals: TokenCounts | null = requested.length === 0 ? zero() : contributing.length === 0 ? null : zero();
-  if (contributing.length) {
-    const values = contributing.map((row) => JSON.parse(row.delta!) as TokenCounts);
-    totals = Object.fromEntries(countKeys.flatMap((key) => values.every((value) => value[key] !== undefined)
-      ? [[key, values.reduce((sum, value) => sum + value[key]!, 0)]] : [])) as TokenCounts;
-  }
-  return { usageStatus: !requested.length ? "not_used" : !contributing.length ? "unavailable" : missing ? "partial" : "complete",
-    codexUsage: totals, missingExecutions: missing, executions: codex.length,
-    pendingExecutions: codex.filter((row) => active(row.status)).length };
-}
-
 /** Work/task accounting is separate from model sessions. No model calls occur here. */
 export class WorkLedger {
   readonly database: DatabaseHandle;
   private readonly ownsDatabase: boolean;
+  private savedUsage?: Statement<[string, string, string], string | null>;
   constructor(readonly stateDir: string, borrowedDatabase?: DatabaseHandle) {
     this.database = borrowedDatabase ?? openDatabase(stateDir);
     this.ownsDatabase = !borrowedDatabase;
@@ -119,7 +89,7 @@ export class WorkLedger {
   project(root: string, name?: string): ProjectRow {
     if (name !== undefined && (!name.trim() || name.length > 200)) throw new Error("Project name must contain 1–200 characters.");
     const canonical = canonicalExecutionRoot(root);
-    const projectId = `prj_${digest(canonical).slice(0, 24)}`;
+    const projectId = projectIdForRoot(canonical);
     this.db.prepare("insert or ignore into console_projects(id, root, name, created_at) values (?,?,?,?)")
       .run(projectId, canonical, basename(root), now());
     if (name !== undefined) this.db.prepare("update console_projects set name = ? where id = ?").run(name.trim(), projectId);
@@ -130,26 +100,32 @@ export class WorkLedger {
     if (!row) throw new Error("Project not found.");
     return row;
   }
-  projects(): ProjectRow[] { return this.db.prepare("select * from console_projects order by name, id").all() as ProjectRow[]; }
-
   begin(input: { root: string; workspaceId?: string; workItemId: string; runKey: string; title: string; origin: WorkOrigin }): WorkRunRow {
     for (const key of [input.workItemId, input.runKey]) if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/.test(key)) throw new Error("Invalid work identity.");
     const title = input.title.trim().slice(0, 200);
     if (!title) throw new Error("A work title is required.");
-    return this.db.transaction(() => {
+    const identity = (projectId: string) => ({
+      itemId: `work_${digest([projectId, input.workItemId]).slice(0, 24)}`,
+      requestHash: digest([projectId, input.workItemId, input.runKey, title, input.workspaceId ?? null, input.origin]),
+    });
+    const readRun = this.db.prepare<[string, string], WorkRunRow>("select * from console_work_runs where item_id=? and run_key=?");
+    const replay = ({ itemId, requestHash }: ReturnType<typeof identity>) => {
+      const existing = readRun.get(itemId, input.runKey);
+      if (existing && existing.request_hash !== requestHash) throw new Error("Work request key belongs to different inputs.");
+      return existing;
+    };
+    // A replay can use the committed row while another connection is writing.
+    const committedKey = identity(projectIdForRoot(canonicalExecutionRoot(input.root)));
+    return replay(committedKey) ?? this.db.transaction(() => {
       const project = this.project(input.root);
-      const itemId = `work_${digest([project.id, input.workItemId]).slice(0, 24)}`;
-      const requestHash = digest([project.id, input.workItemId, input.runKey, title, input.workspaceId ?? null, input.origin]);
-      const existing = this.db.prepare("select * from console_work_runs where item_id=? and run_key=?").get(itemId, input.runKey) as WorkRunRow | undefined;
-      if (existing) {
-        if (existing.request_hash !== requestHash) throw new Error("Work request key belongs to different inputs.");
-        return existing;
-      }
+      const key = identity(project.id);
+      const existing = replay(key);
+      if (existing) return existing;
       this.db.prepare("insert or ignore into console_work_items(id,project_id,item_key,title,created_at) values (?,?,?,?,?)")
-        .run(itemId, project.id, input.workItemId, title, now());
+        .run(key.itemId, project.id, input.workItemId, title, now());
       const runId = id("run");
       this.db.prepare(`insert into console_work_runs(id,project_id,item_id,workspace_id,run_key,request_hash,origin,created_at)
-        values(?,?,?,?,?,?,?,?)`).run(runId, project.id, itemId, input.workspaceId ?? null, input.runKey, requestHash, JSON.stringify(input.origin), now());
+        values(?,?,?,?,?,?,?,?)`).run(runId, project.id, key.itemId, input.workspaceId ?? null, input.runKey, key.requestHash, JSON.stringify(input.origin), now());
       return this.run(runId);
     }).immediate();
   }
@@ -164,6 +140,20 @@ export class WorkLedger {
     if (this.getProject(row.project_id).root !== canonicalExecutionRoot(root) ||
       (row.workspace_id !== null && row.workspace_id !== workspaceId)) throw new Error("Work run is outside this workspace scope.");
     return row;
+  }
+
+  agentWorkRun(input: { agentId: string; root: string; workspaceId?: string; workRunId?: string; workItemId?: string }): WorkRunRow {
+    this.assertAgentUsable(input.agentId);
+    if (input.workRunId) return this.requireScope(input.workRunId, input.root, input.workspaceId);
+    const latest = this.latestExecution(input.agentId);
+    const previous = latest && this.run(latest.run_id);
+    if (previous?.status === "running" && JSON.parse(previous.origin).entryPoint === "devspace_cli") {
+      return this.requireScope(previous.id, input.root, input.workspaceId);
+    }
+    return this.begin({ root: input.root, workspaceId: input.workspaceId,
+      workItemId: input.workItemId ?? `agent-${input.agentId}`, runKey: `cli-${randomUUID()}`,
+      title: `DevSpace · ${input.workItemId ?? input.agentId}`.slice(0, 160),
+      origin: { entryPoint: "devspace_cli", evidence: "server_entry" } });
   }
   touch(runId: string): void { this.db.prepare("update console_work_runs set revision=revision+1 where id=?").run(runId); }
 
@@ -221,14 +211,11 @@ export class WorkLedger {
       .run(executionId, response, createHash("sha256").update(response).digest("hex"), Buffer.byteLength(response));
   }
 
-  successfulExecution(agentId: string, runId: string) {
-    return this.db.prepare(`select e.id executionId,e.run_id workRunId,e.provider_turn_id providerTurnId,
-      e.managed_thread_id managedThreadId,e.finished_at finishedAt,r.sha256,r.bytes,
-      r.execution_id is not null responseAvailable from console_executions e
+  latestSuccessfulResponse(agentId: string, runId: string) {
+    return this.db.prepare(`select e.id as executionId, r.response from console_executions e
       left join execution_responses r on r.execution_id=e.id
       where e.agent_id=? and e.run_id=? and e.status='completed' order by e.rowid desc limit 1`)
-      .get(agentId, runId) as { executionId: string; workRunId: string; providerTurnId: string | null;
-        managedThreadId: string | null; finishedAt: string | null; sha256: string | null; bytes: number | null; responseAvailable: number } | undefined;
+      .get(agentId, runId) as { executionId: string; response: string | null } | undefined;
   }
 
   providerNotRequested(executionId: string): void {
@@ -241,12 +228,14 @@ export class WorkLedger {
 
   reconcileInterruptedExecutions(): number {
     return this.db.transaction(() => {
-      const rows = this.db.prepare("select * from console_executions where status in ('starting','queued','running')").all() as ExecutionRow[];
-      for (const row of rows) {
-        this.db.prepare("update console_executions set status='reconciliation_required',finished_at=? where id=?").run(now(), row.id);
-        this.db.prepare("update console_work_runs set status='reconciliation_required',revision=revision+1 where id=?").run(row.run_id);
-      }
-      return rows.length;
+      const pending = "status in ('starting','queued','running')";
+      const runs = this.db.prepare(`select run_id, count(*) as count from console_executions where ${pending} group by run_id`)
+        .all() as { run_id: string; count: number }[];
+      if (!runs.length) return 0;
+      const changed = this.db.prepare(`update console_executions set status='reconciliation_required',finished_at=? where ${pending}`).run(now());
+      const markRun = this.db.prepare("update console_work_runs set status='reconciliation_required',revision=revision+? where id=?");
+      for (const { run_id, count } of runs) markRun.run(count, run_id);
+      return changed.changes;
     }).immediate();
   }
   assertAgentUsable(agentId: string): void {
@@ -270,19 +259,28 @@ export class WorkLedger {
         .run(threadKey, run.project_id, execution.agent_id, observation.instanceId, observation.threadId,
           observation.createdHere ? 1 : 0, observation.identityVerified ? 1 : 0, run.origin,
           observation.title ?? this.sessionTitle(run.id, execution.agent_id), observation.createdHere ? 0 : 1, now(), now());
-      const prior = this.db.prepare("select * from console_executions where managed_thread_id=? and id!=? order by rowid desc")
-        .all(threadKey, executionId) as ExecutionRow[];
-      const knownIds = new Set(prior.flatMap((row) => row.provider_turn_id ? [row.provider_turn_id] : []));
       const ids = observation.priorTurnIds;
-      const cleanHistory = ids !== null && observation.priorTurnsClosed &&
-        ids.length === knownIds.size && ids.every((value) => knownIds.has(value));
-      const external = ids !== null && ids.some((value) => !knownIds.has(value));
-      if (external) this.db.prepare("update console_threads set external_activity=1,revision=revision+1,updated_at=? where id=?").run(now(), threadKey);
       let baseline: TokenCounts | null = observation.createdHere && ids?.length === 0 ? zero() : null;
-      let reason = baseline ? "new_managed_thread" : external ? "unmapped_external_turns" : "unverified_history_boundary";
-      const last = prior[0];
-      if (!baseline && cleanHistory && last?.provider_finished && last.cumulative && last.usage_quality === "complete") {
-        baseline = JSON.parse(last.cumulative) as TokenCounts; reason = "continuous_managed_history";
+      let reason = baseline ? "new_managed_thread" : "unverified_history_boundary";
+      if (ids && !baseline) {
+        const unmatched = new Set(ids);
+        const distinct = unmatched.size === ids.length;
+        const currentTurn = execution.managed_thread_id === threadKey ? execution.provider_turn_id : null;
+        const known = this.db.prepare(`select provider_turn_id from console_executions
+          where managed_thread_id=? and provider_turn_id is not null and provider_turn_id<>''`).pluck().all(threadKey) as string[];
+        for (const turnId of known) if (turnId !== currentTurn) unmatched.delete(turnId);
+        if (unmatched.size) {
+          this.db.prepare("update console_threads set external_activity=1,revision=revision+1,updated_at=? where id=?").run(now(), threadKey);
+          reason = "unmapped_external_turns";
+        } else if (observation.priorTurnsClosed && distinct && ids.length === known.length - Number(Boolean(currentTurn))) {
+          const last = this.db.prepare(`select provider_finished,cumulative,usage_quality from console_executions
+            where managed_thread_id=? and id!=? order by rowid desc limit 1`).get(threadKey, executionId) as
+            Pick<ExecutionRow, "provider_finished" | "cumulative" | "usage_quality"> | undefined;
+          if (last?.provider_finished && last.cumulative && last.usage_quality === "complete") {
+            baseline = JSON.parse(last.cumulative) as TokenCounts;
+            reason = "continuous_managed_history";
+          }
+        }
       }
       this.db.prepare("update console_executions set managed_thread_id=?,baseline=?,boundary_reason=? where id=?")
         .run(threadKey, baseline ? JSON.stringify(baseline) : null, reason, executionId);
@@ -324,42 +322,39 @@ export class WorkLedger {
     this.touch(row.run_id);
   }
   usage(executionId: string, observation: AgentUsageObservation): void {
+    const total = observation.total;
+    const recordedTotal = JSON.stringify(total);
+    const savedUsage = this.savedUsage ??= this.db.prepare<[string, string, string], string | null>(
+      `select e.cumulative from console_executions e join console_threads t on t.id=e.managed_thread_id
+        where e.id=? and e.provider_turn_id=? and t.thread_id=?`).pluck();
+    if (savedUsage.get(executionId, observation.turnId, observation.threadId) === recordedTotal) return;
     this.db.transaction(() => {
       const execution = this.execution(executionId);
       if (!execution.managed_thread_id || execution.provider_turn_id !== observation.turnId) return;
       const thread = this.thread(execution.managed_thread_id);
       if (thread.thread_id !== observation.threadId) return;
-      const total = observation.total;
       if (![total.inputTokens, total.outputTokens, total.totalTokens].every((value) => Number.isSafeInteger(value) && value >= 0)) return;
+      if (execution.cumulative === recordedTotal) return;
       const previous = execution.cumulative ? JSON.parse(execution.cumulative) as TokenCounts : undefined;
       if (previous && (total.totalTokens < previous.totalTokens || total.inputTokens < previous.inputTokens || total.outputTokens < previous.outputTokens)) return;
-      if (execution.cumulative === JSON.stringify(total)) return;
-      const baseline = execution.baseline ? JSON.parse(execution.baseline) as TokenCounts : undefined;
-      let delta: TokenCounts | null = null;
-      if (baseline && ["inputTokens", "outputTokens", "totalTokens"].every((key) => total[key as keyof TokenCounts]! >= baseline[key as keyof TokenCounts]!)) {
-        delta = Object.fromEntries(countKeys.flatMap((key) => {
-          const initial = baseline[key] ?? (execution.boundary_reason === "new_managed_thread" ? 0 : undefined);
-          return initial !== undefined && total[key] !== undefined && total[key]! >= initial ? [[key, total[key]! - initial]] : [];
-        })) as TokenCounts;
-      }
+      const baseline = execution.baseline ? JSON.parse(execution.baseline) as TokenCounts : null;
+      const delta = usageDelta(total, baseline, execution.boundary_reason === "new_managed_thread");
       this.db.prepare("update console_executions set cumulative=?,delta=?,usage_quality=? where id=?")
-        .run(JSON.stringify(total), delta ? JSON.stringify(delta) : null, delta ? (execution.provider_finished ? "complete" : "partial") : "unavailable", executionId);
+        .run(recordedTotal, delta ? JSON.stringify(delta) : null, delta ? (execution.provider_finished ? "complete" : "partial") : "unavailable", executionId);
       this.touch(execution.run_id);
       // If a predecessor's terminal usage arrived late, correct its direct successor's
       // saved baseline instead of billing that predecessor a second time to the successor.
       if (previous) {
-        const followers = this.db.prepare(`select * from console_executions where managed_thread_id=? and id!=?
-          and baseline=? and boundary_reason='continuous_managed_history'`)
-          .all(execution.managed_thread_id, executionId, JSON.stringify(previous)) as ExecutionRow[];
+        const followers = this.db.prepare(`select id,run_id,cumulative,provider_finished from console_executions
+          where managed_thread_id=? and id!=? and baseline=? and boundary_reason='continuous_managed_history'`)
+          .all(execution.managed_thread_id, executionId, JSON.stringify(previous)) as
+          Pick<ExecutionRow, "id" | "run_id" | "cumulative" | "provider_finished">[];
+        if (!followers.length) return;
+        const update = this.db.prepare("update console_executions set baseline=?,delta=?,usage_quality=? where id=?");
         for (const follower of followers) {
-          const cumulative = follower.cumulative ? JSON.parse(follower.cumulative) as TokenCounts : null;
-          let corrected: TokenCounts | null = null;
-          if (cumulative && ["inputTokens", "outputTokens", "totalTokens"].every((key) => cumulative[key as keyof TokenCounts]! >= total[key as keyof TokenCounts]!)) {
-            corrected = Object.fromEntries(countKeys.flatMap((key) => cumulative[key] !== undefined && total[key] !== undefined && cumulative[key]! >= total[key]!
-              ? [[key, cumulative[key]! - total[key]!]] : [])) as TokenCounts;
-          }
-          this.db.prepare("update console_executions set baseline=?,delta=?,usage_quality=? where id=?")
-            .run(JSON.stringify(total), corrected ? JSON.stringify(corrected) : null, corrected ? (follower.provider_finished ? "complete" : "partial") : "unavailable", follower.id);
+          const corrected = follower.cumulative ? usageDelta(JSON.parse(follower.cumulative) as TokenCounts, total) : null;
+          update.run(recordedTotal, corrected ? JSON.stringify(corrected) : null,
+            corrected ? (follower.provider_finished ? "complete" : "partial") : "unavailable", follower.id);
           this.touch(follower.run_id);
         }
       }
@@ -371,69 +366,14 @@ export class WorkLedger {
     this.touch(row.run_id);
   }
   endExecution(executionId: string, status: string): void {
-    const row = this.execution(executionId);
-    this.db.prepare("update console_executions set status=?,finished_at=? where id=?").run(status, now(), executionId);
-    if (row.provider === "codex" && status === "completed" && !row.requested && !row.delta) {
-      this.db.prepare("update console_executions set usage_quality='unavailable',boundary_reason='missing_lifecycle_events' where id=?").run(executionId);
-    }
-    this.touch(row.run_id);
-  }
-
-  executions(runId: string): ExecutionRow[] {
-    return this.db.prepare("select * from console_executions where run_id=? order by rowid").all(runId) as ExecutionRow[];
-  }
-  receipt(runId: string) {
-    const run = this.run(runId); const executions = this.executions(runId);
-    const summary = summarizeExecutions(executions);
-    const threadIds = [...new Set(executions.flatMap((execution) => execution.managed_thread_id ? [execution.managed_thread_id] : []))];
-    const createdThreads = threadIds.filter((threadKey) => {
-      const first = this.db.prepare("select run_id from console_executions where managed_thread_id=? order by rowid limit 1").get(threadKey) as { run_id: string } | undefined;
-      return first?.run_id === runId && this.thread(threadKey).created_here === 1;
-    }).length;
-    return { workItemId: run.item_id, workRunId: run.id, projectId: run.project_id, title: run.title,
-      executionStatus: run.status, acceptanceStatus: run.acceptance, ...summary,
-      codexThreads: threadIds.length, codexThreadsCreated: createdThreads,
-      codexThreadsReused: threadIds.length - createdThreads, receiptRevision: run.revision,
-      accountingScope: "managed_codex_executions",
-      evidence: JSON.parse(run.evidence) as Evidence[],
-      origin: JSON.parse(run.origin) as WorkOrigin, finishedAt: run.finished_at,
-      note: "Provider token observations, not a subscription balance or invoice. Cache input and reasoning output are already included in totals. Missing boundaries are never counted as zero." };
-  }
-  finish(runId: string, input: { status: "completed" | "failed" | "cancelled"; acceptance: "passed" | "failed" | "not_applicable";
-    summary: string; evidence: Evidence[] }): ReturnType<WorkLedger["receipt"]> {
-    return this.db.transaction(() => {
-      const run = this.run(runId);
-      const evidence = validateEvidence(input.evidence);
-      if (input.acceptance === "passed" && !evidence.some((entry) => entry.outcome === "passed")) throw new Error("Passing acceptance requires explicit evidence, not just a model final response.");
-      if (input.acceptance === "passed" && (input.status !== "completed" || evidence.some((entry) => entry.outcome === "failed"))) {
-        throw new Error("Failed work/evidence cannot be recorded as passing acceptance.");
-      }
-      if (run.status !== "running") {
-        if (run.status !== input.status || run.acceptance !== input.acceptance || run.summary !== input.summary || run.evidence !== JSON.stringify(evidence)) throw new Error("Closed work receipt cannot be silently rewritten.");
-        return this.receipt(runId);
-      }
-      if (this.executions(runId).some((execution) => active(execution.status))) throw new WorkFinishBlockedError("active_execution", "Managed agent executions are not terminal.");
-      if (this.db.prepare("select id from console_operations where run_id=? and status in ('starting','queued','running')").get(runId)) throw new WorkFinishBlockedError("active_operation", "Managed operations are still active.");
-      const project = this.getProject(run.project_id);
-      // Keep admission evidence and the terminal write in this immediate transaction.
-      // Only a currently active execution can prove foreign ownership. In particular,
-      // endExecution precedes release: a completed latest record is not such proof.
-      const claims = this.db.prepare(`select kind, agent_id, checkout_root, acquired_at from execution_claims
-        union all select kind, agent_id, checkout_root, null as acquired_at from execution_waiters where expires_at_ms > ?`)
-        .all(Date.now()) as { kind: string; agent_id: string | null; checkout_root: string; acquired_at: string | null }[];
-      for (const claim of claims) {
-        if (!overlaps(project.root, claim.checkout_root)) continue;
-        const execution = claim.kind === "agent" && claim.agent_id ? this.latestExecution(claim.agent_id) : undefined;
-        const owner = execution ? this.run(execution.run_id) : undefined;
-        if (execution && owner && owner.id !== runId && owner.status === "running" && active(execution.status)
-          && this.getProject(owner.project_id).root === claim.checkout_root
-          && (claim.acquired_at === null || Date.parse(execution.created_at) <= Date.parse(claim.acquired_at))) continue;
-        throw new WorkFinishBlockedError(owner?.id === runId ? "same_run_claim" : "unproven_claim",
-          "Source or process claims/waiters remain without proven active foreign ownership; reconcile them before finishing.");
-      }
-      this.db.prepare("update console_work_runs set status=?,acceptance=?,summary=?,evidence=?,finished_at=?,revision=revision+1 where id=?")
-        .run(input.status, input.acceptance, input.summary.slice(0, 4000), JSON.stringify(evidence), now(), runId);
-      return this.receipt(runId);
+    this.db.transaction(() => {
+      const missingUsage = "provider='codex' and @status='completed' and requested=0 and coalesce(delta,'')=''";
+      const row = this.db.prepare(`update console_executions set status=@status,finished_at=@finished,
+        usage_quality=case when ${missingUsage} then 'unavailable' else usage_quality end,
+        boundary_reason=case when ${missingUsage} then 'missing_lifecycle_events' else boundary_reason end
+        where id=@executionId returning run_id`).get({ status, finished: now(), executionId }) as Pick<ExecutionRow, "run_id"> | undefined;
+      if (!row) throw new Error("Execution not found.");
+      this.touch(row.run_id);
     }).immediate();
   }
 
@@ -442,78 +382,7 @@ export class WorkLedger {
     if (!row) throw new Error("Managed thread not found.");
     return row;
   }
-  threadRuns(threadKey: string): WorkRunRow[] {
-    return this.db.prepare(`select distinct r.* from console_work_runs r join console_executions e on e.run_id=r.id where e.managed_thread_id=?`)
-      .all(threadKey) as WorkRunRow[];
-  }
-  threads(projectId: string): ManagedThreadRow[] {
-    return this.db.prepare("select * from console_threads where project_id=? order by updated_at desc,id").all(projectId) as ManagedThreadRow[];
-  }
-  expectedTurnIds(threadKey: string): string[] {
-    return (this.db.prepare("select provider_turn_id as id from console_executions where managed_thread_id=? and provider_turn_id is not null").all(threadKey) as { id: string }[]).map((row) => row.id);
-  }
-  protectThread(projectId: string, threadKey: string, protect: boolean): void {
-    const thread = this.thread(threadKey);
-    if (thread.project_id !== projectId) throw new Error("Thread is outside this project.");
-    this.db.prepare("update console_threads set protected=?,revision=revision+1,updated_at=? where id=?").run(protect ? 1 : 0, now(), threadKey);
-  }
-  listRuns(projectId: string, options: { limit?: number; offset?: number; source?: string; status?: string; after?: string; compact?: boolean } = {}) {
-    const limit = Math.min(100, Math.max(1, options.limit ?? 50)); const offset = Math.max(0, options.offset ?? 0);
-    const rows = this.db.prepare(`select r.*,i.title from console_work_runs r join console_work_items i on r.item_id=i.id
-      where r.project_id=? and (?='' or r.status=?) and (?='' or r.created_at>=?)
-      and (?='' or json_extract(r.origin,'$.entryPoint')=?) order by r.created_at desc,r.id limit ? offset ?`)
-      .all(projectId, options.status ?? "", options.status ?? "", options.after ?? "", options.after ?? "",
-        options.source ?? "", options.source ?? "", limit + 1, offset) as WorkRunRow[];
-    const page = rows.slice(0, limit);
-    const entries = options.compact ? page.map((row) => ({
-      workRunId: row.id, workItemId: row.item_id, title: row.title, executionStatus: row.status,
-      acceptanceStatus: row.acceptance, receiptRevision: row.revision, createdAt: row.created_at, finishedAt: row.finished_at,
-    })) : page.map((row) => ({ ...this.receipt(row.id), createdAt: row.created_at }));
-    return { entries,
-      nextOffset: rows.length > limit ? offset + limit : null };
-  }
-  detail(projectId: string, runId: string) {
-    const run = this.run(runId); if (run.project_id !== projectId) throw new Error("Run is outside this project.");
-    return { ...this.receipt(runId), summary: run.summary, evidence: JSON.parse(run.evidence) as Evidence[],
-      operations: this.db.prepare("select id,kind,label,status,evidence,created_at,finished_at from console_operations where run_id=? order by created_at").all(runId),
-      turns: this.executions(runId).map((row) => ({ executionId: row.id, agentId: row.agent_id, providerTurnId: row.provider_turn_id,
-        managedThreadId: row.managed_thread_id, status: row.status, ...executionUsage(row), boundary: row.boundary_reason,
-        requestedModel: row.requested_model, requestedEffort: row.requested_effort, createdAt: row.created_at, finishedAt: row.finished_at })) };
-  }
-  projectUsage(projectId: string, after = "") {
-    const rows = this.db.prepare(`select e.* from console_executions e join console_work_runs r on r.id=e.run_id where r.project_id=? and r.created_at>=?`)
-      .all(projectId, after) as ExecutionRow[];
-    const runs = this.db.prepare("select id,status,acceptance from console_work_runs where project_id=? and created_at>=?").all(projectId, after) as { id: string; status: string; acceptance: string }[];
-    const missing = new Set(rows.filter((row) => row.provider === "codex" && ["unavailable", "partial"].includes(executionUsage(row).usageStatus)).map((row) => row.run_id));
-    return { ...summarizeExecutions(rows), taskCount: runs.length,
-      activeTasks: runs.filter((run) => run.status === "running").length,
-      pendingAcceptance: runs.filter((run) => run.acceptance === "pending").length,
-      needsAttention: runs.filter((run) => ["failed", "reconciliation_required"].includes(run.status) || run.acceptance === "failed" || (run.status !== "running" && missing.has(run.id))).length,
-      dateBasis: "work_run_created_at" };
-  }
 
-  /** Imports association only: historical provider IDs are not proof of exclusive ownership. */
-  importLegacy(root: string): void {
-    const project = this.project(root);
-    const records = this.db.prepare(`select id,workspace_root,workspace_id,provider_session_id,provider,created_at from local_agent_sessions
-      where ${process.platform === "win32" ? "lower(workspace_root)=lower(?)" : "workspace_root=?"} and status in ('idle','error','stopped')`)
-      .all(root) as { id: string; workspace_root: string; workspace_id: string | null; provider_session_id: string | null; provider: string; created_at: string }[];
-    for (const record of records) {
-      if (this.db.prepare("select id from console_executions where agent_id=? limit 1").get(record.id)) continue;
-      const run = this.begin({ root, workspaceId: record.workspace_id ?? undefined, workItemId: `legacy-${record.id}`, runKey: "historical",
-        title: `历史 DevSpace 会话 · ${record.id}`, origin: { entryPoint: "legacy_unknown", evidence: "historical_association" } });
-      const executionId = this.beginExecution({ runId: run.id, agentId: record.id, provider: record.provider });
-      if (record.provider_session_id && record.provider === "codex") {
-        this.attachThread(executionId, { instanceId: "legacy-unverified", identityVerified: false, threadId: record.provider_session_id,
-          createdHere: false, priorTurnIds: null, priorTurnsClosed: false, title: "历史会话（创建来源待核实）" });
-        this.requestStarted(executionId);
-      }
-      this.endExecution(executionId, "reconciliation_required");
-      this.db.prepare("update console_work_runs set status='reconciliation_required',summary=? where id=?")
-        .run("历史记录仅能证明 DevSpace 关联；实际创建来源、执行边界与完整用量未确认，不自动归档。", run.id);
-    }
-    void project;
-  }
 }
 
 export function validateEvidence(value: Evidence[]): Evidence[] {

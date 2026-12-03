@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { OAuthRegisteredClientsStore } from "@modelcontextprotocol/sdk/server/auth/clients.js";
 import { InvalidRequestError } from "@modelcontextprotocol/sdk/server/auth/errors.js";
 import type { OAuthClientInformationFull } from "@modelcontextprotocol/sdk/shared/auth.js";
+import type Database from "better-sqlite3";
 import { openDatabase, type DatabaseHandle } from "./db/client.js";
 
 export interface PersistedAccessTokenRecord {
@@ -43,6 +44,7 @@ function redirectHostAllowed(redirectUri: string, allowedHosts: string[]): boole
 
 export class SqliteOAuthStore {
   private readonly database: DatabaseHandle;
+  private accessToken?: Database.Statement<[string], Parameters<typeof rowToAccessTokenRecord>[0]>;
 
   constructor(stateDir: string) {
     this.database = openDatabase(stateDir);
@@ -103,18 +105,10 @@ export class SqliteOAuthStore {
   }
 
   getAccessToken(tokenHash: string): PersistedAccessTokenRecord | undefined {
-    const row = this.database.sqlite
-      .prepare(
-        "select client_id, scopes_json, expires_at, resource from oauth_access_tokens where token_hash = ?",
-      )
-      .get(tokenHash) as
-      | {
-          client_id: string;
-          scopes_json: string;
-          expires_at: number;
-          resource: string | null;
-        }
-      | undefined;
+    const select = this.accessToken ??= this.database.sqlite.prepare<[string], Parameters<typeof rowToAccessTokenRecord>[0]>(
+      "select client_id, scopes_json, expires_at, resource from oauth_access_tokens where token_hash = ?",
+    );
+    const row = select.get(tokenHash);
 
     return row ? rowToAccessTokenRecord(row) : undefined;
   }

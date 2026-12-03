@@ -10,6 +10,7 @@ import { DocumentArrayReplyBudget } from "./native-document-budget.js";
 import { DocumentSnapshotCache, documentSnapshotBytes, type DocumentSnapshotCacheOptions } from "./native-document-snapshots.js";
 
 const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+const FILE_READ_CHUNK_BYTES = 256 * 1024;
 const MAX_EXPANDED_DOCX_BYTES = 40 * 1024 * 1024;
 const MAX_XML_CHARS = 10_000_000;
 const MAX_BATCH_BYTES = 2 * 1024 * 1024;
@@ -52,7 +53,9 @@ type PreparedBody = { kind: "read"; result: string }
 export type DocumentPreparedResult = PreparedBody & { metrics: DocumentPrepareMetrics };
 export { documentReply };
 const sha256 = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
-const isEdit = (action: DocumentAction): boolean => ["cell_set", "cells_set", "text_replace", "pdf_append_blank"].includes(action);
+export function isDocumentEdit(action: DocumentAction): boolean {
+  return action === "cell_set" || action === "cells_set" || action === "text_replace" || action === "pdf_append_blank";
+}
 /** Bound queued/worker input before cloning it; raw string units are a cheap lower bound on JSON UTF-8 bytes. */
 export function validateDocumentInputSize(input: DocumentInput): void {
   const { edits, ...metadata } = input;
@@ -93,29 +96,55 @@ function requireNonempty(value: string | undefined, label: string): string {
   if (!value || value.length > 2_000) throw new Error(`${label} must be 1–2000 characters.`);
   return value;
 }
-export async function loadDocumentSource(path: string, signal?: AbortSignal): Promise<Buffer> {
+export async function loadDocumentSource(path: string, signal?: AbortSignal): Promise<Buffer<ArrayBuffer>> {
   signal?.throwIfAborted();
   const file = await open(path, "r");
   try {
     signal?.throwIfAborted();
     const stats = await file.stat();
     if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
-    const chunks: Buffer[] = []; let total = 0;
-    // Reading one extra byte detects growth without allocating the entire growing file.
+    // A private, zero-filled buffer can be transferred to the read worker.
+    // Leave room to detect growth and cap reads even when the file changes.
+    let bytes = Buffer.alloc(stats.size + 1);
+    let total = 0;
     while (total <= MAX_DOCUMENT_BYTES) {
       signal?.throwIfAborted();
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_DOCUMENT_BYTES + 1 - total));
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      if (total === bytes.length) {
+        const grown = Buffer.alloc(Math.min(MAX_DOCUMENT_BYTES + 1, Math.max(FILE_READ_CHUNK_BYTES, bytes.length * 2)));
+        bytes.copy(grown);
+        bytes = grown;
+      }
+      const { bytesRead } = await file.read(bytes, total, Math.min(FILE_READ_CHUNK_BYTES, bytes.length - total), null);
       if (!bytesRead) break;
-      chunks.push(chunk.subarray(0, bytesRead)); total += bytesRead;
+      total += bytesRead;
     }
     signal?.throwIfAborted();
     if (total > MAX_DOCUMENT_BYTES || (await file.stat()).size > MAX_DOCUMENT_BYTES)
       throw new Error("Document must be a regular file <= 20 MiB.");
-    return Buffer.concat(chunks, total);
+    return bytes.subarray(0, total);
   } finally { await file.close(); }
 }
-async function safeReplace(path: string, bytes: Buffer, source: Buffer, sourceHash: string): Promise<string> {
+async function documentSourceMatches(path: string, source: Buffer): Promise<boolean> {
+  const file = await open(path, "r");
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    if (stats.size !== source.length) return false;
+    const chunk = Buffer.alloc(Math.min(FILE_READ_CHUNK_BYTES, source.length + 1));
+    let offset = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      if (!bytesRead) break;
+      const end = offset + bytesRead;
+      if (!chunk.subarray(0, bytesRead).equals(source.subarray(offset, end))) return false;
+      offset = end;
+    }
+    const size = (await file.stat()).size;
+    if (size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    return offset === source.length && size === source.length;
+  } finally { await file.close(); }
+}
+async function safeReplace(path: string, bytes: Buffer, source: Buffer): Promise<string> {
   if (bytes.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
   const tag = randomUUID();
   const temp = join(dirname(path), `.${basename(path)}.${tag}.tmp`);
@@ -126,7 +155,7 @@ async function safeReplace(path: string, bytes: Buffer, source: Buffer, sourceHa
     // Back up the parsed source, rather than a potentially newer external version.
     await writeFile(backup, source, { flag: "wx" });
     backupCreated = true;
-    if (sha256(await loadDocumentSource(path)) !== sourceHash) throw new Error("Document changed since read; no write performed.");
+    if (!(await documentSourceMatches(path, source))) throw new Error("Document changed since read; no write performed.");
     // Portable last-check/rename, not an OS atomic compare-and-swap against external writers.
     await rename(temp, path);
   } catch (error) {
@@ -211,13 +240,17 @@ function nonBmpProjection(workbook: ExcelJS.Workbook): string | null {
   });
   return entries ? hash.digest("hex") : null;
 }
+async function loadWorkbook(workbook: ExcelJS.Workbook, bytes: Uint8Array): Promise<ExcelJS.Workbook> {
+  // ExcelJS forwards the input to JSZip, which accepts a byte view directly.
+  await workbook.xlsx.load(bytes as unknown as ArrayBuffer);
+  return workbook;
+}
 async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash: string, metrics: DocumentPrepareMetrics): Promise<PreparedBody> {
   if (input.action === "pdf_append_blank") throw new Error("pdf_append_blank applies only to PDF.");
   if (input.action === "text_replace") throw new Error("Use cell_set or cells_set to edit XLSX; bulk text_replace is unsupported.");
   const parseStart = performance.now();
   const { default: ExcelJS } = await import("exceljs");
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(new Uint8Array(bytes).buffer);
+  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes);
   metrics.parse_ms += performance.now() - parseStart;
   const worksheet = input.sheet ? workbook.getWorksheet(input.sheet) : workbook.worksheets[0];
   if (!worksheet) throw new Error("Worksheet not found.");
@@ -243,15 +276,15 @@ async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash:
     for (const item of checked) item.sheet.getCell(item.target.address).value = item.edit.value;
     const unicodeProjection = nonBmpProjection(workbook);
     const serializeStart = performance.now();
-    const output = Buffer.from(await workbook.xlsx.writeBuffer());
+    const encoded = await workbook.xlsx.writeBuffer();
+    const output = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded);
     metrics.serialize_ms += performance.now() - serializeStart;
     if (output.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
     if (unicodeProjection) {
       // ExcelJS/JSZip can split a surrogate pair while serializing long XML strings.
       // Verify only documents at risk; ordinary BMP workbooks retain one parse/save.
       const verifyStart = performance.now();
-      const verified = new ExcelJS.Workbook();
-      await verified.xlsx.load(new Uint8Array(output).buffer);
+      const verified = await loadWorkbook(new ExcelJS.Workbook(), output);
       metrics.parse_ms += performance.now() - verifyStart;
       if (nonBmpProjection(verified) !== unicodeProjection)
         throw new Error("XLSX Unicode integrity check failed after serialization; no write performed.");
@@ -281,7 +314,7 @@ function excelCell(row: ExcelRowView, column: number): ExcelCellSnapshot | undef
 }
 async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelReadView> {
   const { default: ExcelJS } = await import("exceljs");
-  const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(new Uint8Array(bytes).buffer);
+  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes);
   const transient = (): ExcelTransientView => ({ format: "xlsx-transient", sheets: workbook.worksheets.map(sheet => ({
     name: sheet.name, rowCount: sheet.rowCount, columnCount: sheet.columnCount,
     getRow: rowNumber => {
@@ -507,9 +540,9 @@ async function preparePDFEdit(input: DocumentInput, bytes: Buffer, sourceHash: s
   if (input.action !== "pdf_append_blank") throw new Error("PDF in-place editing is not supported; use a PDF-specific page workflow.");
   const parseStart = performance.now();
   const { PDFDocument } = await import("pdf-lib");
-  const pdf = await PDFDocument.load(new Uint8Array(bytes)); pdf.addPage();
+  const pdf = await PDFDocument.load(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)); pdf.addPage();
   metrics.parse_ms += performance.now() - parseStart;
-  const serializeStart = performance.now(); const output = Buffer.from(await pdf.save());
+  const serializeStart = performance.now(); const output = await pdf.save();
   metrics.serialize_ms += performance.now() - serializeStart;
   return { kind: "write", output, sourceHash, response: { pages: pdf.getPageCount() } };
 }
@@ -567,26 +600,26 @@ export class NativeDocumentProcessor {
     this.retain(key, view.format === "xlsx" ? view : { format: "xlsx-bypass" });
     return view;
   }
-  /** Pure preparation: all input bytes come from the host; no filesystem reads or writes occur here. */
-  async prepare(path: string, input: DocumentInput, source: Uint8Array): Promise<DocumentPreparedResult> {
+  /** The caller grants exclusive use of these bytes until preparation settles. */
+  async prepare(path: string, input: DocumentInput, bytes: Buffer): Promise<DocumentPreparedResult> {
     if (this.closed) throw new Error("Native document processor is closed.");
     validateDocumentInputSize(input);
     const ext = extname(path).toLowerCase(); input = { ...input, path };
     if (![".xlsx", ".docx", ".pdf"].includes(ext)) throw new Error("Supported document extensions: .xlsx, .docx, .pdf.");
-    if (source.byteLength > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    if (bytes.length > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
     if (input.expected_sha256 !== undefined && !/^[a-f\d]{64}$/i.test(input.expected_sha256)) throw new Error("expected_sha256 must be a 64-character SHA-256 hex digest.");
-    if (isEdit(input.action) && input.cursor) throw new Error("Read cursors cannot be used for document edits.");
+    const edit = isDocumentEdit(input.action);
+    if (edit && input.cursor) throw new Error("Read cursors cannot be used for document edits.");
     if (ext !== ".xlsx" && (input.range !== undefined || input.paged !== undefined)) throw new Error("range/paged apply only to XLSX.");
     if (ext !== ".pdf" && (input.page_start !== undefined || input.page_end !== undefined)) throw new Error("page_start/page_end apply only to PDF.");
     const metrics: DocumentPrepareMetrics = { hash_ms: 0, parse_ms: 0, serialize_ms: 0, cache_hit: false,
       cache_bytes: 0, cache_entries: 0, cache_hits: 0, cache_misses: 0 };
-    // Own the bytes while asynchronous parsers run; caller mutation cannot change a hashed snapshot.
-    const bytes = Buffer.from(source); const hashStart = performance.now(); const sourceHash = sha256(bytes);
+    const hashStart = performance.now(); const sourceHash = sha256(bytes);
     metrics.hash_ms = performance.now() - hashStart;
     if (input.expected_sha256 && input.expected_sha256.toLowerCase() !== sourceHash) throw new Error("Document SHA-256 changed; no write performed.");
     const scope = cursorScope(path, input); const position = readCursor(input, sourceHash, scope);
     let prepared: PreparedBody;
-    if (isEdit(input.action)) {
+    if (edit) {
       // A cached readonly projection is never suitable as an editable workbook/ZIP/PDF.
       prepared = ext === ".xlsx" ? await prepareExcelEdit(input, bytes, sourceHash, metrics)
         : ext === ".docx" ? await prepareWordEdit(input, bytes, sourceHash, metrics) : await preparePDFEdit(input, bytes, sourceHash, metrics);
@@ -631,10 +664,12 @@ export class NativeDocumentProcessor {
   close(): void { this.closed = true; this.snapshots.clear(); }
 }
 /** Host-only write boundary. Preparation may run in a worker; finalization never uses a parser/cache. */
-export async function finalizeDocumentOperation(path: string, prepared: DocumentPreparedResult, source: Buffer): Promise<string> {
-  if (prepared.kind === "read") return prepared.result;
+export async function finalizeDocumentOperation(path: string, prepared: Extract<DocumentPreparedResult, { kind: "write" }>,
+  source: Buffer): Promise<string> {
   if (source.length > MAX_DOCUMENT_BYTES || sha256(source) !== prepared.sourceHash) throw new Error("Prepared document does not match its source bytes; no write performed.");
-  const output = Buffer.from(prepared.output); if (output.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
+  const { buffer, byteOffset, byteLength } = prepared.output;
+  if (byteLength > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
+  const output = buffer instanceof ArrayBuffer ? Buffer.from(buffer, byteOffset, byteLength) : Buffer.from(prepared.output);
   const currentHash = sha256(output);
   const response = (backup: string): string => {
     const full: Record<string, unknown> = { ...prepared.response, source_sha256: prepared.sourceHash, current_sha256: currentHash, backup };
@@ -645,11 +680,5 @@ export async function finalizeDocumentOperation(path: string, prepared: Document
   };
   // Validate the exact-length backup path before a write, so oversized response metadata cannot fail after replacement.
   response(join(dirname(path), basename(path) + ".00000000-0000-0000-0000-000000000000.bak"));
-  const backup = await safeReplace(path, output, source, prepared.sourceHash); return response(backup);
-}
-const defaultDocumentProcessor = new NativeDocumentProcessor();
-export async function operateDocument(path: string, input: DocumentInput): Promise<string> {
-  const source = await loadDocumentSource(path);
-  const prepared = await defaultDocumentProcessor.prepare(path, input, source);
-  return finalizeDocumentOperation(path, prepared, source);
+  const backup = await safeReplace(path, output, source); return response(backup);
 }

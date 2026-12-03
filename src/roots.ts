@@ -68,14 +68,15 @@ export async function resolveCanonicalAllowedPath(
   inputPath: string,
   cwd: string,
   allowedRoots: string[],
+  resolveRoot: (path: string) => Promise<string> = realpath,
 ): Promise<string> {
   const absolutePath = resolveAllowedPath(inputPath, cwd, allowedRoots);
-  const canonicalPath = await canonicalizePath(absolutePath);
+  const canonicalPath = await canonicalizePath(absolutePath, resolveRoot);
 
   for (const root of allowedRoots) {
     let canonicalRoot: string;
     try {
-      canonicalRoot = await realpath(resolve(expandHomePath(root)));
+      canonicalRoot = await resolveRoot(resolve(expandHomePath(root)));
     } catch (error) {
       if (isMissingPathError(error)) continue;
       throw error;
@@ -98,13 +99,13 @@ export async function resolvePathInsideCanonicalRoot(
   throw new AccessDeniedError(`Path is outside allowed roots: ${inputPath}`);
 }
 
-async function canonicalizePath(path: string): Promise<string> {
+async function canonicalizePath(path: string, resolveRealPath: (path: string) => Promise<string> = realpath): Promise<string> {
   const absolutePath = resolve(expandHomePath(path));
   let candidate = absolutePath;
 
   for (;;) {
     try {
-      const boundaryPath = await realpath(candidate);
+      const boundaryPath = await resolveRealPath(candidate);
       const suffix = relative(candidate, absolutePath);
       return suffix ? resolve(boundaryPath, suffix) : boundaryPath;
     } catch (error) {

@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import type { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
 import { resolveExecutableCommand } from "./local-agent-command.js";
 import { localAgentProviderEnvironment, type SubagentsConfig } from "./local-agent-config.js";
@@ -35,11 +34,6 @@ export function discoverHostAgents(env: NodeJS.ProcessEnv = process.env, config?
   });
 }
 
-export function selectedHostAgent(config: SubagentsConfig, env = process.env): HostAgent | undefined {
-  if (!config.enabled) return undefined;
-  return discoverHostAgents(env, config).find(agent => agent.installed && config.providers.some(p => p.id === agent.id && p.enabled));
-}
-
 export class HostAgentBridge {
   private client?: Client;
   private connecting?: Promise<Client>;
@@ -70,6 +64,10 @@ export class HostAgentBridge {
   }
   private async open(): Promise<Client> {
     if (!this.agent.command) throw new Error(`${this.agent.id} CLI is missing. ${this.agent.install}`);
+    const [{ Client }, { StdioClientTransport }] = await Promise.all([
+      import("@modelcontextprotocol/sdk/client/index.js"),
+      import("@modelcontextprotocol/sdk/client/stdio.js"),
+    ]);
     const transport = new StdioClientTransport({ command: this.agent.command, args: this.agent.args,
       env: Object.fromEntries(Object.entries(this.env).filter((entry): entry is [string, string] => typeof entry[1] === "string")),
       ...(this.cwd ? { cwd: this.cwd } : {}), stderr: "pipe" });

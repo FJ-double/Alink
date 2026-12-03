@@ -1,11 +1,14 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { fileURLToPath } from "node:url";
-import type { LocalAgentRunCallbacks, LocalAgentRunInput, LocalAgentRuntimeContext, LocalAgentTurnControl } from "./local-agent-runtime.js";
+import type { LocalAgentRunCallbacks, LocalAgentRunInput, LocalAgentRunResult, LocalAgentRuntimeContext, LocalAgentTurnControl } from "./local-agent-runtime.js";
 import type { LocalAgentProvider } from "./local-agent-profiles.js";
 import { ProviderCallbackFence, type ProviderIpcEnvelope } from "./provider-turn-ipc.js";
 import { WindowsJobObject } from "./windows-job-object.js";
+import { waitForWindowsRunnerReady } from "./windows-runner-ready.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
+import { loadAlinkConfig } from "./alink-home.js";
 
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
@@ -44,9 +47,12 @@ export interface IsolatedProviderStart {
   /** Fixture only; production callers must use bundled provider-turn-child. */
   fixtureChildPath?: string;
 }
+export type IsolatedProviderPayload = Pick<IsolatedProviderStart, "provider" | "context" | "input" | "providerEnv" | "subagents"> & {
+  alink?: { stateDir: string } | { error: string };
+};
 export type IsolatedProviderResult = {
   ok: boolean;
-  result?: { provider: LocalAgentProvider; providerSessionId: string | null; finalResponse: string; items: unknown[] };
+  result?: LocalAgentRunResult;
   error?: { code: string; message: string; retryable?: boolean };
   proof: ProviderTurnJobProof;
 };
@@ -112,24 +118,8 @@ export class WindowsProviderTurnRunner {
       diagnostic = (diagnostic + chunk.toString("utf8")).slice(-1_000);
     });
     try {
-      await new Promise<void>((resolve, reject) => {
-        const timeout = setTimeout(() => { cleanup(); reject(new Error("PROVIDER_RUNNER_READY_TIMEOUT")); }, 8_000);
-        function cleanup() {
-          clearTimeout(timeout);
-          child.off("message", ready);
-          child.off("exit", dead);
-          child.off("error", failure);
-        }
-        function ready(raw: unknown) {
-          const msg = raw as Partial<ProviderIpcEnvelope>;
-          if (msg?.type !== "READY" || msg.executionId !== input.executionId ||
-              msg.generation !== input.generation || msg.sequence !== 1) return;
-          cleanup(); resolve();
-        }
-        function dead() { cleanup(); reject(new Error(`PROVIDER_RUNNER_PRE_ARM_EXIT: ${diagnostic}`)); }
-        function failure(e: Error) { cleanup(); reject(e); }
-        child.on("message", ready); child.once("exit", dead); child.once("error", failure);
-      });
+      await waitForWindowsRunnerReady(child, input, "PROVIDER_RUNNER_READY_TIMEOUT",
+        () => `PROVIDER_RUNNER_PRE_ARM_EXIT: ${diagnostic}`);
       if (!child.pid) throw new Error("PROVIDER_RUNNER_PID_MISSING");
       const runnerCreatedAt = job.assignVerified(child.pid);
       if (job.activeProcesses() !== 1) throw new Error("PROVIDER_RUNNER_JOB_NOT_EXCLUSIVE");
@@ -152,8 +142,18 @@ export class WindowsProviderTurnRunner {
         }));
       runner = new WindowsProviderTurnRunner(child, job, proof, fence);
       runner.incomingSequence = 1;
-      runner.send("GO", { payload: { provider: input.provider, context: input.context,
-        input: input.input, providerEnv: input.providerEnv, subagents: input.subagents } });
+      const payload: IsolatedProviderPayload = { provider: input.provider, context: input.context,
+        input: input.input, providerEnv: input.providerEnv, subagents: input.subagents };
+      if (process.env.ALINK_RUNTIME === "1") {
+        // Validate against the current dedicated home in the already-warm daemon.
+        // A rejected configuration still settles through the same empty-Job proof.
+        try {
+          payload.alink = { stateDir: loadAlinkConfig().stateDir };
+        } catch (error) {
+          payload.alink = { error: error instanceof Error ? error.message : "Alink configuration is unavailable." };
+        }
+      }
+      runner.send("GO", { payload });
       return runner;
     } catch (error) {
       try { job.terminate(); } catch {}
@@ -231,9 +231,16 @@ export class WindowsProviderTurnRunner {
     return this.draining;
   }
   private async drainJob(): Promise<ProviderTurnJobProof> {
-    // Root exit and stdio close are NOT proof of descendant exit.
-    await delay(100);
-    if (this.job.activeProcesses() > 0) this.job.terminate();
+    const graceEnds = performance.now() + 100;
+    if (this.child.exitCode === null && this.child.signalCode === null) {
+      await once(this.child, "exit", { signal: AbortSignal.timeout(100) }).catch(() => undefined);
+    }
+    // An exited runner can still have descendants. Preserve their grace period.
+    if (this.job.activeProcesses() > 0) {
+      const remaining = graceEnds - performance.now();
+      if (remaining > 0) await delay(remaining);
+      if (this.job.activeProcesses() > 0) this.job.terminate();
+    }
     for (let i = 0; i < 125; i++) {
       if (this.job.activeProcesses() === 0) {
         const proof = { ...this.proof, verifiedAt: new Date().toISOString(), activeProcesses: 0 as const };

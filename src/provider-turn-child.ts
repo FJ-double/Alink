@@ -1,6 +1,5 @@
-import type { LocalAgentRunCallbacks, LocalAgentRunInput, LocalAgentRuntimeContext, LocalAgentTurnControl } from "./local-agent-runtime.js";
-import type { LocalAgentProvider } from "./local-agent-profiles.js";
-import type { SubagentsConfig } from "./local-agent-config.js";
+import type { LocalAgentRunCallbacks, LocalAgentTurnControl } from "./local-agent-runtime.js";
+import type { IsolatedProviderPayload } from "./provider-turn-runner.js";
 import { ProviderCallbackClient, type ProviderCallbackName, type ProviderIpcEnvelope } from "./provider-turn-ipc.js";
 
 /** Per-turn process. Must not import any Provider SDK before receiving GO:
@@ -50,17 +49,14 @@ if (!/^ex_[a-f0-9]{32}$/.test(executionId) || !Number.isSafeInteger(generation) 
     onHistoryHandoff: (value) => required("onHistoryHandoff", value),
   };
   async function run(value: unknown) {
-    const payload = value as { provider?: LocalAgentProvider; context?: LocalAgentRuntimeContext;
-      input?: LocalAgentRunInput; providerEnv?: Record<string, string>; subagents?: SubagentsConfig };
+    const payload = value as IsolatedProviderPayload;
     if (!payload?.provider || !payload.context || !payload.input ||
         payload.context.provider !== payload.provider) throw new Error("Invalid Provider dispatch identity.");
+    if (payload.alink && "error" in payload.alink) throw new Error(payload.alink.error);
     // The actual Provider adapter must be constructed INSIDE the Job, and only after GO.
-    const { createLocalAgentDrivers } = await import("./local-agent-adapters.js");
-    const alinkStateDir = process.env.ALINK_RUNTIME === "1"
-      ? (await import("./alink-home.js")).loadAlinkConfig().stateDir : undefined;
-    const drivers = createLocalAgentDrivers({ env: { ...process.env, ...payload.providerEnv },
-      subagents: payload.subagents, alinkStateDir });
-    const driver = drivers.find((entry) => entry.provider === payload.provider);
+    const { createLocalAgentDriver } = await import("./local-agent-adapters.js");
+    const driver = await createLocalAgentDriver(payload.provider, { env: { ...process.env, ...payload.providerEnv },
+      subagents: payload.subagents, alinkStateDir: payload.alink?.stateDir });
     if (!driver) throw new Error("Unknown Provider adapter.");
     const created = await driver.createRuntime(payload.context);
     if (created.isErr()) {

@@ -2,7 +2,8 @@ import { Worker } from "node:worker_threads";
 import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { finalizeDocumentOperation, loadDocumentSource, validateDocumentInputSize, type DocumentInput, type DocumentPreparedResult } from "./native-documents.js";
+import { DOCUMENT_SNAPSHOT_TTL_MS } from "./native-document-snapshots.js";
+import { finalizeDocumentOperation, isDocumentEdit, loadDocumentSource, validateDocumentInputSize, type DocumentInput, type DocumentPreparedResult } from "./native-documents.js";
 
 export interface DocumentOperationMeasurement {
   operation_id: number;
@@ -24,6 +25,7 @@ export interface NativeDocumentExecutorOptions {
   maxWorkers?: number;
   maxQueue?: number;
   timeoutMs?: number;
+  idleWorkerMs?: number;
   onMeasurement?: (measurement: DocumentOperationMeasurement) => void;
   /** Trusted deployment/test entry point; never accepted from document tool input. */
   workerUrl?: URL;
@@ -34,11 +36,16 @@ export class DocumentExecutorError extends Error {
   constructor(readonly code: string, message: string, options?: ErrorOptions) { super(message, options); this.name = "DocumentExecutorError"; }
 }
 
+export class DocumentCanceledBeforeCommitError extends Error {
+  constructor() { super("Document operation canceled before commit."); this.name = "AbortError"; }
+}
+
 interface WorkerHandle { worker: Worker; exited: Promise<void>; expectedStop: boolean }
 interface WorkerSlot {
   id: number;
   handle?: WorkerHandle;
   stopping?: Promise<void>;
+  idleTimer?: NodeJS.Timeout;
   operation?: Promise<void>;
   job?: Job;
   pending?: { id: number; handle: WorkerHandle; resolve(value: DocumentPreparedResult): void; reject(error: Error): void };
@@ -68,7 +75,7 @@ function integer(value: number | undefined, fallback: number, minimum: number, m
   if (!Number.isInteger(result) || result < minimum || result > maximum) throw new Error(`${name} must be an integer from ${minimum} to ${maximum}.`);
   return result;
 }
-function canceledError(): Error { const error = new Error("Document operation canceled before commit."); error.name = "AbortError"; return error; }
+function canceledError(): Error { return new DocumentCanceledBeforeCommitError(); }
 function timeoutError(): Error { const error = new Error("Document operation timed out before commit."); error.name = "TimeoutError"; return error; }
 function closedError(): Error { return new DocumentExecutorError("DOCUMENT_EXECUTOR_CLOSED", "Document executor is closed."); }
 function workerError(cause?: unknown): Error { return new DocumentExecutorError("DOCUMENT_WORKER_FAILED", "Document worker exited unexpectedly; no write performed.", { cause }); }
@@ -87,6 +94,7 @@ export class NativeDocumentExecutor {
   private readonly measurements: DocumentOperationMeasurement[] = [];
   private readonly maxQueue: number;
   private readonly timeoutMs: number;
+  private readonly idleWorkerMs: number;
   private readonly workerUrl: URL;
   private closed = false;
   private closing?: Promise<void>;
@@ -100,6 +108,7 @@ export class NativeDocumentExecutor {
     this.slots = Array.from({ length: integer(options.maxWorkers, 2, 1, 8, "maxWorkers") }, (_, id) => ({ id }));
     this.maxQueue = integer(options.maxQueue, 8, 0, 64, "maxQueue");
     this.timeoutMs = integer(options.timeoutMs, 60_000, 1, 600_000, "timeoutMs");
+    this.idleWorkerMs = integer(options.idleWorkerMs, DOCUMENT_SNAPSHOT_TTL_MS, 1, 600_000, "idleWorkerMs");
     this.workerUrl = options.workerUrl ?? new URL(import.meta.url.endsWith(".ts") ? "./native-document-worker.ts" : "./native-document-worker.js", import.meta.url);
   }
 
@@ -166,12 +175,15 @@ export class NativeDocumentExecutor {
 
   private availableSlot(path: string): WorkerSlot | undefined {
     const identity = process.platform === "win32" ? path.toLowerCase() : path;
+    const available = (slot: WorkerSlot) => !slot.job && !slot.stopping;
     const assigned = this.affinity.get(identity);
-    if (assigned !== undefined && !this.slots[assigned].job && !this.slots[assigned].stopping) return this.slots[assigned];
+    if (assigned !== undefined && this.slots[assigned].handle && available(this.slots[assigned])) return this.slots[assigned];
     let hash = 0;
     for (let index = 0; index < identity.length; index += 1) hash = (Math.imul(hash, 31) + identity.charCodeAt(index)) >>> 0;
     const preferred = this.slots[hash % this.slots.length];
-    return !preferred.job && !preferred.stopping ? preferred : this.slots.find((slot) => !slot.job && !slot.stopping);
+    if (preferred.handle && available(preferred)) return preferred;
+    return this.slots.find(slot => slot.handle && available(slot)) ??
+      (available(preferred) ? preferred : this.slots.find(available));
   }
 
   private drain(): void {
@@ -182,6 +194,8 @@ export class NativeDocumentExecutor {
       const slot = this.availableSlot(job.affinity);
       if (!slot) return;
       this.queue.shift();
+      clearTimeout(slot.idleTimer);
+      slot.idleTimer = undefined;
       slot.job = job;
       job.slot = slot;
       job.stage = "reading";
@@ -212,7 +226,7 @@ export class NativeDocumentExecutor {
       await job.onStage?.("reading");
       this.check(job);
       let started = performance.now();
-      let source: Buffer;
+      let source: Buffer<ArrayBuffer>;
       try { source = await loadDocumentSource(job.path, job.controller.signal); }
       finally { job.measurement.read_ms = elapsed(started); }
       this.check(job);
@@ -220,10 +234,11 @@ export class NativeDocumentExecutor {
       await job.onStage?.("working");
       this.check(job);
       started = performance.now();
+      const writeAction = isDocumentEdit(job.input.action);
       let prepared: DocumentPreparedResult;
-      try { prepared = await this.prepare(slot, job, source); }
+      // Writes retain the original bytes for the backup and the commit check.
+      try { prepared = await this.prepare(slot, job, writeAction ? Uint8Array.from(source) : source); }
       finally { job.measurement.worker_ms = elapsed(started); }
-      const writeAction = ["cell_set", "cells_set", "text_replace", "pdf_append_blank"].includes(job.input.action);
       if (prepared.kind !== (writeAction ? "write" : "read") || !prepared.metrics || typeof prepared.metrics !== "object" || Array.isArray(prepared.metrics)
         || (prepared.kind === "read" && typeof prepared.result !== "string")
         || (prepared.kind === "write" && (!(prepared.output instanceof Uint8Array) || prepared.output.byteLength > 20 * 1024 * 1024
@@ -241,7 +256,7 @@ export class NativeDocumentExecutor {
       this.check(job);
       job.stage = "finalizing";
       started = performance.now();
-      try { result = await finalizeDocumentOperation(job.path, prepared, source); }
+      try { result = prepared.kind === "read" ? prepared.result : await finalizeDocumentOperation(job.path, prepared, source); }
       finally { job.measurement.finalize_ms = elapsed(started); }
       this.affinity.delete(job.affinity);
       this.affinity.set(job.affinity, slot.id);
@@ -253,6 +268,10 @@ export class NativeDocumentExecutor {
       slot.handle?.worker.unref();
       this.settle(job, result, failure);
       this.drain();
+      if (!this.closed && !slot.job && slot.handle && this.maxQueue > 0) {
+        // Keep the parser and snapshots warm for the lifetime of a cached read.
+        slot.idleTimer = setTimeout(() => { void this.stop(slot, closedError()); }, this.idleWorkerMs).unref();
+      }
     }
   }
 
@@ -263,12 +282,9 @@ export class NativeDocumentExecutor {
     if (job.signal?.aborted) { this.cancel(job, canceledError()); throw job.canceled ?? canceledError(); }
   }
 
-  private prepare(slot: WorkerSlot, job: Job, source: Buffer): Promise<DocumentPreparedResult> {
+  private prepare(slot: WorkerSlot, job: Job, bytes: Uint8Array<ArrayBuffer>): Promise<DocumentPreparedResult> {
     const handle = this.worker(slot);
     handle.worker.ref();
-    // Keep the host source for optimistic finalization/backups. Transfer only
-    // one dedicated copy; queued files have never been loaded.
-    const bytes = Uint8Array.from(source);
     return new Promise((resolvePrepared, reject) => {
       slot.pending = { id: job.id, handle, resolve: resolvePrepared, reject };
       try { handle.worker.postMessage({ id: job.id, path: job.path, input: job.input, bytes }, [bytes.buffer]); }
@@ -320,6 +336,8 @@ export class NativeDocumentExecutor {
   }
 
   private stop(slot: WorkerSlot, error: Error): Promise<void> {
+    clearTimeout(slot.idleTimer);
+    slot.idleTimer = undefined;
     if (slot.stopping) return slot.stopping;
     const handle = slot.handle;
     if (!handle) return Promise.resolve();

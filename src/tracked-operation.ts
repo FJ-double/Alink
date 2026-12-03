@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { digest, WorkLedger } from "./work-ledger.js";
 import { diagnosticError } from "./server-diagnostics.js";
+import type { DatabaseHandle } from "./db/client.js";
 
 export async function trackedWork<T>(stateDir: string, workRunId: string | undefined,
   scope: { root: string; workspaceId: string }, kind: string, action: (operationId?: string) => Promise<T>,
-  metadata?: { argumentFingerprint: string; selectionCount: number; requestKey?: string }): Promise<T> {
+  metadata?: { argumentFingerprint: string; selectionCount: number; requestKey?: string },
+  database?: DatabaseHandle): Promise<T> {
   if (!workRunId) return action();
-  const ledger = new WorkLedger(stateDir);
+  const ledger = new WorkLedger(stateDir, database);
   let operationId: string | undefined;
   try {
     ledger.requireScope(workRunId, scope.root, scope.workspaceId);

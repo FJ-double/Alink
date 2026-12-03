@@ -1,8 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { createMcpExpressApp } from "@modelcontextprotocol/sdk/server/express.js";
-import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelcontextprotocol/sdk/server/auth/router.js";
-import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
-import { resourceUrlFromServerUrl } from "@modelcontextprotocol/sdk/shared/auth-utils.js";
 import { createMcpHandler } from "@modelcontextprotocol/server";
 import { toNodeHandler } from "@modelcontextprotocol/node";
 import type { Response } from "express";
@@ -10,21 +7,22 @@ import type { ServerConfig } from "./config.js";
 import { WorkLedger } from "./work-ledger.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 import { NativeDocumentExecutor } from "./native-document-executor.js";
-import { NativeDocumentJobs } from "./native-document-jobs.js";
-import { SingleUserOAuthProvider } from "./oauth-provider.js";
+import { createAlinkDocumentJobs } from "./native-document-jobs.js";
+import { createAlinkOAuth } from "./alink-oauth.js";
 import { StaticTokenStore } from "./static-token-store.js";
-import { createMcpTokenVerifier, restrictMcpTools, staticTokenAllowedTools } from "./static-token-auth.js";
+import { restrictMcpTools, staticTokenAllowedTools } from "./static-token-auth.js";
 import { compileMcpRegistrationSurface, createModernMcpServerAdapter } from "./mcp-modern-server.js";
 import { ConflictingToolAliasError, normalizeCachedToolCall } from "./mcp-cached-arguments.js";
 import { traceMcpRequest } from "./mcp-request-diagnostics.js";
 import { recordMcpBoundaryError, type ServerDiagnostics } from "./server-diagnostics.js";
-import { logEvent, requestPath, requestIp } from "./logger.js";
+import { logEvent, requestPath, requestIp, shouldLog } from "./logger.js";
 import { registerLiteTools, liteInstructions } from "./tool-surfaces/lite.js";
 import { registerLiteAgentTool } from "./tool-surfaces/lite-agent.js";
 import { registerNativeDocumentTools } from "./tool-surfaces/native-documents.js";
 import { registerSystemProcessTool } from "./tool-surfaces/terminal-sessions.js";
 import { ToolActivityTracker, withTrackedToolHandlers } from "./tool-activity.js";
 import { DEVSPACE_VERSION } from "./version.js";
+import { hasAlinkWork } from "./alink-lifecycle-lock.js";
 
 function rpcError(res: Response, status: number, code: number, message: string) {
   res.status(status).json({ jsonrpc: "2.0", error: { code, message }, id: null });
@@ -35,24 +33,18 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
   if (config.toolMode !== "lite") throw new Error("Alink requires Lite configuration.");
   const app = createMcpExpressApp({ host: config.host,
     ...(config.allowedHosts.includes("*") ? {} : { allowedHosts: config.allowedHosts }) });
-  const mcpUrl = new URL("/mcp", config.publicBaseUrl);
-  const resourceServerUrl = resourceUrlFromServerUrl(mcpUrl);
-  const oauthProvider = new SingleUserOAuthProvider(config.oauth, mcpUrl, config.stateDir);
   const staticTokenStore = config.staticTokens?.enabled ? new StaticTokenStore(config.stateDir) : undefined;
-  const bearerAuth = requireBearerAuth({
-    verifier: createMcpTokenVerifier(oauthProvider, staticTokenStore, resourceServerUrl, config.oauth.scopes[0] ?? "alink"),
-    requiredScopes: [config.oauth.scopes[0] ?? "alink"],
-    resourceMetadataUrl: getOAuthProtectedResourceMetadataUrl(resourceServerUrl),
-  });
+  const { provider: oauthProvider, bearerAuth, router: oauthRouter } = createAlinkOAuth(config, staticTokenStore);
   const managedWindowsCommands = process.platform === "win32" && process.arch === "x64" &&
     process.env.TASKQUAY_EXPERIMENTAL_MANAGED_WINDOWS_COMMANDS !== "0";
   const processSessions = new ProcessSessionManager({ stateDir: config.stateDir, managedWindowsCommands,
     posixCommandRecovery: process.platform === "darwin" || process.platform === "linux",
+    posixAgentRecovery: process.platform === "darwin",
     allowLegacySessionId: managedWindowsCommands, diagnostics: (event, fields, level) => options.diagnostics
       ? options.diagnostics.record(event, fields, level) : logEvent(config.logging, level, event, fields) });
   const tracker = new ToolActivityTracker();
   const documents = new NativeDocumentExecutor();
-  const jobs = new NativeDocumentJobs({ stateDir: config.stateDir });
+  const jobs = createAlinkDocumentJobs(config.stateDir, processSessions);
   const bind = compileMcpRegistrationSurface(target => {
     const tracked = withTrackedToolHandlers(target, tracker.track);
     const server = config.liteAllowedTools === undefined ? tracked : restrictMcpTools(tracked, config.liteAllowedTools);
@@ -84,15 +76,16 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
     });
     next();
   });
-  app.use(mcpAuthRouter({ provider: oauthProvider, issuerUrl:new URL(config.publicBaseUrl),
-    baseUrl:new URL(config.publicBaseUrl), resourceServerUrl, scopesSupported:config.oauth.scopes, resourceName:"Alink" }));
+  app.use(oauthRouter);
   app.get("/healthz", (_req,res) => { res.json({ ok:true, name:"alink" }); });
-  app.all("/mcp", async (req,res) => {
+  app.all("/mcp", (req,res,next) => {
+    if (config.logging.requests && shouldLog(config.logging, "warn")) {
+      traceMcpRequest(req,res,res.locals.requestId,(event,fields,level="info") =>
+        options.diagnostics ? options.diagnostics.record(event,fields,level) : logEvent(config.logging,level,event,fields));
+    }
+    next();
+  }, bearerAuth, async (req,res) => {
     const requestId = res.locals.requestId as string;
-    if (config.logging.requests) traceMcpRequest(req,res,requestId,(event,fields,level="info") =>
-      options.diagnostics ? options.diagnostics.record(event,fields,level) : logEvent(config.logging,level,event,fields));
-    await new Promise<void>((resolve,reject) => bearerAuth(req,res,(error?:unknown)=>error?reject(error):resolve()));
-    if (res.headersSent) return;
     if (!req.auth?.resource || !oauthProvider.isResourceAllowed(req.auth.resource)) {
       rpcError(res,401,-32001,"Unauthorized"); return;
     }
@@ -122,10 +115,7 @@ export function createAlinkServer(config: ServerConfig, options: { diagnostics?:
     try {
       const ledger=new WorkLedger(config.stateDir);
       try {
-        const busy=processSessions.hasActiveSessions || jobs.diagnostics().active>0 ||
-          !!ledger.db.prepare("select 1 from execution_claims limit 1").get() ||
-          !!ledger.db.prepare("select 1 from execution_waiters limit 1").get() ||
-          !!ledger.db.prepare("select 1 from local_agent_sessions where status in ('starting','queued','running') limit 1").get();
+        const busy=processSessions.hasActiveSessions || jobs.diagnostics().active>0 || hasAlinkWork(ledger.db);
         if(!busy) return true;
       } finally {ledger.close();}
     } catch {/* unproven idle state */}

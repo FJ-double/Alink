@@ -23,7 +23,6 @@ production dependency inventory, not inferred from package version ranges.
 | better-sqlite3 | 12.10.0 | MIT |
 | cross-spawn | 7.0.6 | MIT |
 | diff | 8.0.3 | BSD-3-Clause |
-| drizzle-orm | 0.45.2 | Apache-2.0 |
 | exceljs | 4.4.0 | MIT |
 | express | 5.2.1 | MIT |
 | jsonc-parser | 3.3.1 | MIT |
@@ -57,10 +56,19 @@ version-specific notices and the historical review evidence.
   split packaging at https://koffi.dev/migration and the MIT terms at
   https://koffi.dev/.
 
-The inspected archive contains precisely node.exe, koffi.node and
+The inspected Node-only archive contains node.exe, koffi.node and
 better_sqlite3.node as native executable files. This is an inventory and
 notice review, not a reproducible third-party binary build or an independent
 legal opinion.
+
+Local hybrid packages also contain the Alink Go host. Its linked Go module
+versions are listed in `licenses/go/inventory.json`. That directory preserves
+the corresponding cached upstream notices and the Go toolchain notices.
+
+Hybrid candidates built with the optional bundled mutation worker include
+`licenses/mutation-worker/inventory.json` and the original notice files for
+the JavaScript packages represented in that bundle. The SDK's prebuilt
+AJV runtime continues to load from its installed npm package.
 
 ## Providers and distribution scope
 

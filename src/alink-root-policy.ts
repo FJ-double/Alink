@@ -12,20 +12,41 @@ export const liteRootRuleSchema = z.object({
 export type LiteRootRule = z.output<typeof liteRootRuleSchema>;
 export type LitePermission = "read" | "write" | "delete" | "shell" | "agent";
 
-export async function authorizeLitePath(config: ServerConfig, path: string, cwd: string, permission?: LitePermission): Promise<string> {
-  const canonical = await resolveCanonicalAllowedPath(path, cwd, config.allowedRoots);
-  if (!permission || config.liteRootRules === undefined) return canonical;
-  const logical = resolve(cwd, path);
-  const rules = await Promise.all(config.liteRootRules.map(async rule => ({
-    rule, logical: resolve(rule.path), canonical: await realpath(rule.path).catch(() => undefined),
-  })));
-  const permits = (target: string, canonicalView: boolean) => {
-    const matches = rules.flatMap(entry => {
-      const root = canonicalView ? entry.canonical : entry.logical;
-      return root && isPathInsideRoot(target, root) ? [{ rule: entry.rule, depth: canonicalPathIdentity(root).length }] : [];
-    }).sort((a,b) => b.depth - a.depth);
-    return matches.length > 0 && matches.filter(m => m.depth === matches[0]!.depth).every(m => m.rule[permission]);
+function closestRules(target: string, rules: LiteRootRule[], pathOf: (rule: LiteRootRule, index: number) => string | undefined) {
+  let depth = -1;
+  const closest: LiteRootRule[] = [];
+  rules.forEach((rule, index) => {
+    const root = pathOf(rule, index);
+    if (!root || !isPathInsideRoot(target, root)) return;
+    const length = canonicalPathIdentity(root).length;
+    if (length < depth) return;
+    if (length > depth) { closest.length = 0; depth = length; }
+    closest.push(rule);
+  });
+  return closest;
+}
+
+export async function authorizeLitePath(config: ServerConfig, path: string, cwd: string,
+  required?: LitePermission | readonly LitePermission[]): Promise<string> {
+  const rules = config.liteRootRules;
+  if (!required || rules === undefined) return resolveCanonicalAllowedPath(path, cwd, config.allowedRoots);
+  const permissions = typeof required === "string" ? [required] : required;
+  // Share directory resolutions only within this authorization decision.
+  const roots = new Map<string, Promise<string>>();
+  const resolveRoot = (path: string) => {
+    let result = roots.get(path);
+    if (!result) { result = realpath(path); roots.set(path, result); }
+    return result;
   };
-  if (!permits(logical, false) || !permits(canonical, true)) throw new AccessDeniedError("Directory policy denies " + permission + " access.");
+  const canonical = await resolveCanonicalAllowedPath(path, cwd, config.allowedRoots, resolveRoot);
+  const logicalRoots = rules.map(rule => resolve(rule.path));
+  const logical = closestRules(resolve(cwd, path), rules, (_rule, index) => logicalRoots[index]);
+  const physicalRoots = await Promise.all(logicalRoots.map(root => resolveRoot(root).catch(() => undefined)));
+  const physical = closestRules(canonical, rules, (_rule, index) => physicalRoots[index]);
+  for (const permission of permissions) {
+    if (!logical.length || !physical.length || logical.some(rule => !rule[permission]) || physical.some(rule => !rule[permission])) {
+      throw new AccessDeniedError("Directory policy denies " + permission + " access.");
+    }
+  }
   return canonical;
 }

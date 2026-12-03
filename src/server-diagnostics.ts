@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, mkdirSync, renameSync, statSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { errorMonitor } from "node:events";
 import type { Server, IncomingMessage, ServerResponse } from "node:http";
 import { logEvent, shouldLog, type LoggingConfig } from "./logger.js";
@@ -89,8 +89,9 @@ export class ServerDiagnostics {
     const identity = { instanceId: this.instanceId, pid: process.pid, ppid: process.ppid, uptimeMs: Math.round(performance.now() - this.startedAt), ...fields };
     try { logEvent(this.config.logging, level, event, identity); } catch {}
     try {
-      mkdirSync(join(this.config.stateDir, "logs"), { recursive: true });
-      if (existsSync(this.path) && statSync(this.path).size >= 1024 * 1024) renameSync(this.path, `${this.path}.1`);
+      const existing = statSync(this.path, { throwIfNoEntry: false });
+      if (!existing) mkdirSync(dirname(this.path), { recursive: true });
+      else if (existing.size >= 1024 * 1024) renameSync(this.path, `${this.path}.1`);
       appendFileSync(this.path, `${JSON.stringify({ ts: new Date().toISOString(), level, event, ...identity })}\n`, { mode: 0o600 });
     } catch (error) {
       if (!this.writeFailureReported) {

@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { StringDecoder } from "node:string_decoder";
-import { executionContract, type ExecutionContract, resolveShellCommand, terminateProcessTree } from "./process-platform.js";
+import { buildDocumentTextIndex, documentTextOffset, sliceDocumentText, type DocumentTextIndex } from "./native-document-text.js";
+import { executionContract, type ExecutionContract, MAX_PROCESS_YIELD_MS, resolveShellCommand, terminateProcessTree } from "./process-platform.js";
 import { canonicalExecutionRoot, ExecutionCoordinator, type ExecutionClaim } from "./execution-coordinator.js";
 import { WorkLedger } from "./work-ledger.js";
 import { nativePosixBootIdentity, posixGroupAbsent } from "./posix-boot-identity.js";
@@ -14,15 +15,16 @@ import { windowsBootIdentity } from "./windows-boot-identity.js";
 import { ManagedOwnerLease } from "./managed-owner-lease.js";
 import { sweepManagedRecovery } from "./windows-recovery-sweep.js";
 import { recoverCommandClaims } from "./command-claim-recovery.js";
+import { recoverPriorBootAgentClaims } from "./alink-posix-agent-recovery.js";
 import { commandAwaitingArm, commandFailedBeforeArm } from "./windows-recovery-observer.js";
 
 const DEFAULT_EXEC_YIELD_MS = 10_000;
 const DEFAULT_INTERACTIVE_YIELD_MS = 250;
 const DEFAULT_POLL_YIELD_MS = 5_000;
-export const MAX_PROCESS_YIELD_MS = 12_000;
 const DEFAULT_MAX_OUTPUT_TOKENS = 10_000;
 const DEFAULT_BUFFER_CHARACTERS = 1_000_000;
 const COMPLETED_SESSION_TTL_MS = 5 * 60 * 1_000;
+const POSIX_OUTPUT_DRAIN_MS = 3_000;
 const DEFAULT_COLUMNS = 80;
 const DEFAULT_ROWS = 24;
 
@@ -63,6 +65,8 @@ export interface ProcessSnapshot {
   workRunId?: string;
   sessionId?: number;
   executionId?: string;
+  claimId?: string;
+  resourceState?: "reconcile_required";
   output: string;
   outputTruncated: boolean;
   running: boolean;
@@ -85,13 +89,18 @@ interface ProcessSession {
   outputDrainTimedOut?: boolean;
   id: number;
   executionId?: string;
-  managedJob?: WindowsCommandRunner;
   /** Flushes partial multi-byte sequences held by per-stream decoders. */
   flushOutput?: () => void;
   /** Legacy win32 pipe path: owns the shell's descendants for terminate. */
   pipeJob?: WindowsJobObject;
   /** Job assignment or cleanup failure cannot authorize a legacy Claim release. */
   pipeJobSafetyUnverified?: boolean;
+  posixCommand?: {
+    childStarted: boolean;
+    cancellationRequested: boolean;
+    quarantined?: boolean;
+    drainTimer?: NodeJS.Timeout;
+  };
   managedReleased?: boolean;
   workFinalized?: boolean;
   workspaceId: string;
@@ -103,8 +112,7 @@ interface ProcessSession {
   running: boolean;
   exitCode?: number;
   signal?: string;
-  exitPromise: Promise<void>;
-  resolveExit: () => void;
+  exitWaiters: Set<() => void>;
   cleanupTimer?: NodeJS.Timeout;
   executionClaim?: ExecutionClaim;
   workOperationId?: string;
@@ -121,7 +129,9 @@ interface ProcessSessionManagerOptions {
   maxCompletedSessions?: number;
   stateDir?: string;
   managedWindowsCommands?: boolean;
+  hideWindowsCommandRunner?: boolean;
   posixCommandRecovery?: boolean;
+  posixAgentRecovery?: boolean;
   allowLegacySessionId?: boolean;
 }
 
@@ -162,105 +172,139 @@ function processEnvironment(input?: {
   };
 }
 
-function codePointLength(value: string): number {
-  return Array.from(value).length;
-}
-
-function sliceCodePoints(value: string, start: number, end?: number): string {
-  return Array.from(value).slice(start, end).join("");
-}
-
-function takeHead(value: string, count: number): string {
-  if (count <= 0) return "";
-  return sliceCodePoints(value, 0, count);
-}
-
-function takeTail(value: string, count: number): string {
-  if (count <= 0) return "";
-  const characters = Array.from(value);
-  return characters.slice(Math.max(0, characters.length - count)).join("");
-}
-
 function splitBudget(maxCharacters: number): { head: number; tail: number } {
-  return {
-    head: Math.ceil(maxCharacters / 2),
-    tail: Math.floor(maxCharacters / 2),
-  };
+  return { head: Math.ceil(maxCharacters / 2), tail: Math.floor(maxCharacters / 2) };
 }
 
-function formatHeadTail(head: string, tail: string, omittedCharacters: number): string {
-  if (omittedCharacters <= 0) return head + tail;
-  return `${head}\n... output truncated (${omittedCharacters} characters omitted) ...\n${tail}`;
+function retainedSlice(text: string, start: number, end?: number): string {
+  const slice = text.slice(start, end);
+  // Sever large backing strings when retaining just a portion of an input.
+  return slice.length * 2 < text.length ? Buffer.from(slice, "utf16le").toString("utf16le") : slice;
+}
+
+interface OutputPart {
+  text: string;
+  characters: number;
+  skipped: number;
 }
 
 export class HeadTailBuffer {
+  private readonly budget: ReturnType<typeof splitBudget>;
   private head = "";
-  private tail = "";
+  private tail: OutputPart[] = [];
+  private tailStart = 0;
+  private tailCharacters = 0;
   private totalCharacters = 0;
 
   constructor(private readonly maxCharacters: number) {
     if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
       throw new Error("Head/tail buffer limit must be a positive integer.");
     }
+    this.budget = splitBudget(maxCharacters);
   }
 
   append(output: string): void {
     if (!output) return;
 
+    const index = buildDocumentTextIndex(output);
     const previousTotal = this.totalCharacters;
-    this.totalCharacters += codePointLength(output);
-
-    if (this.totalCharacters <= this.maxCharacters) {
-      this.head += output;
-      return;
-    }
-
-    const budget = splitBudget(this.maxCharacters);
+    this.totalCharacters += index.codepoints;
     if (previousTotal <= this.maxCharacters) {
-      const fullOutput = this.head + output;
-      this.head = takeHead(fullOutput, budget.head);
-      this.tail = takeTail(fullOutput, budget.tail);
+      this.head += output;
+      if (this.totalCharacters <= this.maxCharacters) return;
+
+      const full = this.head;
+      const fullIndex = buildDocumentTextIndex(full);
+      this.head = retainedSlice(full, 0, documentTextOffset(full, fullIndex, Math.min(this.budget.head, fullIndex.codepoints)));
+      this.appendTail(full, fullIndex);
       return;
     }
 
-    this.tail = takeTail(this.tail + output, budget.tail);
+    // A direct caller can split a surrogate pair across string appends.
+    const last = this.tail.at(-1)?.text;
+    const high = last?.charCodeAt(last.length - 1) ?? 0;
+    const low = output.charCodeAt(0);
+    if (high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+      const joined = this.tailText() + output;
+      this.resetTail();
+      this.appendTail(joined, buildDocumentTextIndex(joined));
+    } else {
+      this.appendTail(output, index);
+    }
   }
 
-  hasOutput(): boolean {
-    return this.totalCharacters > 0;
+  private appendTail(output: string, index: DocumentTextIndex): void {
+    const characters = Math.min(index.codepoints, this.budget.tail);
+    if (!characters) return;
+    if (characters === this.budget.tail) this.resetTail();
+
+    const start = documentTextOffset(output, index, index.codepoints - characters);
+    const text = retainedSlice(output, start);
+    const last = this.tail.at(-1);
+    // Coalesce small writes so per-chunk bookkeeping is bounded too.
+    if (last && !last.skipped && last.text.length + text.length <= 4_096) {
+      last.text += text;
+      last.characters += characters;
+    } else {
+      this.tail.push({ text, characters, skipped: 0 });
+    }
+
+    this.tailCharacters += characters;
+    let discard = Math.max(0, this.tailCharacters - this.budget.tail);
+    this.tailCharacters -= discard;
+    while (discard > 0) {
+      const first = this.tail[this.tailStart]!;
+      const available = first.characters - first.skipped;
+      if (discard < available) {
+        first.skipped += discard;
+        break;
+      }
+      discard -= available;
+      this.tailStart++;
+    }
+    if (this.tailStart > 0 && this.tailStart * 2 >= this.tail.length) {
+      this.tail = this.tail.slice(this.tailStart);
+      this.tailStart = 0;
+    }
   }
+
+  private tailText(): string {
+    return this.tail.slice(this.tailStart).map(part =>
+      part.skipped ? part.text.slice(documentTextOffset(part.text,
+        buildDocumentTextIndex(part.text), part.skipped)) : part.text).join("");
+  }
+
+  private resetTail(): void {
+    this.tail = [];
+    this.tailStart = this.tailCharacters = 0;
+  }
+
+  hasOutput(): boolean { return this.totalCharacters > 0; }
 
   drain(maxCharacters: number): { output: string; truncated: boolean } {
     if (!Number.isInteger(maxCharacters) || maxCharacters < 1) {
       throw new Error("Output limit must be a positive integer.");
     }
-
-    const omittedByBuffer = Math.max(
-      0,
-      this.totalCharacters - codePointLength(this.head) - codePointLength(this.tail),
-    );
-    const retained = formatHeadTail(this.head, this.tail, omittedByBuffer);
+    const omitted = Math.max(0, this.totalCharacters - buildDocumentTextIndex(this.head).codepoints - this.tailCharacters);
+    const marker = omitted ? `\n... output truncated (${omitted} characters omitted) ...\n` : "";
+    const retained = this.head + marker + this.tailText();
     const output = truncateOutput(retained, maxCharacters);
-    const truncated = omittedByBuffer > 0 || output.truncated;
-
     this.head = "";
-    this.tail = "";
     this.totalCharacters = 0;
-
-    return { output: output.output, truncated };
+    this.resetTail();
+    return { output: output.output, truncated: omitted > 0 || output.truncated };
   }
 }
 
 function truncateOutput(output: string, maxCharacters: number): { output: string; truncated: boolean } {
-  const outputCharacters = codePointLength(output);
-  if (outputCharacters <= maxCharacters) return { output, truncated: false };
+  const index = buildDocumentTextIndex(output);
+  if (index.codepoints <= maxCharacters) return { output, truncated: false };
 
   const marker = "\n... output truncated ...\n";
-  const markerCharacters = codePointLength(marker);
-  const available = Math.max(0, maxCharacters - markerCharacters);
-  const budget = splitBudget(available);
+  const { head, tail } = splitBudget(Math.max(0, maxCharacters - marker.length));
   return {
-    output: takeHead(output, budget.head) + marker + takeTail(output, budget.tail),
+    output: sliceDocumentText(output, index, 0, head) + marker +
+      sliceDocumentText(output, index, index.codepoints - tail, index.codepoints),
     truncated: true,
   };
 }
@@ -268,6 +312,7 @@ function truncateOutput(output: string, maxCharacters: number): { output: string
 export class ProcessSessionManager {
   private readonly workStateDir?: string;
   private readonly sessions = new Map<number, ProcessSession>();
+  private readonly completedSessions = new Set<number>();
   private readonly maxBufferCharacters: number;
   private readonly completedSessionTtlMs: number;
   private nextSessionId = 1;
@@ -289,6 +334,14 @@ export class ProcessSessionManager {
     this.completedSessionTtlMs = options.completedSessionTtlMs ?? COMPLETED_SESSION_TTL_MS;
     if (options.stateDir) {
       this.executionCoordinator = new ExecutionCoordinator(options.stateDir);
+      if (options.posixAgentRecovery) {
+        try {
+          const count = recoverPriorBootAgentClaims(this.executionCoordinator.sharedDatabaseHandle.sqlite);
+          if (count) this.options.diagnostics?.("posix_agent_claims_recovered", { count }, "info");
+        } catch (error) {
+          this.options.diagnostics?.("posix_agent_claim_recovery_error", diagnosticError(error), "warn");
+        }
+      }
       if (process.platform === "win32" && options.managedWindowsCommands === true) {
         const runtimeIdentity = randomUUID();
         this.managedOwner = {
@@ -305,8 +358,12 @@ export class ProcessSessionManager {
         // Heartbeat silence triggers an inspection, never a TTL unlock.
         this.recoveryTimer = setInterval(() => this.recoverStaleManagedClaims(), 30_000);
         this.recoveryTimer.unref();
-        this.initialRecoveryTimer = setTimeout(() => this.recoverStaleManagedClaims(true), 2_000);
-        this.initialRecoveryTimer.unref();
+        const recoverStartup = () => this.recoverStaleManagedClaims(true);
+        this.initialRecoveryTimer = setTimeout(() => {
+          // Keep the two-second recheck for a Job that is still closing.
+          this.initialRecoveryTimer = setTimeout(recoverStartup, 1_750).unref();
+          recoverStartup();
+        }, 250).unref();
       }
     }
   }
@@ -344,11 +401,16 @@ export class ProcessSessionManager {
     }
   }
 
-  recoverTasks(workspaceRoot: string, action: "inspect" | "recover", claimId?: string): ReturnType<typeof recoverCommandClaims> {
+  recoverTasks(workspaceRoot: string, action: "inspect" | "recover", claimId?: string,
+    agentWorkspaceId?: string | null): ReturnType<typeof recoverCommandClaims> {
     if (!this.executionCoordinator || this.shuttingDown) throw new Error("Execution recovery is unavailable.");
     const result = recoverCommandClaims(this.executionCoordinator.sharedDatabaseHandle.sqlite,
       { action, root: canonicalExecutionRoot(workspaceRoot), claimId,
-        isCleaningUp: (id) => this.isManagedCommandInFlight(id) });
+        includePosixAgents: this.options.posixAgentRecovery && agentWorkspaceId !== null,
+        agentWorkspaceId: agentWorkspaceId ?? undefined,
+        isCleaningUp: (id) => this.isManagedCommandInFlight(id),
+        isPosixClaimActive: (id) => [...this.sessions.values()].some((session) =>
+          session.posixCommand && session.running && session.executionClaim?.id === id) });
     for (const item of result.items) if (item.status === "released") this.forgetRecoveredClaim(item.claimId);
     return result;
   }
@@ -367,17 +429,19 @@ export class ProcessSessionManager {
     }
   }
 
-  async mutate<T>(workspaceRoot: string, operation: () => Promise<T>): Promise<T> {
-    if (this.shuttingDown) throw new Error("Execution manager is shutting down.");
-    const claim = this.executionCoordinator?.acquire({ workspaceRoot, kind: "mutation" });
-    if (claim) this.claims.add(claim);
-    try { return await operation(); } finally { this.releaseClaim(claim); }
+  mutate<T>(workspaceRoot: string, operation: () => Promise<T>): Promise<T> {
+    return this.runWhileClaimed(workspaceRoot, "write", operation);
   }
 
   /** Direct host reads are free of provider work and share a source read claim. */
-  async readWorkspace<T>(workspaceRoot: string, operation: () => Promise<T>): Promise<T> {
+  readWorkspace<T>(workspaceRoot: string, operation: () => Promise<T>): Promise<T> {
+    return this.runWhileClaimed(workspaceRoot, "read", operation);
+  }
+
+  private async runWhileClaimed<T>(workspaceRoot: string,
+    access: "write" | "read", operation: () => Promise<T>): Promise<T> {
     if (this.shuttingDown) throw new Error("Execution manager is shutting down.");
-    const claim = this.executionCoordinator?.acquire({ workspaceRoot, kind: "read", access: "read" });
+    const claim = this.executionCoordinator?.acquire({ workspaceRoot, kind: access === "write" ? "mutation" : "read", access });
     if (claim) this.claims.add(claim);
     try { return await operation(); } finally { this.releaseClaim(claim); }
   }
@@ -387,13 +451,49 @@ export class ProcessSessionManager {
     if (this.shuttingDown && this.claims.size === 0) this.executionCoordinator?.close();
   }
 
+  acquireDocumentClaim(workspaceRoot: string, operationId: string, write: boolean): () => void {
+    const coordinator = this.executionCoordinator;
+    if (this.shuttingDown || !coordinator) throw new Error("Document claim admission is unavailable.");
+    const claim = coordinator.withManagedState((sqlite) => {
+      const claimed = coordinator.acquire({ workspaceRoot, kind: write ? "mutation" : "read", access: write ? "write" : "read" });
+      sqlite.prepare("insert into alink_native_document_claims(claim_id,operation_id) values(?,?)")
+        .run(claimed.id, operationId);
+      return claimed;
+    });
+    this.claims.add(claim);
+    return () => this.releaseClaim(claim);
+  }
+
+  /** Called only with durable receipts while the exclusive document journal
+   * lease is held. Untagged claims and uncertain write outcomes are untouched. */
+  recoverDocumentClaims(operationIds: readonly string[]): readonly string[] {
+    const coordinator = this.executionCoordinator;
+    if (this.shuttingDown || !coordinator) throw new Error("Document claim recovery is unavailable.");
+    const { released, retained } = coordinator.withManagedState((sqlite) => {
+      const remove = sqlite.prepare(`delete from execution_claims
+        where id=(select claim_id from alink_native_document_claims where operation_id=?)
+        and kind in ('mutation','read') and execution_id is null returning id`);
+      const released = operationIds.flatMap(id => {
+        const row = remove.get(id) as { id: string } | undefined;
+        return row ? [row.id] : [];
+      });
+      const retained = (sqlite.prepare("select operation_id from alink_native_document_claims").all() as { operation_id: string }[])
+        .map(row => row.operation_id);
+      return { released, retained };
+    });
+    for (const id of released) this.forgetRecoveredClaim(id);
+    if (released.length) this.options.diagnostics?.("document_claims_recovered", { count: released.length }, "info");
+    return retained;
+  }
+
   async start(input: StartCommandInput): Promise<ProcessSnapshot> {
     if (this.shuttingDown) throw new Error("Execution manager is shutting down.");
     if (this.managedOwner && this.executionCoordinator) {
       this.managedLease?.assertCanAdmit();
       return this.startManaged(input);
     }
-    if (input.requestKey) {
+    const posix = this.options.posixCommandRecovery && process.platform !== "win32";
+    if (!posix && input.requestKey) {
       if (!input.workRunId || !this.workStateDir) throw new Error("Command requestKey requires persistent workRunId.");
       const ledger = new WorkLedger(this.workStateDir);
       try {
@@ -406,7 +506,6 @@ export class ProcessSessionManager {
     boundedInteger(input.maxOutputTokens, DEFAULT_MAX_OUTPUT_TOKENS, 100_000);
     const session = this.createSession(input);
     const requirement={workspaceRoot:input.workspaceRoot??input.cwd,kind:"command" as const,resources:input.resources};
-    const posix=this.options.posixCommandRecovery && process.platform!=="win32";
     if(posix){
       const boot=nativePosixBootIdentity(),coordinator=this.executionCoordinator;
       if(!boot||!coordinator||!input.workRunId||!this.workStateDir||!input.requestKey)
@@ -414,23 +513,27 @@ export class ProcessSessionManager {
       const admission=coordinator.withManagedState((sqlite,handle)=>{
         const ledger=new WorkLedger(this.workStateDir!,handle);
         ledger.requireScope(input.workRunId!,requirement.workspaceRoot,input.workspaceId);
+        const prior = sqlite.prepare("select id from console_operations where run_id=? and request_key=?")
+          .get(input.workRunId!, "command:" + input.requestKey) as { id: string } | undefined;
+        if (prior) throw new Error(`RECORDED_OPERATION: ${prior.id}; command was not replayed.`);
         const claim=coordinator.acquire(requirement);
         const operationId=ledger.operation({runId:input.workRunId!,requestKey:"command:"+input.requestKey,
-          kind:"command",label:"Alink POSIX command",status:"running"});
+          kind:"command",label:"Alink POSIX command",status:"starting"});
         sqlite.prepare("insert into alink_posix_command_claims(claim_id,operation_id,machine_id,boot_id) values(?,?,?,?)")
           .run(claim.id,operationId,boot.machine,boot.boot);
         return {claim,operationId};
       });
       session.executionClaim=admission.claim;
       session.workOperationId=admission.operationId;
+      session.executionId = "ex_" + admission.operationId.slice(3);
+      session.posixCommand = { childStarted: false, cancellationRequested: false };
+      this.commitPosixDispatch(session);
     }else session.executionClaim=this.executionCoordinator?.acquire(requirement);
     if (session.executionClaim) this.claims.add(session.executionClaim);
     this.sessions.set(session.id, session);
 
     try {
-      if (posix) {
-        // Atomic admission above already committed the exact receipt.
-      } else if (input.workRunId && this.workStateDir) {
+      if (!posix && input.workRunId && this.workStateDir) {
         const ledger = new WorkLedger(this.workStateDir);
         try {
           ledger.requireScope(input.workRunId, input.workspaceRoot ?? input.cwd, input.workspaceId);
@@ -441,11 +544,16 @@ export class ProcessSessionManager {
           session.workOperationId = ledger.operation({ runId: input.workRunId, requestKey: `command:${input.requestKey ?? randomUUID()}`,
             kind: "command", label: "受管命令（不记录原始命令或凭据）", status: "running" });
         } finally { ledger.close(); }
-      } else if (input.workRunId) throw new Error("Work accounting is unavailable; command was not started.");
+      } else if (!posix && input.workRunId) throw new Error("Work accounting is unavailable; command was not started.");
       this.startPipe(session, input);
     } catch (error) {
       session.failure = diagnosticError(error);
       this.record(session, "process_start_failed", session.failure, "error");
+      if (session.posixCommand) {
+        if (session.posixCommand.childStarted) this.quarantinePosixCommand(session, "POSIX_START_UNVERIFIED");
+        this.finish(session);
+        throw error;
+      }
       this.endWorkOperation(session, false);
       this.sessions.delete(session.id);
       this.releaseClaim(session.executionClaim);
@@ -456,6 +564,23 @@ export class ProcessSessionManager {
 
     const snapshot = this.consume(session, input.maxOutputTokens);
     return snapshot;
+  }
+
+  private commitPosixDispatch(session: ProcessSession): void {
+    const coordinator = this.executionCoordinator!;
+    // Recovery can revoke a starting claim in the same transaction. A process
+    // can only be spawned after changing its exact operation to running.
+    coordinator.withManagedState((sqlite, handle) => {
+      const started = sqlite.prepare(`update console_operations set status='running'
+        where id=? and run_id=? and kind='command' and status='starting' and exists (
+          select 1 from alink_posix_command_claims a join execution_claims c on c.id=a.claim_id
+          where a.operation_id=console_operations.id and c.id=? and c.owner_id=? and c.kind='command'
+          and c.execution_id is null)`).run(
+        session.workOperationId, session.workRunId, session.executionClaim!.id, coordinator.managedOwnerId,
+      );
+      if (started.changes !== 1) throw new Error("POSIX_COMMAND_DISPATCH_REVOKED");
+      new WorkLedger(this.workStateDir!, handle).touch(session.workRunId!);
+    });
   }
 
   /** Win32 managed command path. No user command starts until SQLite has
@@ -584,25 +709,18 @@ export class ProcessSessionManager {
       const runner = await WindowsCommandRunner.start({
         executionId: session.executionId, generation: 1,
         command: input.command, commandLine, cwd: input.cwd, environment,
-        persistArmed: (proof) => coordinator.withManagedState((sqlite) => {
-          const store = new ExecutionStateStore(sqlite);
-          const armed = store.arm({
-            executionId: proof.executionId, expectedVersion: 0, expectedGeneration: proof.generation,
-            pid: proof.runnerPid, createdAt: proof.runnerCreatedAt,
-            bootId: owner.bootId, jobIdentity: proof.jobIdentity,
-            evidence: JSON.stringify({ kind: "os_job_membership", count: proof.memberCount,
-              jobIdentity: proof.jobIdentity, createdAt: proof.runnerCreatedAt }),
-          });
-          store.transition({
-            executionId: proof.executionId, expectedVersion: armed.state_version,
-            expectedGeneration: proof.generation, phase: "running",
-          });
+        windowsHide: this.options.hideWindowsCommandRunner,
+        persistArmed: (proof) => new ExecutionStateStore(coordinator.sharedDatabaseHandle.sqlite).armForDispatch({
+          executionId: proof.executionId, expectedVersion: 0, expectedGeneration: proof.generation,
+          pid: proof.runnerPid, createdAt: proof.runnerCreatedAt,
+          bootId: owner.bootId, jobIdentity: proof.jobIdentity,
+          evidence: JSON.stringify({ kind: "os_job_membership", count: proof.memberCount,
+            jobIdentity: proof.jobIdentity, createdAt: proof.runnerCreatedAt }),
         }),
         onStdout: (data) => this.append(session, stdoutDecoder.write(data)),
         onStderr: (data) => this.append(session, stderrDecoder.write(data)),
         onRootExit: () => { session.rootExitedAt = Date.now(); },
       });
-      session.managedJob = runner;
       session.process = {
         write: (data) => runner.sendInput(data),
         kill: () => { void runner.cancel(0).catch((error) =>
@@ -637,7 +755,7 @@ export class ProcessSessionManager {
       const status = successful ? "completed" : "failed";
       this.executionCoordinator.completeManaged(session.executionId, (sqlite, database) => {
         const store = new ExecutionStateStore(sqlite);
-        let row = store.get(session.executionId!);
+        const row = store.get(session.executionId!);
         const validProof = beforeGo
           ? row?.runner_pid === null || (proof.job?.runnerPid === row?.runner_pid && proof.job?.identity === row?.job_identity)
           : row?.phase === "running" && row.job_identity === proof.jobIdentity && row.runner_pid === proof.runnerPid &&
@@ -648,15 +766,9 @@ export class ProcessSessionManager {
           row.work_run_id !== (session.workRunId ?? null) || row.command_operation_id !== (session.workOperationId ?? null)) {
           throw new Error("MANAGED_RELEASE_IDENTITY_MISMATCH: execution, Job or operation does not match.");
         }
-        row = store.transition({
-          executionId: row.id, expectedVersion: row.state_version, expectedGeneration: row.generation,
-          phase: "terminal", outcome, resourceState: "cleanup_pending", stopReason: proof.stopReason,
-        });
-        store.transition({
-          executionId: row.id, expectedVersion: row.state_version, expectedGeneration: row.generation,
-          resourceState: "released",
-          exitEvidence: { kind: beforeGo ? "never_dispatched_verified" : "job_empty_verified",
-            verifiedAt: proof.verifiedAt, verifier: "WindowsCommandRunner", detail: JSON.stringify(proof) },
+        store.finishVerified(row, { outcome, stopReason: proof.stopReason }, {
+          kind: beforeGo ? "never_dispatched_verified" : "job_empty_verified",
+          verifiedAt: proof.verifiedAt, verifier: "WindowsCommandRunner", detail: JSON.stringify(proof),
         });
         if (session.workOperationId && this.workStateDir) {
           const operation = sqlite.prepare(`select 1 from console_operations where id=? and run_id=?
@@ -670,8 +782,6 @@ export class ProcessSessionManager {
       }, claim.id);
       session.managedReleased = true;
       session.workFinalized = true;
-      session.managedJob = undefined;
-      session.process = undefined;
       if (!beforeGo) session.outputDrainTimedOut = proof.outputDrainTimedOut;
       this.finish(session, beforeGo ? undefined : proof.rootExitCode, beforeGo ? undefined : proof.rootSignal);
     } catch (error) {
@@ -698,8 +808,6 @@ export class ProcessSessionManager {
     }
     this.append(session, "Windows Job cleanup or database receipt is unverified; claim retained for recovery.\n");
     session.workFinalized = true;
-    session.managedJob = undefined;
-    session.process = undefined;
     this.finish(session, undefined, "SIGTERM");
   }
 
@@ -764,32 +872,28 @@ export class ProcessSessionManager {
     this.managedLease?.stop();
     for (const session of this.sessions.values()) {
       if (session.cleanupTimer) clearTimeout(session.cleanupTimer);
+      if (session.posixCommand?.drainTimer) clearTimeout(session.posixCommand.drainTimer);
       if (session.running) session.process?.kill("SIGTERM");
     }
     this.sessions.clear();
+    this.completedSessions.clear();
     if (this.claims.size === 0) this.executionCoordinator?.close();
   }
 
-  private async waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        session.exitPromise,
-        new Promise<void>((resolve) => {
-          timer = setTimeout(resolve, yieldTimeMs);
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
+  private waitForExit(session: ProcessSession, yieldTimeMs: number): Promise<void> {
+    if (!session.running) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        session.exitWaiters.delete(done);
+        resolve();
+      };
+      const timer = setTimeout(done, yieldTimeMs);
+      session.exitWaiters.add(done);
+    });
   }
 
   private createSession(input: StartCommandInput): ProcessSession {
-    let resolveExit = (): void => undefined;
-    const exitPromise = new Promise<void>((resolve) => {
-      resolveExit = resolve;
-    });
-
     return {
       execution: executionContract(input.tty),
       // Managed sessions use unpredictable safe integers so stale IDs after a
@@ -804,8 +908,7 @@ export class ProcessSessionManager {
       rows: terminalSize(input.rows, DEFAULT_ROWS),
       buffer: new HeadTailBuffer(this.maxBufferCharacters),
       running: true,
-      exitPromise,
-      resolveExit,
+      exitWaiters: new Set(),
     };
   }
 
@@ -827,6 +930,8 @@ export class ProcessSessionManager {
       detached,
       shell: false,
     });
+    const posix = session.posixCommand;
+    if (posix) posix.childStarted = child.pid !== undefined;
     // Job Objects are only verified on win32 x64. Elsewhere (e.g. Windows on
     // ARM64) keep the prior taskkill-based behavior: failing closed there
     // would retain every write claim with no recovery path and lock the
@@ -849,32 +954,42 @@ export class ProcessSessionManager {
     }
 
     session.process = {
-      write: (data) => child.stdin.write(data),
+      write: (data) => {
+        if (posix && session.rootExitedAt !== undefined) throw new Error("The command's root process has already exited.");
+        child.stdin.write(data);
+      },
       kill: (signal = "SIGTERM") => this.killPipe(session, child, signal, detached),
     };
-    child.once("spawn", () => this.record(session, "process_started", { childPid: child.pid }));
+    child.once("spawn", () => this.record(session, "process_started", {
+      childPid: child.pid, containment: posix ? "original_process_group" : undefined,
+    }));
     child.stdout.setEncoding("utf8"); child.stderr.setEncoding("utf8");
     child.stdout.on("data", (data: string) => this.append(session, data));
     child.stderr.on("data", (data: string) => this.append(session, data));
+    if (posix) {
+      child.stdin.on("error", (error) => this.record(session, "process_input_failed", diagnosticError(error), "warn"));
+    }
     child.on("error", (error) => {
       session.failure = diagnosticError(error);
       this.record(session, "process_error", session.failure, "error");
       this.append(session, `${error.message}\n`);
     });
     child.on("close", (code, signal) => { void (async () => {
+      if (!session.running) return;
+      if (posix) {
+        if (posix.childStarted) {
+          if (posix.cancellationRequested || signal || code === null || session.rootExitedAt === undefined || session.failure) {
+            this.quarantinePosixCommand(session, "POSIX_TERMINATION_UNVERIFIED");
+          } else if (!posixGroupAbsent(child.pid)) {
+            this.quarantinePosixCommand(session, "POSIX_GROUP_EXIT_UNVERIFIED");
+          }
+        }
+        this.finish(session, posix.quarantined ? undefined : code ?? undefined, signal ?? undefined);
+        return;
+      }
       // Deliberate: once all stdio is closed the session is terminal and its
       // claim is released only after native Job members are verified empty.
       // A detached GUI process may hold no pipe even while it is still alive.
-      if(this.options.posixCommandRecovery&&detached&&child.pid&&!posixGroupAbsent(child.pid)){
-        // A group member may have redirected stdio and outlived the shell.
-        // Never signal a potentially reused group after its leader exits.
-        session.pipeJobSafetyUnverified=true;
-        session.failure={code:"POSIX_GROUP_EXIT_UNVERIFIED"};
-        session.workFinalized=true;
-        this.append(session,"POSIX process group still exists or is unverified; claim retained for recovery.\n");
-        this.finish(session,undefined,"SIGTERM");
-        return;
-      }
       if (!(await this.closePipeJob(session))) {
         session.pipeJobSafetyUnverified = true;
         session.failure = { code: "WINDOWS_PIPE_JOB_CLOSE_UNVERIFIED" };
@@ -884,13 +999,31 @@ export class ProcessSessionManager {
       }
       this.finish(session, code ?? undefined, signal ?? undefined);
     })().catch((error: unknown) => {
+      if (posix) {
+        this.quarantinePosixCommand(session, "POSIX_TERMINATION_UNVERIFIED", diagnosticError(error));
+        this.finish(session);
+        return;
+      }
       session.pipeJobSafetyUnverified = true;
       session.failure = diagnosticError(error);
       session.workFinalized = true;
       this.record(session, "process_job_cleanup_unverified", session.failure, "error");
       this.finish(session, undefined, "SIGTERM");
     }); });
-    child.once("exit", () => { session.rootExitedAt = Date.now(); });
+    child.once("exit", (_code, signal) => {
+      session.rootExitedAt = Date.now();
+      if (!posix) return;
+      // Inherited pipes can stay open indefinitely after the shell is reaped.
+      // Bound the drain without treating pipe closure as termination proof.
+      posix.drainTimer = setTimeout(() => {
+        session.outputDrainTimedOut = true;
+        this.quarantinePosixCommand(session, "POSIX_STDIO_DRAIN_UNVERIFIED");
+        child.stdout.destroy();
+        child.stderr.destroy();
+        this.finish(session, undefined, signal ?? undefined);
+      }, POSIX_OUTPUT_DRAIN_MS);
+      posix.drainTimer.unref();
+    });
   }
 
   /** Assigned right after spawn returns. A descendant the shell creates
@@ -951,6 +1084,13 @@ export class ProcessSessionManager {
     signal: NodeJS.Signals,
     detached: boolean,
   ): void {
+    if (session.posixCommand) {
+      session.posixCommand.cancellationRequested = true;
+      if (session.rootExitedAt !== undefined) {
+        this.record(session, "process_terminate_skipped", { reason: "posix_root_already_exited" }, "warn");
+        return;
+      }
+    }
     if (session.pipeJob) {
       // Kills the whole Job, including descendants started after assignment
       // and those orphaned after the root shell exited.
@@ -973,32 +1113,74 @@ export class ProcessSessionManager {
     // Managed runner exposes no stdio-end hook; its Job-empty proof is the
     // last point before the receipt, so emit any trailing partial sequence.
     session.flushOutput?.();
+    session.flushOutput = undefined;
+    session.process = undefined;
     session.running = false;
     session.finishedAt = Date.now();
     session.exitCode = exitCode;
     session.signal = signal;
+    if (session.posixCommand?.drainTimer) {
+      clearTimeout(session.posixCommand.drainTimer);
+      session.posixCommand.drainTimer = undefined;
+    }
+    if (session.posixCommand && !session.posixCommand.quarantined) {
+      this.finalizePosixCommand(session, exitCode === 0 && !signal && !session.failure);
+    }
+    if (session.posixCommand?.quarantined) session.exitCode = undefined;
     const success = exitCode === 0 && !signal && !session.failure;
     this.record(session, "process_finished", { exitCode, signal, outputBytes: session.outputBytes, ...session.failure }, success ? "info" : "warn");
-    if (!session.workFinalized) this.endWorkOperation(session, success);
-    if (session.executionId) {
+    if (!session.posixCommand && !session.workFinalized) this.endWorkOperation(session, success);
+    if (!session.posixCommand && session.executionId) {
       // The SQLite proof-gated transaction already deleted a verified claim.
       // On failed cleanup, preserve the active claim for Stage 3 recovery.
       if (session.managedReleased && session.executionClaim) {
         this.claims.delete(session.executionClaim);
         if (this.shuttingDown && this.claims.size === 0) this.executionCoordinator?.close();
       }
-    } else if (!session.pipeJobSafetyUnverified) {
+    } else if (!session.posixCommand && !session.pipeJobSafetyUnverified) {
       this.releaseClaim(session.executionClaim);
     }
-    session.resolveExit();
-    session.cleanupTimer = setTimeout(
-      () => this.sessions.delete(session.id),
-      this.completedSessionTtlMs,
-    );
+    for (const done of session.exitWaiters) done();
+    if (!this.sessions.has(session.id)) return;
+    session.cleanupTimer = setTimeout(() => this.removeSession(session.id), this.completedSessionTtlMs);
     session.cleanupTimer.unref();
-    const completed = [...this.sessions.values()].filter((item) => !item.running)
-      .sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0));
-    while (completed.length > (this.options.maxCompletedSessions ?? 64)) this.removeSession(completed.shift()!.id);
+    this.completedSessions.add(session.id);
+    while (this.completedSessions.size > (this.options.maxCompletedSessions ?? 64)) {
+      this.removeSession(this.completedSessions.values().next().value!);
+    }
+  }
+
+  private quarantinePosixCommand(session: ProcessSession, code: string, cause?: Record<string, unknown>): void {
+    if (session.posixCommand!.quarantined) return;
+    session.posixCommand!.quarantined = true;
+    session.failure = { ...cause, code, resourceState: "reconcile_required" };
+    this.append(session, `POSIX command termination or settlement is unverified (${code}); claim retained for recovery.\n`);
+  }
+
+  private finalizePosixCommand(session: ProcessSession, success: boolean): void {
+    const coordinator = this.executionCoordinator!;
+    const claim = session.executionClaim!;
+    try {
+      coordinator.withManagedState((sqlite, handle) => {
+        const identity = sqlite.prepare(`select o.id from alink_posix_command_claims a
+          join execution_claims c on c.id=a.claim_id join console_operations o on o.id=a.operation_id
+          where c.id=? and c.owner_id=? and c.kind='command' and c.execution_id is null
+          and o.id=? and o.run_id=? and o.kind='command' and o.status in ('starting','running')`)
+          .get(claim.id, coordinator.managedOwnerId, session.workOperationId, session.workRunId);
+        if (!identity) throw new Error("POSIX_COMMAND_SETTLEMENT_IDENTITY_UNVERIFIED");
+        this.recordWorkOperation(new WorkLedger(this.workStateDir!, handle), session, success);
+        if (sqlite.prepare("delete from execution_claims where id=? and owner_id=?")
+            .run(claim.id, coordinator.managedOwnerId).changes !== 1) {
+          throw new Error("POSIX_COMMAND_SETTLEMENT_CLAIM_CHANGED");
+        }
+      });
+    } catch (error) {
+      this.quarantinePosixCommand(session, "POSIX_COMMAND_SETTLEMENT_UNVERIFIED", diagnosticError(error));
+      return;
+    }
+    this.claims.delete(claim);
+    session.executionClaim = undefined;
+    if (this.shuttingDown && this.claims.size === 0) coordinator.close();
   }
 
   private endWorkOperation(session: ProcessSession, success: boolean): void {
@@ -1006,15 +1188,7 @@ export class ProcessSessionManager {
     let ledger: WorkLedger | undefined;
     try {
       ledger = new WorkLedger(this.workStateDir);
-      ledger.endOperation(session.workOperationId, success ? "completed" : "failed", [{
-        label: success ? "Managed process exited successfully (not deployment acceptance)" : "Managed process failed; inspect state before retrying",
-        reference: JSON.stringify({ version: 1, boundary: "process", sessionId: session.id, pid: process.pid,
-          exitCode: session.exitCode ?? null, signal: session.signal ?? null, elapsedMs: Date.now() - session.startedAt,
-          outputBytes: session.outputBytes, outputSha256: session.outputHash.copy().digest("hex"),
-          logReference: { event: "process_finished", operationId: session.workOperationId, sessionId: session.id, pid: process.pid },
-          outputRecovery: "metadata_only", hostAcknowledgment: "unknown", ...session.failure, retry: "reconcile_before_replay" }),
-        outcome: success ? "passed" : "failed",
-      }]);
+      this.recordWorkOperation(ledger, session, success);
     } catch (error) {
       this.record(session, "process_accounting_failed", diagnosticError(error), "error");
       this.append(session, "Work accounting could not be finalized; reconcile the work run before marking it complete.\n");
@@ -1022,6 +1196,20 @@ export class ProcessSessionManager {
       try { ledger?.close(); }
       catch (error) { this.record(session, "process_accounting_failed", diagnosticError(error), "error"); }
     }
+  }
+
+  private recordWorkOperation(ledger: WorkLedger, session: ProcessSession, success: boolean): void {
+    ledger.endOperation(session.workOperationId!, success ? "completed" : "failed", [{
+      label: success ? "Managed process exited successfully (not deployment acceptance)" : "Managed process failed; inspect state before retrying",
+      reference: JSON.stringify({ version: 1, boundary: "process", sessionId: session.id, pid: process.pid,
+        exitCode: session.exitCode ?? null, signal: session.signal ?? null, elapsedMs: Date.now() - session.startedAt,
+        outputBytes: session.outputBytes, outputSha256: session.outputHash.copy().digest("hex"),
+        logReference: { event: "process_finished", operationId: session.workOperationId, sessionId: session.id, pid: process.pid },
+        outputRecovery: "metadata_only", hostAcknowledgment: "unknown", ...session.failure,
+        terminationScope: session.posixCommand?.childStarted ? "root_exit_and_original_group_absent" : undefined,
+        retry: "reconcile_before_replay" }),
+      outcome: success ? "passed" : "failed",
+    }]);
   }
 
   private record(session: ProcessSession, event: string, fields: Record<string, unknown> = {}, level: "info" | "warn" | "error" = "info"): void {
@@ -1055,6 +1243,8 @@ export class ProcessSessionManager {
       workRunId: session.workRunId,
       sessionId: session.id,
       executionId: session.executionId,
+      claimId: session.posixCommand?.quarantined ? session.executionClaim?.id : undefined,
+      resourceState: session.posixCommand?.quarantined ? "reconcile_required" : undefined,
       output: buffered.output,
       outputTruncated: buffered.truncated || session.outputDrainTimedOut === true,
       running: session.running,
@@ -1078,6 +1268,7 @@ export class ProcessSessionManager {
   private removeSession(sessionId: number): void {
     const session = this.sessions.get(sessionId);
     if (session?.cleanupTimer) clearTimeout(session.cleanupTimer);
+    this.completedSessions.delete(sessionId);
     this.sessions.delete(sessionId);
   }
 }

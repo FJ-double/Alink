@@ -7,15 +7,16 @@ export const DOCUMENT_PAYLOAD_BYTES = MAX_DOCUMENT_REPLY_BYTES - 256;
 export function documentReply(result: string) {
   return { content: [{ type: "text" as const, text: result }], structuredContent: { result } };
 }
-export function documentReplyBytes(value: Record<string, unknown>): number {
-  return Buffer.byteLength(JSON.stringify(documentReply(JSON.stringify(value))), "utf8");
+function documentReplyBytes(result: string): number {
+  return Buffer.byteLength(JSON.stringify(documentReply(result)), "utf8");
 }
 export function fitsDocumentResult(value: Record<string, unknown>): boolean {
-  return documentReplyBytes(value) <= DOCUMENT_PAYLOAD_BYTES;
+  return documentReplyBytes(JSON.stringify(value)) <= DOCUMENT_PAYLOAD_BYTES;
 }
 export function encodeDocumentResult(value: Record<string, unknown>): string {
-  if (!fitsDocumentResult(value)) throw new Error("Document metadata exceeds the 48 KiB serialized MCP response limit.");
-  return JSON.stringify(value);
+  const result = JSON.stringify(value);
+  if (documentReplyBytes(result) > DOCUMENT_PAYLOAD_BYTES) throw new Error("Document metadata exceeds the 48 KiB serialized MCP response limit.");
+  return result;
 }
 /** Build a maximal, well-formed codepoint fragment against the actual reply envelope. */
 export function pageDocumentText<T extends Record<string, unknown>>(text: string, offset: number,

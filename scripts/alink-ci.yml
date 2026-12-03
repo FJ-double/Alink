@@ -2,6 +2,12 @@ name: Alink validation
 on:
   push:
   pull_request:
+  workflow_dispatch:
+    inputs:
+      candidate_version:
+        description: Expected version from package.json, without the v prefix
+        required: true
+        type: string
 permissions:
   contents: read
 jobs:
@@ -9,18 +15,65 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-15]
-    runs-on: ${{ matrix.os }}
+        include:
+          - runner: windows-2025
+            platform: win32
+            arch: x64
+            archive: alink-windows-x64-node-required.zip
+            chromium: 'C:\Program Files\Google\Chrome\Application\chrome.exe'
+          - runner: macos-15
+            platform: darwin
+            arch: arm64
+            archive: alink-macos-arm64-node-required.tar.gz
+            chromium: /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@v4
         with:
           node-version: '24.20.0'
       - uses: pnpm/action-setup@v4
         with:
           version: '11.25.0'
+      - name: Check runner architecture
+        run: node -e "if (process.platform !== '${{ matrix.platform }}' || process.arch !== '${{ matrix.arch }}') throw new Error('Unexpected Node platform or architecture')"
+      - name: Check requested candidate version
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          ALINK_CANDIDATE_VERSION: ${{ inputs.candidate_version }}
+        run: node -e "if (require('./package.json').version !== process.env.ALINK_CANDIDATE_VERSION) throw new Error('Candidate version does not match package.json')"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
       - run: pnpm test
+      - name: Test management in Chromium
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: node --import tsx --test src/alink-admin-browser.test.ts
       - run: pnpm audit --prod
       - run: pnpm build:alink
+      - name: Extract the built archive
+        run: |
+          mkdir releases/alink-unpacked
+          tar -xf "releases/${{ matrix.archive }}" -C releases/alink-unpacked
+      - name: Verify source and platform in the extracted package
+        run: >-
+          node -e "const assert = require('node:assert/strict');
+          const source = require('./package.json');
+          const pkg = require('./releases/alink-unpacked/package.json');
+          const build = require('./releases/alink-unpacked/build-info.json');
+          assert.equal(pkg.version, source.version);
+          assert.equal(build.version, source.version);
+          assert.equal(build.sourceSha, process.env.GITHUB_SHA);
+          assert.equal(build.dirty, false);
+          assert.ok(build.stateMigrations.length > 0);
+          assert.equal(build.platform, process.platform);
+          assert.equal(build.arch, process.arch);"
+      - name: Install production dependencies from the packaged lockfile
+        working-directory: releases/alink-unpacked
+        run: pnpm install --prod --frozen-lockfile
+      - name: Verify candidate startup and isolated shutdown
+        run: node releases/alink-unpacked/bin/alink.js verify-update-runtime
+      - name: Test the extracted runtime
+        run: node scripts/smoke-alink-package.mjs releases/alink-unpacked

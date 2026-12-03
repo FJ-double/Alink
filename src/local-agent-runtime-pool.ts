@@ -141,24 +141,7 @@ export class LocalAgentRuntimePool {
       const result = await runtime.run(input, callbacks);
       if (result.isErr()) {
         if (!runtime.isAlive()) {
-          try {
-            await this.removeAndClose(entry, "runtime_crashed");
-          } catch (cleanupError) {
-            this.log("warn", "harness_runtime_close_failed", {
-              provider: driver.provider,
-              runtimeKeyHash: hashRuntimeKey(entry.key),
-              reason: "runtime_crashed",
-              error: errorMessage(cleanupError),
-            });
-          }
-          this.log("warn", "harness_runtime_crashed", {
-            provider: driver.provider,
-            runtimeKeyHash: hashRuntimeKey(entry.key),
-            agentId: context.agentId,
-            providerSessionIdPrefix: input.providerSessionId?.slice(0, 8),
-            durationMs: Math.max(0, Math.round(this.now() - startedAt)),
-            error: result.error.message,
-          });
+          await this.reportRuntimeCrash(entry, driver.provider, context, input, startedAt, result.error.message);
         }
         return result;
       }
@@ -174,24 +157,7 @@ export class LocalAgentRuntimePool {
       return result;
     } catch (error) {
       if (!runtime.isAlive()) {
-        try {
-          await this.removeAndClose(entry, "runtime_crashed");
-        } catch (cleanupError) {
-          this.log("warn", "harness_runtime_close_failed", {
-            provider: driver.provider,
-            runtimeKeyHash: hashRuntimeKey(entry.key),
-            reason: "runtime_crashed",
-            error: errorMessage(cleanupError),
-          });
-        }
-        this.log("warn", "harness_runtime_crashed", {
-          provider: driver.provider,
-          runtimeKeyHash: hashRuntimeKey(entry.key),
-          agentId: context.agentId,
-          providerSessionIdPrefix: input.providerSessionId?.slice(0, 8),
-          durationMs: Math.max(0, Math.round(this.now() - startedAt)),
-          error: errorMessage(error),
-        });
+        await this.reportRuntimeCrash(entry, driver.provider, context, input, startedAt, errorMessage(error));
       }
       throw error;
     } finally {
@@ -209,6 +175,19 @@ export class LocalAgentRuntimePool {
       entry.lastUsedAt = this.now();
       if (entry.activeRuns === 0 && !entry.closing) this.scheduleIdleClose(entry);
     }
+  }
+
+  private async reportRuntimeCrash(entry: RuntimeEntry, provider: LocalAgentProvider, context: LocalAgentRuntimeContext,
+    input: LocalAgentRunInput, startedAt: number, message: string): Promise<void> {
+    await this.discardRuntime(entry, provider, "runtime_crashed");
+    this.log("warn", "harness_runtime_crashed", {
+      provider,
+      runtimeKeyHash: hashRuntimeKey(entry.key),
+      agentId: context.agentId,
+      providerSessionIdPrefix: input.providerSessionId?.slice(0, 8),
+      durationMs: Math.max(0, Math.round(this.now() - startedAt)),
+      error: message,
+    });
   }
 
   private async discardRuntime(
@@ -379,32 +358,15 @@ export class LocalAgentRuntimePool {
       if (reason !== "server_shutdown" && reason !== "runtime_crashed" && reason !== "runtime_not_alive") {
         await this.waitForNoActiveRuns(entry);
       }
-      if (reason === "server_shutdown") {
+      const shutdown = reason === "server_shutdown";
+      if (shutdown) {
         // Shutdown is terminal for the provider runtime. Closing it first
         // aborts stuck turns and avoids waiting forever before process cleanup.
         // Do not start new individual releases here: that would race an active
         // turn, and the provider runtime owns their final cleanup. Existing
         // idle-release work is awaited so provider cleanup never overlaps it.
         await this.waitForSessionReleases(entry);
-        try {
-          await runtime.close();
-          this.log("info", "harness_runtime_closed", {
-            provider: entry.driver.provider,
-            runtimeKeyHash: hashRuntimeKey(entry.key),
-            reason,
-          });
-        } catch (error) {
-          this.log("warn", "harness_runtime_close_failed", {
-            provider: entry.driver.provider,
-            runtimeKeyHash: hashRuntimeKey(entry.key),
-            reason,
-            error: errorMessage(error),
-          });
-        }
-        entry.sessions.clear();
-        return;
-      }
-      await this.releaseSessions(entry, runtime, reason);
+      } else await this.releaseSessions(entry, runtime, reason);
       try {
         await runtime.close();
         this.log("info", "harness_runtime_closed", {
@@ -419,8 +381,9 @@ export class LocalAgentRuntimePool {
           reason,
           error: errorMessage(error),
         });
-        throw error;
+        if (!shutdown) throw error;
       }
+      if (shutdown) entry.sessions.clear();
     })();
     return entry.closePromise;
   }

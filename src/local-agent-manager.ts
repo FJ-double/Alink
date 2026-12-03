@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { resolve } from "node:path";
 import { realpathSync } from "node:fs";
 import { ExecutionCoordinator, ExecutionConflictError, canonicalExecutionRoot, type ExecutionClaim, type ExecutionTicket } from "./execution-coordinator.js";
@@ -6,6 +7,8 @@ import { contextPrompt, validateContextShape, verifyHostContext, type HostPrepar
 import { createHash, randomUUID } from "node:crypto";
 import { WorkLedger } from "./work-ledger.js";
 import { limitedReasoningEffort } from "./agent-reasoning-limit.js";
+import { nativePosixBootIdentity } from "./posix-boot-identity.js";
+import { recoverUndispatchedPosixAgentWork } from "./alink-posix-agent-recovery.js";
 import { Result, type Result as BetterResult } from "better-result";
 import {
   AgentConflictError,
@@ -26,9 +29,11 @@ import {
 } from "./local-agent-targets.js";
 import {
   type LocalAgentRecord,
+  type LocalAgentSummary,
   type LocalAgentStore,
-  type LocalAgentTurnRecord,
+  type LocalAgentTurnState,
   type LocalAgentWorkspaceScope,
+  type FinishLocalAgentTurnInput,
 } from "./local-agent-store.js";
 import {
   type LocalAgentDriver,
@@ -39,8 +44,7 @@ import {
   type LocalAgentWriteMode,
 } from "./local-agent-runtime.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
-import { ManagedProviderDispatcher, type AtomicProviderAdmission, type ProviderManagedCompletion, type ProviderTurnStarter } from "./provider-managed-dispatch.js";
-import { AgentProviderExecutionError } from "./local-agent-errors.js";
+import { isolatedProviderError, ManagedProviderDispatcher, type AtomicProviderAdmission, type ProviderManagedCompletion, type ProviderTurnStarter } from "./provider-managed-dispatch.js";
 import { assertAllowedPath, expandHomePath } from "./roots.js";
 import {
   isSubagentProviderEnabled,
@@ -91,6 +95,7 @@ export interface LocalAgentManagerOptions {
   subagents: SubagentsConfig;
   /** Experimental only; disabled in regular production and test instances. */
   isolatedProviderTurns?: { enabled: boolean; starter?: ProviderTurnStarter };
+  posixAgentRecovery?: boolean;
 }
 
 export type AgentStartError = AgentTargetError | AgentScopeError | AgentConflictError | AgentStoreError;
@@ -124,9 +129,12 @@ export type LocalAgentWaitResult =
   | { id: string; status: "failed"; error: { code: string; message: string; retryable: boolean } }
   | { id: string; status: "stopped"; error?: { code: string; message: string; retryable: boolean } };
 
+type TurnSettlement = { claim: "ordinary" | "guarded" | "released" };
+
 interface ActiveLocalAgentTurn {
   turnId: number;
   completion: Promise<void>;
+  settled: AbortSignal;
   workRunId: string;
   control?: LocalAgentTurnControl;
 }
@@ -153,22 +161,18 @@ export class LocalAgentManager {
   private readonly execution: ExecutionCoordinator;
   private readonly ledger: WorkLedger;
   private readonly isolatedProvider?: ManagedProviderDispatcher;
-  private readonly guardedClaims = new Set<string>();
-  private readonly finalizedManagedExecutions = new Set<string>();
+  private readonly posixAgentRecovery: boolean;
   private accepting = true;
   private closePromise?: Promise<void>;
 
   constructor(options: LocalAgentManagerOptions) {
     this.store = options.store;
+    this.posixAgentRecovery = options.posixAgentRecovery === true;
     this.execution = new ExecutionCoordinator(options.store.stateDir);
-    if (options.isolatedProviderTurns?.enabled) {
-      // Share ONE SQLite connection for AgentStore, WorkLedger, claims and
-      // managed executions. The coordinator exclusively owns its lifetime.
-      options.store.useSharedDatabase(this.execution.sharedDatabaseHandle);
-      this.ledger = new WorkLedger(options.store.stateDir, this.execution.sharedDatabaseHandle);
-    } else {
-      this.ledger = new WorkLedger(options.store.stateDir);
-    }
+    const database = this.execution.sharedDatabaseHandle;
+    // The coordinator owns the Agent Store and Work Ledger connection.
+    this.store.useSharedDatabase(database);
+    this.ledger = new WorkLedger(options.store.stateDir, database);
     for (const driver of options.drivers) this.drivers.set(driver.provider, driver);
     this.pool = options.pool;
     this.loadProfiles = options.loadProfiles;
@@ -184,7 +188,11 @@ export class LocalAgentManager {
   }
 
   reconcileActiveRuns(message?: string): BetterResult<number, AgentStoreError> {
-    try { this.ledger.reconcileInterruptedExecutions(); }
+    try {
+      // Alink calls this at daemon startup while holding the exclusive lease.
+      if (this.posixAgentRecovery) recoverUndispatchedPosixAgentWork(this.ledger.db);
+      this.ledger.reconcileInterruptedExecutions();
+    }
     catch (error) { return Result.err(new AgentStoreError("reconcile_work_ledger", error)); }
     return this.store.reconcileActiveRunsResult(message);
   }
@@ -293,7 +301,7 @@ export class LocalAgentManager {
     const manager = this;
     return Result.gen(async function* () {
       yield* manager.acceptingResult("continue", agentId);
-      const record = yield* manager.store.getByIdResult(agentId);
+      const record = yield* manager.store.getByIdResult(agentId, true);
       if (!record) return Result.err(agentNotFound(agentId));
       yield* manager.agentWorkspaceResult(record, scope, "continue");
       if (record.controlState === "desktop_owned" || record.controlState === "reconcile_required") {
@@ -335,8 +343,9 @@ export class LocalAgentManager {
   get(
     agentId: string,
     scope: LocalAgentWorkspaceScope,
+    omitResponse = false,
   ): BetterResult<LocalAgentRecord, AgentLookupError> {
-    const lookup = this.store.getByIdResult(agentId);
+    const lookup = this.store.getByIdResult(agentId, omitResponse);
     if (lookup.isErr()) return lookup;
     const record = lookup.value;
     if (!record) return Result.err(agentNotFound(agentId));
@@ -354,22 +363,28 @@ export class LocalAgentManager {
     ));
   }
 
+  listSummaries(scope: LocalAgentWorkspaceScope, limit: number): BetterResult<LocalAgentSummary[], AgentListError> {
+    return this.authorizeWorkspace(scope.workspaceRoot, "list").andThen(workspaceRoot =>
+      this.store.listSummaries({ workspaceId: scope.workspaceId, workspaceRoot }, limit));
+  }
+
   async wait(
     agentIds: readonly string[],
     scope: LocalAgentWorkspaceScope,
     timeoutMs?: number,
     signal?: AbortSignal,
+    omitResponse = false,
   ): Promise<BetterResult<LocalAgentWaitResult[], AgentWaitError>> {
-    const captures: Array<{ agent: LocalAgentRecord; turn?: LocalAgentTurnRecord }> = [];
+    const captures: Array<{ agent: LocalAgentRecord; turn?: LocalAgentTurnState }> = [];
     for (const agentId of unique(agentIds)) {
-      const agent = this.get(agentId, scope);
+      const agent = this.get(agentId, scope, omitResponse);
       if (agent.isErr()) return agent;
-      const turn = this.store.getLatestTurnResult(agentId);
+      const turn = this.store.getLatestTurnResult(agentId, true);
       if (turn.isErr()) return turn;
       captures.push({ agent: agent.value, turn: turn.value });
     }
 
-    const pending: Promise<void>[] = [];
+    const pending: AbortSignal[] = [];
     for (const capture of captures) {
       const queued = capture.agent.status === "queued";
       if (!queued && capture.turn?.status !== "running") continue;
@@ -381,7 +396,7 @@ export class LocalAgentManager {
           `Running turn state is unavailable for subagent ${capture.agent.id}.`,
         ));
       }
-      pending.push(active.completion);
+      pending.push(active.settled);
     }
 
     const timedOut = pending.length > 0
@@ -394,8 +409,8 @@ export class LocalAgentManager {
           results.push({ id: capture.agent.id, status: "running", wait: "timeout" });
           continue;
         }
-        const currentAgent = this.store.getById(capture.agent.id);
-        const promotedTurn = this.store.getLatestTurn(capture.agent.id);
+        const currentAgent = this.store.getById(capture.agent.id, omitResponse);
+        const promotedTurn = this.store.getLatestTurn(capture.agent.id, omitResponse);
         results.push(promotedTurn
           ? waitResultFromTurn(promotedTurn, false)
           : waitResultFromAgent(currentAgent ?? capture.agent, false));
@@ -405,7 +420,11 @@ export class LocalAgentManager {
         results.push(waitResultFromAgent(capture.agent, timedOut));
         continue;
       }
-      const turn = this.store.getTurnByIdResult(capture.turn.id);
+      if (omitResponse && pending.length === 0) {
+        results.push(waitResultFromTurn(capture.turn, false));
+        continue;
+      }
+      const turn = this.store.getTurnByIdResult(capture.turn.id, omitResponse);
       if (turn.isErr()) return turn;
       results.push(turn.value
         ? waitResultFromTurn(turn.value, timedOut)
@@ -468,7 +487,7 @@ export class LocalAgentManager {
           const ticket = sqlite.prepare(`select id from execution_waiters
             where id=? and agent_id=? and owner_id=? and owner_generation is not null`)
             .get(managedTicketId, agentId, this.execution.managedOwnerId);
-          const current = this.store.getById(agentId);
+          const current = this.store.getById(agentId, true);
           if (!ticket || current?.status !== "queued" || active.turnId !== 0) {
             throw new Error("MANAGED_TICKET_ALREADY_PROMOTED_OR_CHANGED");
           }
@@ -504,7 +523,7 @@ export class LocalAgentManager {
   }
 
   async control(input: LocalAgentControlInput): Promise<BetterResult<LocalAgentControlReceipt, AgentContinueError>> {
-    const found = this.get(input.agentId, input.scope);
+    const found = this.get(input.agentId, input.scope, true);
     if (found.isErr()) return found;
     const record = found.value;
     if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(input.requestKey)) return Result.err(new AgentTargetError({
@@ -525,7 +544,7 @@ export class LocalAgentManager {
       if (record.controlState !== "desktop_owned" || this.activeTurns.has(record.id) || !record.providerSessionId) {
         return this.failControl(input, record, "Desktop ownership cannot be returned while provider identity or active-turn state is unconfirmed.");
       }
-      const updated = this.store.setControlState(record.id, "terminal", null, "control_returned");
+      const updated = this.store.setControlState(record.id, "terminal", null, "control_returned", true);
       const receipt = controlReceipt(updated, input.action);
       this.store.completeControlRequest(record.id, input.requestKey, receipt);
       return Result.ok(receipt);
@@ -545,26 +564,29 @@ export class LocalAgentManager {
       if (input.action === "steer") {
         const accepted = await control.steer(input.prompt!);
         if (accepted.turnId !== control.providerTurnId) throw new Error("Provider returned a different turn identity.");
-        const updated = this.store.setControlState(record.id, "devspace_active", control.providerTurnId, "steer_accepted");
+        const updated = this.store.setControlState(record.id, "devspace_active", control.providerTurnId, "steer_accepted", true);
         const receipt = controlReceipt(updated, input.action, control.providerTurnId);
         this.store.completeControlRequest(record.id, input.requestKey, receipt);
         return Result.ok(receipt);
       }
       this.store.setControlState(record.id, input.action === "takeover" ? "desktop_pending" : "interrupting",
-        control.providerTurnId, input.action === "takeover" ? "takeover_requested" : "interrupt_requested");
+        control.providerTurnId, input.action === "takeover" ? "takeover_requested" : "interrupt_requested", true);
       await control.interrupt();
-      const timedOut = await waitForTurns([active.completion], 30_000, undefined);
+      const timedOut = await waitForTurns([active.settled], 30_000, undefined);
       if (timedOut) throw new Error("Provider acknowledged interruption but did not confirm turn completion in time.");
-      const current = this.store.getById(record.id);
+      const current = this.store.getById(record.id, true);
       if (!current) throw new Error("Agent disappeared after interruption.");
+      if (this.posixAgentRecovery && current.controlState === "reconcile_required") {
+        throw new Error("The Agent process termination remains unverified.");
+      }
       const updated = this.store.setControlState(record.id, input.action === "takeover" ? "desktop_owned" : "terminal",
-        null, input.action === "takeover" ? "desktop_ownership_granted" : "interrupt_completed");
+        null, input.action === "takeover" ? "desktop_ownership_granted" : "interrupt_completed", true);
       const receipt = controlReceipt(updated, input.action, control.providerTurnId);
       this.store.completeControlRequest(record.id, input.requestKey, receipt);
       return Result.ok(receipt);
     } catch (error) {
       void error;
-      const current = this.store.setControlState(record.id, "reconcile_required", control.providerTurnId, "control_result_unknown");
+      const current = this.store.setControlState(record.id, "reconcile_required", control.providerTurnId, "control_result_unknown", true);
       const receipt = { ...controlReceipt(current, input.action, control.providerTurnId), accepted: false, message: "Control result is unconfirmed; do not replay it automatically." };
       this.store.completeControlRequest(record.id, input.requestKey, receipt, "reconcile_required");
       return Result.err(new AgentConflictError({ code: "AGENT_CONFLICT", agentId: record.id, operation: "control_reconciliation",
@@ -617,11 +639,11 @@ export class LocalAgentManager {
     this.log("info", "agent_reasoning_resolved", { agentId: record.id, provider: record.provider, model,
       requestedEffort, effectiveEffort: effort, capped: effort !== requestedEffort,
       source: overrides.effort !== undefined ? "caller" : readOnlyDefaults?.effort !== undefined ? "read_only_default" : "target_or_session_default" });
-    overrides = { ...overrides, model: resolvedModel, effort: effort === requestedEffort ? resolvedEffort : effort };
+    overrides = { ...overrides, model: resolvedModel, effort: effort === requestedEffort ? resolvedEffort : effort,
+      writeMode: effectiveMode };
     // The managed path resolves resources BEFORE touching WorkLedger. Its
     // claim, work execution and managed execution commit together.
     const analysisOnly = effectiveMode === "read_only" && this.drivers.get(record.provider as LocalAgentProvider)?.readOnlyConcurrency === true;
-    overrides = { ...overrides, writeMode: effectiveMode };
     const requirement = { workspaceRoot: record.workspaceRoot, kind: "agent" as const, agentId: record.id,
       threadKey: record.providerSessionId ? `${record.provider}:${record.providerSessionId}` : undefined,
       access: analysisOnly ? "read" as const : "write" as const,
@@ -630,14 +652,34 @@ export class LocalAgentManager {
       // A user's explicit lower limit still wins; legacy mode stays at two.
       maxConcurrentAgents: this.subagents.maxConcurrentAgents ?? (this.isolatedProvider ? 4 : 2),
       maxConcurrentReaders: this.subagents.maxConcurrentReaders ?? 2 };
+    const settlement: TurnSettlement = { claim: "ordinary" };
     let claim: ExecutionClaim | undefined;
     let ticket: ExecutionTicket | undefined;
     let executionId: string | undefined;
+    let workRunId = "";
     let managedAdmission: AtomicProviderAdmission | undefined;
     let managedTicket: ReturnType<ManagedProviderDispatcher["enqueue"]> | undefined;
+    const turnInput = { prompt, model: overrides.model ?? record.model, effort: overrides.effort ?? record.effort };
     let begun: ReturnType<LocalAgentStore["beginTurnResult"]> | undefined;
+    const beginManagedTurn = () => {
+      begun = this.store.beginTurnResult(record.id, turnInput);
+      if (begun.isErr()) throw begun.error;
+    };
     const waitMs = this.subagents.queueWaitMs ?? 300_000;
+    const boot = this.posixAgentRecovery ? nativePosixBootIdentity() : undefined;
+    const acquireWithProof = (acquire: () => ExecutionClaim | undefined) => {
+      if (!boot) return acquire();
+      return this.execution.withManagedState(sqlite => {
+        const acquired = acquire();
+        if (acquired) {
+          sqlite.prepare(`insert into alink_posix_agent_claims (claim_id,agent_execution_id,machine_id,boot_id)
+            values(?,?,?,?)`).run(acquired.id, executionId, boot.machine, boot.boot);
+        }
+        return acquired;
+      });
+    };
     try {
+      if (this.posixAgentRecovery && !boot) throw new Error("macOS Agent admission requires a native boot identity.");
       if (this.isolatedProvider) {
         const managedInput = {
           requirement, agentId: record.id, provider: record.provider,
@@ -648,13 +690,7 @@ export class LocalAgentManager {
           prompt, providerSessionId: record.providerSessionId,
         };
         try {
-          managedAdmission = this.isolatedProvider.admit(managedInput, () => {
-            begun = this.store.beginTurnResult(record.id, {
-              prompt, model: overrides.model ?? record.model,
-              effort: overrides.effort ?? record.effort,
-            });
-            if (begun.isErr()) throw begun.error;
-          });
+          managedAdmission = this.isolatedProvider.admit(managedInput, beginManagedTurn);
         } catch (error) {
           if (!(error instanceof ExecutionConflictError) || waitMs === 0) throw error;
           // Both the ticket and local Agent.status=queued MUST commit on
@@ -662,7 +698,7 @@ export class LocalAgentManager {
           // never create an unowned queue intent or an untracked Agent.
           managedTicket = this.isolatedProvider.withTurnTransaction(() => {
             const created = this.isolatedProvider!.enqueue(managedInput, waitMs);
-            const updated = this.store.updateResult(record.id, { status: "queued" });
+            const updated = this.store.updateResult(record.id, { status: "queued" }, true);
             if (updated.isErr()) throw updated.error;
             return created;
           });
@@ -670,23 +706,15 @@ export class LocalAgentManager {
         if (managedAdmission) {
           claim = managedAdmission.claim;
           executionId = managedAdmission.agentExecutionId;
-          this.guardedClaims.add(claim.id);
+          workRunId = managedAdmission.workRunId;
+          settlement.claim = "guarded";
         }
       } else {
-        this.ledger.assertAgentUsable(record.id);
-        const prior = this.ledger.latestExecution(record.id);
-        const priorRun = prior ? this.ledger.run(prior.run_id) : undefined;
-        const reusable = !overrides.workRunId && priorRun?.status === "running" &&
-          JSON.parse(priorRun.origin).entryPoint === "devspace_cli" ? priorRun.id : undefined;
-        const work = overrides.workRunId || reusable
-          ? this.ledger.requireScope(overrides.workRunId ?? reusable!, record.workspaceRoot, workspaceId)
-          : this.ledger.begin({ root: record.workspaceRoot, workspaceId,
-            workItemId: record.workItemId ?? `agent-${record.id}`,
-            runKey: `cli-${randomUUID()}`, title: `DevSpace · ${record.workItemId ?? record.id}`.slice(0, 160),
-            origin: { entryPoint: "devspace_cli", evidence: "server_entry" } });
-        executionId = this.ledger.beginExecution({ runId: work.id, agentId: record.id, provider: record.provider,
+        workRunId = this.ledger.agentWorkRun({ agentId: record.id, root: record.workspaceRoot, workspaceId,
+          workRunId: overrides.workRunId, workItemId: record.workItemId }).id;
+        executionId = this.ledger.beginExecution({ runId: workRunId, agentId: record.id, provider: record.provider,
           model: overrides.model ?? defaults?.model, effort: overrides.effort ?? defaults?.effort });
-        try { claim = this.execution.acquire(requirement); }
+        try { claim = acquireWithProof(() => this.execution.acquire(requirement)); }
         catch (error) {
           if (!(error instanceof ExecutionConflictError) || waitMs === 0) throw error;
           ticket = this.execution.enqueue(requirement, waitMs);
@@ -706,23 +734,16 @@ export class LocalAgentManager {
         "Unable to establish an execution claim; provider was not invoked."));
     }
 
-    // Resolve defaults for this turn, rather than inheriting a previous read-only turn.
-    overrides = {
-      ...overrides,
-      model: overrides.model ?? readOnlyDefaults?.model ?? defaults?.model,
-      effort: overrides.effort ?? readOnlyDefaults?.effort ?? defaults?.effort,
-    };
-    if (!managedTicket) begun ??= this.store.beginTurnResult(record.id, {
-      prompt, model: overrides.model ?? record.model,
-      effort: overrides.effort ?? record.effort,
-    });
-    if (begun?.isErr()) {
+    const abandon = (reason: string) => {
       if (managedAdmission && this.isolatedProvider) {
-        this.isolatedProvider.abandonUndispatched(managedAdmission, "agent_store_begin_turn_failed");
-        this.guardedClaims.delete(managedAdmission.claim.id);
-      } else {
+        this.isolatedProvider.abandonUndispatched(managedAdmission, reason);
+      } else if (!managedTicket) {
         claim?.release(); ticket?.cancel(); this.ledger.endExecution(executionId!, "failed");
       }
+    };
+    if (!managedTicket) begun ??= this.store.beginTurnResult(record.id, turnInput);
+    if (begun?.isErr()) {
+      abandon("agent_store_begin_turn_failed");
       return begun;
     }
     const admittedTurn = begun?.isOk() ? begun.value : undefined;
@@ -738,12 +759,7 @@ export class LocalAgentManager {
       if (admittedTurn) this.store.finishTurnResult(record.id, admittedTurn.turn.id, { status: "failed",
         error: updated.error.message, errorCode: updated.error.code, errorRetryable: updated.error.retryable });
       managedTicket?.cancel();
-      if (managedAdmission && this.isolatedProvider) {
-        this.isolatedProvider.abandonUndispatched(managedAdmission, "agent_store_update_failed");
-        this.guardedClaims.delete(managedAdmission.claim.id);
-      } else if (!managedTicket) {
-        claim?.release(); ticket?.cancel(); this.ledger.endExecution(executionId!, "failed");
-      }
+      abandon("agent_store_update_failed");
       return updated;
     }
     const controller = new AbortController();
@@ -761,37 +777,45 @@ export class LocalAgentManager {
         while (!claim && (ticket || managedTicket)) {
           if (controller.signal.aborted || !this.accepting) throw new Error("Queue cancelled before provider invocation.");
           if (managedTicket && this.isolatedProvider) {
-            managedAdmission = managedTicket.tryAdmit(() => {
-              begun = this.store.beginTurnResult(record.id, {
-                prompt, model: overrides.model ?? record.model,
-                effort: overrides.effort ?? record.effort,
-              });
-              if (begun.isErr()) throw begun.error;
-            });
+            managedAdmission = managedTicket.tryAdmit(beginManagedTurn);
             if (managedAdmission) {
               this.managedQueuedTickets.delete(record.id);
               claim = managedAdmission.claim;
               executionId = managedAdmission.agentExecutionId;
-              this.guardedClaims.add(claim.id);
+              workRunId = managedAdmission.workRunId;
+              settlement.claim = "guarded";
               const active = this.activeTurns.get(record.id);
               if (active) {
                 active.turnId = acceptedTurnId();
-                active.workRunId = managedAdmission.workRunId;
+                active.workRunId = workRunId;
               }
             }
-          } else if (ticket) claim = ticket.tryAcquire();
+          } else if (ticket) {
+            const pending = ticket;
+            claim = acquireWithProof(() => pending.tryAcquire());
+          }
           if (!claim) await delay(100, undefined, { signal: controller.signal });
         }
         this.queuedTurns.delete(record.id);
         this.managedQueuedTickets.delete(record.id);
         if (controller.signal.aborted || !this.accepting) throw new Error("Queue cancelled before provider invocation.");
-        const running = this.store.updateResult(record.id, { status: "running" });
+        const running = this.store.updateResult(record.id, { status: "running" }, true);
         if (running.isErr()) throw running.error;
+        const turnId = acceptedTurnId();
+        if (!claim || !executionId || !workRunId || (this.isolatedProvider && !managedAdmission)) {
+          throw new Error("Agent dispatch requires an admitted claim and work execution.");
+        }
+        if (boot) {
+          const armed = this.execution.sharedDatabaseHandle.sqlite.prepare(`update alink_posix_agent_claims set turn_id=?
+            where claim_id=? and agent_execution_id=? and turn_id is null`)
+            .run(turnId, claim.id, executionId);
+          if (armed.changes !== 1) throw new Error("POSIX_AGENT_DISPATCH_IDENTITY_CHANGED");
+        }
         providerTurnEntered = true;
-        await this.runTurn(running.value, acceptedTurnId(), prompt, overrides, workspaceId,
-          claim, analysisOnly, executionId, managedAdmission?.executionId);
+        await this.runTurn(running.value, turnId, prompt, overrides, workspaceId,
+          analysisOnly, { claim, executionId, workRunId, settlement, managedExecutionId: managedAdmission?.executionId });
       } catch (error) {
-        const existing = this.store.getById(record.id);
+        const existing = this.store.getById(record.id, true);
         if (managedTicket && !managedAdmission && existing?.status === "queued") {
           this.store.updateResult(record.id, {
             status: controller.signal.aborted || !this.accepting ? "stopped" : "error",
@@ -802,8 +826,7 @@ export class LocalAgentManager {
             errorRetryable: false,
           });
         }
-        if (!providerTurnEntered && managedTicket && managedAdmission && claim?.id &&
-            this.guardedClaims.has(claim.id)) {
+        if (!providerTurnEntered && managedTicket && managedAdmission && settlement.claim === "guarded") {
           // After ticket promotion, a failure before runTurn means no Worker
           // was invoked. Release only via durable never-dispatched evidence.
           const state = this.execution.sharedDatabaseHandle.sqlite.prepare(
@@ -813,12 +836,11 @@ export class LocalAgentManager {
           if (state?.phase === "starting" && state.runner_pid === null && !state.armed_evidence) {
             this.isolatedProvider!.abandonUndispatched(managedAdmission,
               "managed_ticket_promoted_but_worker_not_dispatched");
-            this.guardedClaims.delete(claim.id);
-            this.finalizedManagedExecutions.add(executionId!);
+            settlement.claim = "released";
           }
         }
         // runTurn already persisted its own error; don't relabel it a queue failure.
-        const activeTurn = begun?.isOk() ? this.store.getTurnById(begun.value.turn.id) : undefined;
+        const activeTurn = begun?.isOk() ? this.store.getTurnById(begun.value.turn.id, true) : undefined;
         if (existing && activeTurn?.status === "running") this.store.finishTurnResult(record.id, activeTurn.id, {
           status: controller.signal.aborted ? "stopped" : "failed",
           error: controller.signal.aborted ? "Queued turn cancelled before provider invocation." : "Execution could not leave the local queue; inspect its claim.",
@@ -827,33 +849,40 @@ export class LocalAgentManager {
         if (!ticket && !managedTicket) throw error;
       }
     }).finally(() => {
+      const posixClaim = boot && providerTurnEntered ? claim : undefined;
+      if (posixClaim) settlement.claim = "guarded";
       try {
-        const terminal = this.store.getById(record.id)?.status;
-        if (executionId && claim?.id && this.guardedClaims.has(claim.id)) {
-          // No verified Job/ledger commit: quarantine legacy claim. The
-          // upcoming recovery stage must inspect it; never steal by TTL.
-          this.ledger.endExecution(executionId!, "reconciliation_required");
-        } else if (executionId && !this.finalizedManagedExecutions.has(executionId)) {
-          this.ledger.endExecution(executionId!,
-            terminal === "idle" ? "completed" : terminal === "stopped" ? "cancelled" : "failed");
+        if (executionId && settlement.claim !== "released") {
+          const terminal = this.store.getById(record.id, true)?.status;
+          const outcome = terminal === "idle" ? "completed" : terminal === "stopped" ? "cancelled" : "failed";
+          let quarantine = settlement.claim === "guarded";
+          if (posixClaim) {
+            const receipt = this.ledger.execution(executionId);
+            const dispatched = receipt.requested || receipt.boundary_reason === "provider_dispatch_unconfirmed";
+            quarantine = terminal !== "idle" && !!dispatched && !receipt.provider_finished;
+            if (quarantine) this.store.setControlState(record.id, "reconcile_required", null, "posix_agent_termination_unverified", true);
+          }
+          this.ledger.endExecution(executionId, quarantine ? "reconciliation_required" : outcome);
+          if (!quarantine) settlement.claim = "ordinary";
+          else if (posixClaim) this.log("warn", "posix_agent_claim_quarantined", { claimId: posixClaim.id, executionId });
         }
       } finally {
         this.queuedTurns.delete(record.id);
         this.managedQueuedTickets.delete(record.id);
-        const current = this.store.getById(record.id);
+        const current = this.store.getById(record.id, true);
         if (current && ["devspace_active", "interrupting", "desktop_pending"].includes(current.controlState)) {
-          this.store.setControlState(record.id, "terminal", null, "turn_finished");
+          this.store.setControlState(record.id, "terminal", null, "turn_finished", true);
         }
         ticket?.cancel();
         managedTicket?.cancel();
-        if (!claim?.id || !this.guardedClaims.has(claim.id)) claim?.release();
-        this.finalizedManagedExecutions.delete(executionId!);
+        if (settlement.claim === "ordinary") claim?.release();
         this.activeTurns.delete(record.id);
       }
     });
-    const ownedWorkRunId = executionId ? this.ledger.execution(executionId).run_id : "";
-    this.activeTurns.set(record.id, { turnId: admittedTurn?.turn.id ?? 0, completion: turn, workRunId: ownedWorkRunId });
-    void turn.catch(() => undefined);
+    const settled = new AbortController();
+    this.activeTurns.set(record.id, { turnId: admittedTurn?.turn.id ?? 0, completion: turn, settled: settled.signal, workRunId });
+    const notifySettled = () => settled.abort();
+    void turn.then(notifySettled, notifySettled);
     return Result.ok(updated.value);
   }
 
@@ -862,11 +891,11 @@ export class LocalAgentManager {
     turnId: number,
     prompt: string,
     overrides: RunOverrides,
-    workspaceId?: string,
-    claim?: ExecutionClaim,
-    analysisOnly = false,
-    executionId?: string,
-    managedExecutionId?: string,
+    workspaceId: string | undefined,
+    analysisOnly: boolean,
+    { claim, executionId, workRunId, managedExecutionId, settlement }: {
+      claim: ExecutionClaim; executionId: string; workRunId: string; managedExecutionId?: string; settlement: TurnSettlement;
+    },
   ): Promise<void> {
     const startedAt = Date.now();
     this.log("info", "agent_run_started", {
@@ -912,8 +941,8 @@ export class LocalAgentManager {
         return;
       }
       input.value.analysisOnly = analysisOnly;
-      if (executionId) this.ledger.requestedConfiguration(executionId, input.value.model, input.value.effort);
-      if (executionId) input.value.sessionLabel = this.ledger.sessionTitle(this.ledger.execution(executionId).run_id, record.id);
+      this.ledger.requestedConfiguration(executionId, input.value.model, input.value.effort);
+      input.value.sessionLabel = this.ledger.sessionTitle(workRunId, record.id);
       const context: LocalAgentRuntimeContext = {
         agentId: record.id,
         provider: driver.value.provider,
@@ -925,94 +954,88 @@ export class LocalAgentManager {
         agentDir: this.agentDir,
       };
       const callbacks: LocalAgentRunCallbacks = {
-        onNotRequested: executionId ? () => { this.ledger.providerNotRequested(executionId); } : undefined,
+        onNotRequested: () => this.ledger.providerNotRequested(executionId),
         onActivity: (activity) => {
           const saved = this.store.recordActivityResult(record.id, activity);
           if (saved.isErr()) this.log("warn", "agent_progress_persistence_failed", { agentId: record.id, errorCode: saved.error.code });
         },
-        onThreadInfo: executionId ? (observation) => { this.ledger.attachThread(executionId, observation); } : undefined,
-        onNameResult: executionId ? (success) => { this.ledger.nameResult(executionId, success); } : undefined,
-        onRequest: executionId ? () => { this.ledger.requestStarted(executionId); } : undefined,
-        onTurnStarted: executionId ? (turnId) => { this.ledger.turnStarted(executionId, turnId); } : undefined,
+        onThreadInfo: (observation) => { this.ledger.attachThread(executionId, observation); },
+        onNameResult: (success) => this.ledger.nameResult(executionId, success),
+        onRequest: () => this.ledger.requestStarted(executionId),
+        onTurnStarted: (turnId) => this.ledger.turnStarted(executionId, turnId),
         onControlReady: (control) => {
           const active = this.activeTurns.get(record.id);
-          if (!active || active.turnId !== turnId || active.workRunId !== this.ledger.execution(executionId!).run_id) {
+          if (!active || active.turnId !== turnId || active.workRunId !== workRunId) {
             throw new Error("Active turn ownership changed before provider control became ready.");
           }
           active.control = control;
-          this.store.setControlState(record.id, "devspace_active", control.providerTurnId, "turn_control_ready");
+          this.store.setControlState(record.id, "devspace_active", control.providerTurnId, "turn_control_ready", true);
         },
-        onProviderFinished: executionId ? () => { this.ledger.providerFinished(executionId); } : undefined,
+        onProviderFinished: () => this.ledger.providerFinished(executionId),
         onUsage: (usage) => {
           const saved = this.store.recordUsageResult(record.id, usage);
           if (saved.isErr()) this.log("warn", "agent_usage_persistence_failed", { agentId: record.id, errorCode: saved.error.code });
-          if (executionId) this.ledger.usage(executionId, usage);
+          this.ledger.usage(executionId, usage);
         },
         onSessionId: (providerSessionId) => {
-          claim?.bindThread(`${record.provider}:${providerSessionId}`);
-          const current = this.store.getByIdResult(record.id);
+          claim.bindThread(`${record.provider}:${providerSessionId}`);
+          const current = this.store.getByIdResult(record.id, true);
           if (current.isErr()) throw current.error;
-          if (!current.value || current.value.providerSessionId === providerSessionId) return;
-          const updated = this.store.updateResult(record.id, { providerSessionId });
+          const providerSessionWriteMode = record.provider === "claude" ? input.value.writeMode : undefined;
+          if (!current.value || (current.value.providerSessionId === providerSessionId &&
+            current.value.providerSessionWriteMode === providerSessionWriteMode)) return;
+          const updated = this.store.updateResult(record.id, {
+            providerSessionId,
+            providerSessionWriteMode,
+          }, true);
           if (updated.isErr()) throw updated.error;
         },
         onHistoryHandoff: (handoff) => {
-          claim?.bindThread(`${record.provider}:${handoff.threadId}`);
+          claim.bindThread(`${record.provider}:${handoff.threadId}`);
           const updated = this.store.updateResult(record.id, {
             providerSessionId: handoff.threadId,
             recoveryType: handoff.type,
             parentProviderSessionId: handoff.parentThreadId,
-          });
+          }, true);
           if (updated.isErr()) throw updated.error;
         },
       };
       // An older/uninstrumented Codex adapter must never turn unknown paid work into zero.
-      if (executionId && record.provider === "codex") this.ledger.providerDispatchStarted(executionId);
-      if (executionId && record.provider === "codex" && !driver.value.reportsWorkLifecycle) this.ledger.requestStarted(executionId);
-      if (this.isolatedProvider && (!executionId || !claim || !managedExecutionId)) {
-        // An enabled isolation gate must NEVER silently fall back to a
-        // pooled, unmanaged Provider when admission identity is missing.
-        throw new Error("ISOLATED_PROVIDER_ADMISSION_IDENTITY_REQUIRED");
-      }
+      if (record.provider === "codex" || this.posixAgentRecovery) this.ledger.providerDispatchStarted(executionId);
+      if (record.provider === "codex" && !driver.value.reportsWorkLifecycle) this.ledger.requestStarted(executionId);
       let managed: ProviderManagedCompletion | undefined;
-      const result = this.isolatedProvider && executionId && claim
+      const result = this.isolatedProvider
         ? await (async () => {
           const isolated = await this.isolatedProvider!.run({
             claim,
             managedExecutionId: managedExecutionId!,
             agentExecutionId: executionId,
-            workRunId: this.ledger.execution(executionId).run_id,
+            workRunId,
             workspaceId: workspaceId ?? record.workspaceId ?? "agent-workspace",
             context, input: input.value, callbacks,
-            resources: [...new Set([
-              ...(analysisOnly ? [] : this.subagents.sharedResources ?? []),
-              ...(overrides.resources ?? []),
-            ])],
             subagents: this.subagents,
           });
           managed = isolated;
           if (!isolated.completion.ok || !isolated.completion.result) {
-            return Result.err(new AgentProviderExecutionError({
-              code: "PROVIDER_EXECUTION_ERROR", provider: driver.value.provider,
-              agentId: record.id, operation: "isolated_turn",
-              retryable: false,
-              message: isolated.completion.error?.message ?? "Isolated Provider failed after Job cleanup.",
-            }));
+            return Result.err(isolatedProviderError(context, isolated.completion.ok ? undefined : isolated.completion.error));
           }
           return Result.ok(isolated.completion.result);
         })()
         : await this.pool.run(driver.value, context, input.value, callbacks);
+      const settle = (status: "completed" | "failed" | "cancelled", persist: () => LocalAgentRecord) => {
+        if (!managed || !this.isolatedProvider) return this.execution.withManagedState(persist);
+        const updated = this.isolatedProvider.finalize(managed, status, persist);
+        settlement.claim = "released";
+        return updated;
+      };
       if (result.isErr()) {
-        if (managed && this.isolatedProvider && claim) {
-          this.isolatedProvider.finalize(managed, "failed", () => {
-            const persisted = this.store.finishTurnResult(record.id, turnId, {
-              status: "failed", error: result.error.message,
-              errorCode: result.error.code, errorRetryable: result.error.retryable,
-            });
+        if (managed) {
+          const failure = failedTurn(result.error);
+          settle(failure.status === "stopped" ? "cancelled" : "failed", () => {
+            const persisted = this.store.finishTurnResult(record.id, turnId, failure);
             if (persisted.isErr()) throw persisted.error;
+            return persisted.value;
           });
-          this.guardedClaims.delete(claim.id);
-          this.finalizedManagedExecutions.add(executionId!);
         } else {
           this.persistRunError(record, turnId, result.error, startedAt);
         }
@@ -1027,29 +1050,21 @@ export class LocalAgentManager {
           return;
         }
       }
-      const current = this.store.getByIdResult(record.id);
+      const current = this.store.getByIdResult(record.id, true);
       if (current.isErr()) throw current.error;
       if (!current.value) return;
-      let updatedRecord!: LocalAgentRecord;
-      const persistSuccess = () => {
-        if (executionId) this.ledger.saveResponse(executionId, runResult.finalResponse);
+      const updatedRecord = settle("completed", () => {
+        this.ledger.saveResponse(executionId, runResult.finalResponse);
         const saved = this.store.finishTurnResult(record.id, turnId, {
-          providerSessionId: runResult.providerSessionId ?? current.value!.providerSessionId,
+          providerSessionId: runResult.providerSessionId ?? undefined,
           contextSignature: createHash("sha256").update(JSON.stringify([record.provider, input.value.model, input.value.effort,
             input.value.writeMode, profile.value?.body ?? "", "host-first-v1"])).digest("hex"),
           status: "completed",
           response: runResult.finalResponse,
         });
         if (saved.isErr()) throw saved.error;
-        updatedRecord = saved.value;
-      };
-      if (managed && this.isolatedProvider && claim) {
-        this.isolatedProvider.finalize(managed, "completed", persistSuccess);
-        this.guardedClaims.delete(claim.id);
-        this.finalizedManagedExecutions.add(executionId!);
-      } else {
-        persistSuccess();
-      }
+        return saved.value;
+      });
       this.log("info", "agent_run_completed", {
         provider: updatedRecord.provider,
         agentId: updatedRecord.id,
@@ -1057,14 +1072,14 @@ export class LocalAgentManager {
         durationMs: Math.max(0, Date.now() - startedAt),
       });
     } catch (error) {
-      if (this.isolatedProvider && managedExecutionId && claim?.id &&
-          this.guardedClaims.has(claim.id)) {
+      if (this.isolatedProvider && managedExecutionId &&
+          settlement.claim === "guarded") {
         // A Job may already have run; after any uncertain finalization, mark
         // the owning session fenced. A separate recovery process must verify
         // the exact execution before a subsequent write is admitted.
         try {
           this.store.setControlState(record.id, "reconcile_required", null,
-            "managed_turn_finalization_unverified");
+            "managed_turn_finalization_unverified", true);
         } catch (stateError) {
           this.log("error", "managed_turn_fencing_failed", {
             agentId: record.id, errorType: stateError instanceof Error ? stateError.name : typeof stateError,
@@ -1100,13 +1115,10 @@ export class LocalAgentManager {
     error: LocalAgentError,
     startedAt: number,
   ): void {
-    const persisted = this.store.finishTurnResult(record.id, turnId, {
-      status: "failed",
-      error: error.message,
-      errorCode: error.code,
-      errorRetryable: error.retryable,
-    });
-    this.log("error", "agent_run_failed", {
+    const failure = failedTurn(error);
+    const cancelled = failure.status === "stopped";
+    const persisted = this.store.finishTurnResult(record.id, turnId, failure);
+    this.log(cancelled ? "info" : "error", cancelled ? "agent_run_cancelled" : "agent_run_failed", {
       provider: record.provider,
       agentId: record.id,
       providerSessionIdPrefix: record.providerSessionId?.slice(0, 8),
@@ -1145,6 +1157,7 @@ export class LocalAgentManager {
       profileInstructions: stableSlot ? body : undefined,
       workspaceRoot: record.workspaceRoot,
       providerSessionId: record.providerSessionId,
+      providerSessionWriteMode: record.providerSessionWriteMode,
       writeMode: writeMode.value,
       model: record.model ?? profile?.model,
       effort: record.effort ?? profile?.effort,
@@ -1341,10 +1354,6 @@ export class LocalAgentManager {
   }
 }
 
-export function createLocalAgentManager(options: LocalAgentManagerOptions): LocalAgentManager {
-  return new LocalAgentManager(options);
-}
-
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -1356,6 +1365,11 @@ function safeCauseType(cause: unknown): string | undefined {
     if (nested instanceof Error) return nested.name;
   }
   return cause === undefined ? undefined : typeof cause;
+}
+
+function failedTurn(error: LocalAgentError): FinishLocalAgentTurnInput {
+  return { status: error.code === "PROVIDER_CANCELLED" ? "stopped" : "failed", error: error.message,
+    errorCode: error.code, errorRetryable: error.retryable };
 }
 
 function agentNotFound(agentId: string): AgentTargetError {
@@ -1372,38 +1386,26 @@ function unique(values: readonly string[]): string[] {
 }
 
 async function waitForTurns(
-  turns: readonly Promise<void>[],
+  turns: readonly AbortSignal[],
   timeoutMs: number | undefined,
   signal: AbortSignal | undefined,
 ): Promise<boolean> {
-  let timer: NodeJS.Timeout | undefined;
-  let onAbort: (() => void) | undefined;
-  const timeout = timeoutMs === undefined
-    ? undefined
-    : new Promise<"timeout">((resolveTimeout) => {
-        timer = setTimeout(() => resolveTimeout("timeout"), timeoutMs);
-      });
-  const aborted = signal
-    ? new Promise<"aborted">((resolveAbort) => {
-        onAbort = () => resolveAbort("aborted");
-        if (signal.aborted) onAbort();
-        else signal.addEventListener("abort", onAbort, { once: true });
-      })
-    : undefined;
+  const deadline = new AbortController();
+  const timeout = Symbol("agent wait timeout");
+  const timer = timeoutMs === undefined ? undefined : setTimeout(() => deadline.abort(timeout), timeoutMs);
+  const stopped = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
   try {
-    const result = await Promise.race([
-      Promise.allSettled(turns).then(() => "completed" as const),
-      ...(timeout ? [timeout] : []),
-      ...(aborted ? [aborted] : []),
-    ]);
-    return result === "timeout";
+    await Promise.all(turns.filter(turn => !turn.aborted).map(turn => once(turn, "abort", { signal: stopped })));
+    return false;
+  } catch (error) {
+    if (!stopped.aborted) throw error;
+    return stopped.reason === timeout;
   } finally {
     if (timer) clearTimeout(timer);
-    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
-function waitResultFromTurn(turn: LocalAgentTurnRecord, timedOut: boolean): LocalAgentWaitResult {
+function waitResultFromTurn(turn: LocalAgentTurnState, timedOut: boolean): LocalAgentWaitResult {
   switch (turn.status) {
     case "running":
       return { id: turn.agentId, status: "running", ...(timedOut ? { wait: "timeout" } : {}) };
@@ -1461,11 +1463,11 @@ function waitResultFromAgent(agent: LocalAgentRecord, timedOut: boolean): LocalA
   }
 }
 
-function hasTurnFailure(turn: LocalAgentTurnRecord): boolean {
+function hasTurnFailure(turn: LocalAgentTurnState): boolean {
   return turn.error !== undefined || turn.errorCode !== undefined || turn.errorRetryable !== undefined;
 }
 
-function turnFailure(turn: LocalAgentTurnRecord): { code: string; message: string; retryable: boolean } {
+function turnFailure(turn: LocalAgentTurnState): { code: string; message: string; retryable: boolean } {
   return {
     code: turn.errorCode ?? "AGENT_FAILED",
     message: turn.error ?? "Subagent failed without an error message.",

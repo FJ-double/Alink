@@ -10,10 +10,7 @@ export interface IndexedDocumentText { readonly text: string; readonly index: Do
 export interface JoinedDocumentTextIndex { readonly codepoints: number; readonly starts: readonly number[] }
 export interface DocumentTextView { readonly codepoints: number; slice(start: number, end: number): string }
 const INDEX_STRIDE = 1024;
-const pairWidth = (text: string, at: number): number => {
-  const high = text.charCodeAt(at), low = text.charCodeAt(at + 1);
-  return high >= 0xd800 && high <= 0xdbff && low >= 0xdc00 && low <= 0xdfff ? 2 : 1;
-};
+const pairWidth = (text: string, at: number): number => text.codePointAt(at)! > 0xffff ? 2 : 1;
 export function buildDocumentTextIndex(text: string): DocumentTextIndex {
   const firstPair = text.search(/[\uD800-\uDBFF][\uDC00-\uDFFF]/);
   const checkpoints: number[] = [];

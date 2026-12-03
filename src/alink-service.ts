@@ -1,18 +1,27 @@
 import type { Server } from "node:http";
 import { existsSync } from "node:fs";
 import { setTimeout as delay } from "node:timers/promises";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { resolveServerConfig, type ServerConfig } from "./config.js";
+import type { loadAlinkConfigSnapshot } from "./alink-home.js";
 import { createAlinkServer as createServer } from "./alink-server.js";
 import { createLocalAgentClient } from "./local-agent-client.js";
-import { localAgentDaemonPaths } from "./local-agent-daemon-lifecycle.js";
+import { LocalAgentDaemonLock, localAgentDaemonPaths, removeLocalAgentDaemonFiles } from "./local-agent-daemon-lifecycle.js";
 import { loadDevspaceFiles } from "./user-config.js";
 import { createHash } from "node:crypto";
 import { ServerDiagnostics } from "./server-diagnostics.js";
+import { databasePath, openDatabase } from "./db/client.js";
+import { recoverUndispatchedPosixAgentWork } from "./alink-posix-agent-recovery.js";
+import { AlinkServiceBusy } from "./alink-lifecycle-lock.js";
 
 export const alinkConfigRevision = (stored: unknown) => createHash("sha256").update(JSON.stringify(stored)).digest("hex");
-type Runtime = { app: ReturnType<typeof createServer>; listener: Server; revision: string; diagnostics: ServerDiagnostics };
+type Runtime = { app: ReturnType<typeof createServer>; listener: Server; revision: string; diagnostics: ServerDiagnostics; startedAt: number };
 export type AlinkServiceAction = "start" | "stop" | "restart";
-export class AlinkServiceBusy extends Error {}
+export { AlinkServiceBusy };
+
+function loadServiceConfig(env: NodeJS.ProcessEnv): ReturnType<typeof loadAlinkConfigSnapshot> {
+  const files = loadDevspaceFiles(env);
+  return { config: resolveServerConfig(files, env), stored: files.config };
+}
 
 // Keep the local administration listener alive while replacing the MCP runtime.
 // Never kill a process to apply settings; refuse if idle cannot be established.
@@ -21,10 +30,13 @@ export class AlinkService {
   private changing = false;
   constructor(private readonly initial: ServerConfig,
     private readonly env: NodeJS.ProcessEnv = { ...process.env, DEVSPACE_CONFIG_DIR: initial.configDir },
-    private readonly configLoader: (env: NodeJS.ProcessEnv) => ServerConfig = loadConfig) {}
+    private readonly configLoader: (env: NodeJS.ProcessEnv) => ReturnType<typeof loadAlinkConfigSnapshot> = loadServiceConfig) {}
   status() {
+    const listening = this.runtime?.listener.address();
     return { state: this.changing ? "changing" : this.runtime ? "running" : "stopped",
-      config: this.runtime?.app.config, revision: this.runtime?.revision };
+      config: this.runtime?.app.config, revision: this.runtime?.revision,
+      listener: listening && typeof listening !== "string" ? { host: listening.address, port: listening.port } : null,
+      uptimeSeconds: this.runtime ? Math.floor((performance.now() - this.runtime.startedAt) / 1000) : null };
   }
   stageSettings<T>(save: () => T): T {
     if (this.changing) throw new AlinkServiceBusy("Another service change is in progress.");
@@ -34,14 +46,13 @@ export class AlinkService {
     finally { app?.resumeAdmission(); }
   }
   private nextConfig() {
-    const revision = alinkConfigRevision(loadDevspaceFiles(this.env).config);
-    const config = this.configLoader(this.env);
+    const { config, stored } = this.configLoader(this.env);
     if (config.toolMode !== "lite" || config.stateDir !== this.initial.stateDir ||
       config.configDir !== this.initial.configDir || config.oauth.ownerToken !== this.initial.oauth.ownerToken ||
       config.liteAdminPort !== this.initial.liteAdminPort) {
       throw new Error("Changing service identity requires a manual restart.");
     }
-    return { config, revision };
+    return { config, revision: alinkConfigRevision(stored) };
   }
   private async startRuntime(config: ServerConfig, revision: string) {
     config.liteAgentAdmission = () => {
@@ -59,7 +70,7 @@ export class AlinkService {
         listener.once("listening", resolve);
         listener.once("error", reject);
       });
-      this.runtime = { app, listener, revision, diagnostics };
+      this.runtime = { app, listener, revision, diagnostics, startedAt: performance.now() };
     } catch (error) {
       try { await app?.close(); } finally { diagnostics.dispose(); }
       throw error;
@@ -70,7 +81,24 @@ export class AlinkService {
     const agent = createLocalAgentClient(config);
     const status = await agent.status();
     if (status.isErr()) {
-      if (status.error.code === "DAEMON_UNAVAILABLE" && !existsSync(paths.lockPath)) return;
+      if (status.error.code === "DAEMON_UNAVAILABLE") {
+        if (process.platform === "darwin") {
+          const lock = new LocalAgentDaemonLock(paths, true);
+          try {
+            lock.acquire();
+            if (existsSync(databasePath(config.stateDir))) {
+              const state = openDatabase(config.stateDir);
+              try { recoverUndispatchedPosixAgentWork(state.sqlite); }
+              finally { state.close(); }
+            }
+            removeLocalAgentDaemonFiles(paths);
+            return;
+          } catch (cause) {
+            throw new AlinkServiceBusy("Agent daemon state could not be verified.", { cause });
+          } finally { lock.release(); }
+        }
+        if (!existsSync(paths.lockPath)) return;
+      }
       throw new AlinkServiceBusy("Agent daemon state could not be verified.");
     }
     if (status.value.activeTurns > 0) throw new AlinkServiceBusy("Agent tasks are active.");

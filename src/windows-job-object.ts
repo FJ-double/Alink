@@ -1,4 +1,4 @@
-import koffi from "koffi";
+import { loadWindowsLibrary } from "./windows-native-library.js";
 import { randomUUID } from "node:crypto";
 
 /**
@@ -25,11 +25,17 @@ export function windowsJobObjectsSupported(): boolean {
   return process.platform === "win32" && process.arch === "x64";
 }
 
+let bindings: ReturnType<typeof bindJobApi> | undefined;
+
 function win32() {
   if (!windowsJobObjectsSupported()) {
     throw new Error("WINDOWS_JOB_UNSUPPORTED: only win32 x64 has a verified layout.");
   }
-  const kernel32 = koffi.load("kernel32.dll");
+  return bindings ??= bindJobApi();
+}
+
+function bindJobApi() {
+  const kernel32 = loadWindowsLibrary("kernel32.dll");
   return {
     create: kernel32.func("CreateJobObjectW", "void *", ["void *", "str16"]),
     setInfo: kernel32.func("SetInformationJobObject", "int", ["void *", "int", "void *", "uint32"]),

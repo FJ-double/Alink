@@ -47,7 +47,7 @@ export class McpLocalAgentDriver implements LocalAgentDriver {
           const sessionId = typeof structured?.threadId === "string" ? structured.threadId : input.providerSessionId ?? null;
           if (sessionId) { modes.set(sessionId, input.writeMode ?? "allowed"); await callbacks?.onSessionId?.(sessionId); }
           return { provider: this.provider, providerSessionId: sessionId,
-            finalResponse: result.content.filter(item => item.type === "text").map(item => item.text).join("\n"), items: [result] };
+            finalResponse: result.content.filter(item => item.type === "text").map(item => item.text).join("\n") };
         } }),
       };
     } });

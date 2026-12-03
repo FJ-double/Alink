@@ -3,7 +3,6 @@ import { constants, type Stats } from "node:fs";
 import { access, lstat, mkdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, relative, resolve } from "node:path";
 import { TextDecoder } from "node:util";
-import { createTwoFilesPatch, FILE_HEADERS_ONLY } from "diff";
 
 export type PatchOperation = "add" | "update" | "delete" | "move";
 
@@ -15,7 +14,6 @@ export interface AppliedPatchFile {
 
 export interface ApplyPatchResult {
   files: AppliedPatchFile[];
-  patch: string;
   additions: number;
   removals: number;
 }
@@ -340,10 +338,9 @@ export async function isSamePatchFile(
   }
 }
 
-export async function applyPatch(root: string, patch: string): Promise<ApplyPatchResult> {
-  const actions = parsePatch(patch);
+export async function applyPatch(root: string, actions: readonly PatchAction[]): Promise<ApplyPatchResult> {
   const results: AppliedPatchFile[] = [];
-  const patches: string[] = [];
+  const stats = { additions: 0, removals: 0 };
   const staged = new Map<string, StagedTextFile>();
 
   const readStagedOptional = async (absolute: string, displayPath: string): Promise<StagedTextFile> => {
@@ -364,7 +361,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
       const absolute = await resolveConfinedPath(root, action.path);
       const original = await readStagedOptional(absolute, action.path);
       staged.set(absolute, { content: action.content, mode: original?.mode });
-      patches.push(unifiedFilePatch(action.path, action.path, original?.content ?? null, action.content));
+      await addPatchStats(stats, original?.content ?? "", action.content);
       results.push({ path: action.path, operation: original ? "update" : "add" });
       continue;
     }
@@ -374,12 +371,13 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
 
     if (action.kind === "delete") {
       staged.set(absolute, null);
-      patches.push(unifiedFilePatch(action.path, action.path, file.content, null));
+      await addPatchStats(stats, file.content, "");
       results.push({ path: action.path, operation: "delete" });
       continue;
     }
 
     const updated = applyHunks(action.path, file.content, action.hunks);
+    await addPatchStats(stats, file.content, updated);
     if (action.moveTo) {
       const destination = await resolveConfinedPath(root, action.moveTo);
       const samePatchFile = await isSamePatchFile(absolute, destination);
@@ -387,11 +385,9 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
       if (samePatchFile) staged.delete(absolute);
       staged.set(destination, { content: updated, mode: file.mode });
       if (!samePatchFile) staged.set(absolute, null);
-      patches.push(unifiedFilePatch(action.path, action.moveTo, file.content, updated));
       results.push({ path: action.moveTo, previousPath: action.path, operation: "move" });
     } else {
       staged.set(absolute, { content: updated, mode: file.mode });
-      patches.push(unifiedFilePatch(action.path, action.path, file.content, updated));
       results.push({ path: action.path, operation: "update" });
     }
   }
@@ -406,9 +402,7 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
     if (!file) await rm(absolute, { force: true });
   }
 
-  const unifiedPatch = patches.filter(Boolean).join("\n");
-  const stats = countPatchStats(unifiedPatch);
-  return { files: results, patch: unifiedPatch, ...stats };
+  return { files: results, ...stats };
 }
 
 /**
@@ -420,12 +414,10 @@ export async function applyPatch(root: string, patch: string): Promise<ApplyPatc
 async function assertNoStagedAliases(
   root: string,
   staged: Map<string, StagedTextFile>,
-  platform: NodeJS.Platform = process.platform,
 ): Promise<void> {
-  const caseInsensitive = true;
   const seen = new Map<string, { absolute: string; deleted: boolean }>();
   for (const [absolute, file] of staged) {
-    const keys = caseInsensitive ? [`name:${absolute.toLowerCase()}`] : [];
+    const keys = [`name:${absolute.toLowerCase()}`];
     try {
       const identity = await stat(absolute);
       if (identity.ino) keys.push(`inode:${identity.dev}:${identity.ino}`);
@@ -474,46 +466,28 @@ async function writeTextFile(destination: string, content: string, mode?: number
   }
 }
 
-function unifiedFilePatch(
-  oldPath: string,
-  newPath: string,
-  oldContent: string | null,
-  newContent: string | null,
-): string {
-  const oldFileName = oldContent === null ? "/dev/null" : `a/${oldPath}`;
-  const newFileName = newContent === null ? "/dev/null" : `b/${newPath}`;
-  const body = createTwoFilesPatch(
-    oldFileName,
-    newFileName,
-    oldContent ?? "",
-    newContent ?? "",
-    "",
-    "",
-    { context: 3, headerOptions: FILE_HEADERS_ONLY },
-  );
-
-  return [
-    `diff --git a/${oldPath} b/${newPath}`,
-    oldContent === null ? "new file mode 100644" : undefined,
-    newContent === null ? "deleted file mode 100644" : undefined,
-    stripFinalNewline(body),
-  ]
-    .filter((line): line is string => line !== undefined)
-    .join("\n");
-}
-
-function stripFinalNewline(value: string): string {
-  if (value.endsWith("\r\n")) return value.slice(0, -2);
-  if (value.endsWith("\n")) return value.slice(0, -1);
-  return value;
-}
-
-function countPatchStats(patch: string): { additions: number; removals: number } {
-  let additions = 0;
-  let removals = 0;
-  for (const line of patch.split("\n")) {
-    if (line.startsWith("+") && !line.startsWith("+++")) additions += 1;
-    if (line.startsWith("-") && !line.startsWith("---")) removals += 1;
+async function addPatchStats(stats: Pick<ApplyPatchResult, "additions" | "removals">, before: string, after: string): Promise<void> {
+  if (before === after) return;
+  if (!before || !after) {
+    const field = before ? "removals" : "additions";
+    stats[field] += countChangedLines(before || after, before ? "--" : "++");
+    return;
   }
-  return { additions, removals };
+  const { diffLines } = await import("diff");
+  for (const change of diffLines(before, after)) {
+    if (change.added) stats.additions += countChangedLines(change.value, "++");
+    if (change.removed) stats.removals += countChangedLines(change.value, "--");
+  }
+}
+
+function countChangedLines(text: string, headerPrefix: string): number {
+  let count = 0;
+  for (let start = 0; start < text.length;) {
+    // Preserve the existing receipt counts, which excluded diff header prefixes.
+    if (!text.startsWith(headerPrefix, start)) count++;
+    const newline = text.indexOf("\n", start);
+    if (newline < 0) break;
+    start = newline + 1;
+  }
+  return count;
 }

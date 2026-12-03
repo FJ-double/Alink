@@ -9,6 +9,7 @@ export interface LocalAgentRunInput {
     prompt: string;
     workspaceRoot: string;
     providerSessionId?: string;
+    providerSessionWriteMode?: LocalAgentWriteMode;
     writeMode?: LocalAgentWriteMode;
     model?: string;
     effort?: string;
@@ -28,7 +29,6 @@ export interface LocalAgentRunResult {
     provider: LocalAgentProvider;
     providerSessionId: string | null;
     finalResponse: string;
-    items: unknown[];
 }
 /** Exact, live provider connection that owns one active turn. */
 export interface LocalAgentTurnControl {

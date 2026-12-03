@@ -5,6 +5,7 @@ import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from "node:chil
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import {
+  AgentProviderCancelledError,
   AgentProviderExecutionError,
   AgentProviderProtocolError,
   AgentProviderUnavailableError,
@@ -153,6 +154,46 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
     return this.identityPromise;
   }
 
+  private async priorTurns(threadId: string, paginated: boolean): Promise<{ priorTurnIds: string[] | null; priorTurnsClosed: boolean }> {
+    const ids = new Set<string>(), seenCursors = new Set<string>();
+    let closed = true, cursor: string | undefined;
+    try {
+      for (;;) {
+        let turns: unknown, next: unknown = null;
+        if (paginated) {
+          try {
+            const page = asRecord(await this.rpc.request("thread/turns/list",
+              { threadId, cursor, limit: 100, sortDirection: "asc", itemsView: "notLoaded" }, 5_000));
+            turns = page?.data;
+            next = page?.nextCursor;
+          } catch (cause) {
+            // An older peer can advertise the history mode before it supports this read.
+            if (cursor !== undefined || asRecord(asRecord(cause)?.cause)?.code !== -32601) throw cause;
+            paginated = false;
+            continue;
+          }
+        } else {
+          const result = asRecord(await this.control("thread/read", { threadId, includeTurns: true }));
+          const thread = asRecord(result?.thread);
+          if (thread?.id !== threadId) break;
+          turns = thread.turns;
+        }
+        if (!Array.isArray(turns)) break;
+        for (const turn of turns) {
+          const id = readString(turn, "id");
+          if (!id || ids.has(id)) return { priorTurnIds: null, priorTurnsClosed: false };
+          ids.add(id);
+          closed &&= ["completed", "failed", "interrupted"].includes(readString(turn, "status") ?? "");
+        }
+        if (next === null) return { priorTurnIds: [...ids], priorTurnsClosed: closed };
+        if (typeof next !== "string" || !next || seenCursors.has(next)) break;
+        seenCursors.add(next);
+        cursor = next;
+      }
+    } catch { /* An unverified history boundary must stay unknown for usage accounting. */ }
+    return { priorTurnIds: null, priorTurnsClosed: false };
+  }
+
   async run(input: LocalAgentRunInput, callbacks?: LocalAgentRunCallbacks) {
     let requestPossible = false;
     const result = await captureAgentProviderResult({
@@ -198,6 +239,7 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
               detail: "Existing thread identity could not be verified; no resume or inference was requested." }),
           });
         }
+        const paginated = resumeSummary?.historyMode === "paginated";
         let threadConfig: Record<string, unknown> = {};
         const register = async (threadIds: string[]) => {
           const receipt = await this.options.registerProject?.([input.workspaceRoot], threadIds, this.options.env);
@@ -225,7 +267,8 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
         let handoffParent: string | undefined;
         let threadResponse: unknown;
         try {
-          threadResponse = await this.rpc.request(input.providerSessionId ? "thread/resume" : "thread/start", openParams);
+          threadResponse = await this.rpc.request(input.providerSessionId ? "thread/resume" : "thread/start",
+            paginated ? { ...openParams, excludeTurns: true } : openParams);
         } catch (cause) {
           if (!input.providerSessionId || resumeSummary?.historyMode !== "paginated" || !isExplicitPaginatedResumeUnsupported(cause)) throw cause;
           const safeStatus = threadStatusType(resumeSummary);
@@ -273,26 +316,13 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
         }
         if (handoffParent) await callbacks?.onHistoryHandoff?.({ type: "fresh_thread_handoff", parentThreadId: handoffParent, threadId });
         else await callbacks?.onSessionId?.(threadId);
+        const createdHere = !input.providerSessionId || Boolean(handoffParent);
         if (callbacks?.onThreadInfo) {
           const identity = await this.identity(true);
-          let priorTurnIds: string[] | null = input.providerSessionId ? null : [];
-          let priorTurnsClosed = !input.providerSessionId;
-          if (input.providerSessionId) {
-            try {
-              const result = asRecord(await this.control("thread/read", { threadId, includeTurns: true }));
-              const thread = asRecord(result?.thread);
-              const turns = Array.isArray(thread?.turns) ? thread.turns.map(asRecord) : null;
-              if (turns && turns.every((turn) => typeof turn?.id === "string")) {
-                priorTurnIds = turns.map((turn) => turn!.id as string);
-                priorTurnsClosed = turns.every((turn) => ["completed", "failed", "interrupted"].includes(String(turn?.status)));
-              }
-            } catch { /* A missing boundary is reported as unknown, not billed to this task. */ }
-          }
-          await callbacks.onThreadInfo({ ...identity, threadId, createdHere: !input.providerSessionId || Boolean(handoffParent),
-            priorTurnIds: handoffParent ? [] : priorTurnIds, priorTurnsClosed: handoffParent ? true : priorTurnsClosed,
-            title: input.sessionLabel });
+          const history = createdHere ? { priorTurnIds: [], priorTurnsClosed: true } : await this.priorTurns(threadId, paginated);
+          await callbacks.onThreadInfo({ ...identity, ...history, threadId, createdHere, title: input.sessionLabel });
         }
-        if ((!input.providerSessionId || handoffParent) && input.sessionLabel) {
+        if (createdHere && input.sessionLabel) {
           try { await this.control("thread/name/set", { threadId, name: input.sessionLabel }); callbacks?.onNameResult?.(true); }
           catch { callbacks?.onNameResult?.(false); }
         }
@@ -303,39 +333,51 @@ export class CodexAppServerRuntime implements LocalAgentRuntime {
           const usage = parseCodexUsage(value);
           if (!usage || usage.threadId !== threadId) return;
           // Telemetry failure must not cause paid work to be retried or crash the protocol loop.
-          try { callbacks?.onUsage?.({ ...usage, newThread: !input.providerSessionId || Boolean(handoffParent), providerVersion: this.options.version }); }
+          try { callbacks?.onUsage?.({ ...usage, newThread: createdHere, providerVersion: this.options.version }); }
           catch { /* Missing telemetry remains unknown; it is never synthesized as zero. */ }
         }, callbacks?.onTurnStarted, callbacks?.onControlReady, (activity) => {
           try { callbacks?.onActivity?.(activity); } catch { /* Progress cannot fail or replay paid work. */ }
         });
+        const { status, params } = completed;
+        if (status !== "completed" && status !== "failed" && status !== "interrupted") {
+          throw new AgentProviderProtocolError({
+            code: "PROVIDER_PROTOCOL_ERROR", provider: this.provider, operation: "run", retryable: false,
+            message: "Codex did not report a terminal turn status.",
+          });
+        }
         callbacks?.onProviderFinished?.();
-        const parsed = parseCompletedTurn(completed.event.params, completed.items);
-        if (parsed.failure) {
-          const failure = summarizeCodexFailure(completed.event.params);
+        if (status === "interrupted") {
+          throw new AgentProviderCancelledError({
+            code: "PROVIDER_CANCELLED", provider: this.provider, operation: "run", retryable: false,
+            message: "Codex confirmed the turn was interrupted.",
+          });
+        }
+        if (status === "failed") {
+          const failure = summarizeCodexFailure(params);
           throw new AgentProviderExecutionError({
             code: "PROVIDER_EXECUTION_ERROR",
             provider: this.provider,
             operation: "run",
             retryable: failure.retryable,
-            cause: completed.event.params,
+            cause: params,
             message: failure.message,
           });
         }
-        if (!parsed.finalResponse.trim()) {
+        const finalResponse = completed.finalResponse.trim();
+        if (!finalResponse) {
           throw new AgentProviderProtocolError({
             code: "PROVIDER_PROTOCOL_ERROR",
             provider: this.provider,
             operation: "run",
             retryable: false,
-            cause: completed.event.params,
+            cause: params,
             message: "Codex did not return a final assistant response.",
           });
         }
         return {
           provider: this.provider,
           providerSessionId: threadId,
-          finalResponse: parsed.finalResponse.trim(),
-          items: parsed.items,
+          finalResponse,
         };
       },
     });
@@ -480,20 +522,30 @@ interface CodexEvent {
   params?: unknown;
 }
 
-interface CodexTurnResult {
-  event: CodexEvent;
-  items: unknown[];
+interface CodexTurnCompletion {
+  status?: string;
+  params: unknown;
+  finalResponse?: string;
 }
+
+type CodexTurnResult = CodexTurnCompletion & { finalResponse: string };
+
+type CodexTurnReceipt = { turnId?: string } & (
+  | { kind: "item"; text?: string }
+  | { kind: "completed"; completion: CodexTurnCompletion }
+);
 
 interface CodexTurnAccumulator {
   onActivity?: (activity: AgentActivity) => void;
   pendingActivity: Array<{ event: CodexEvent; activity: AgentActivity }>;
   threadId: string;
   turnId?: string;
-  items: unknown[];
+  finalResponse?: string;
+  itemsAfterResponse: number;
+  pendingReceipts: CodexTurnReceipt[];
   pendingUsage: unknown[];
   onUsage?: (value: unknown) => void;
-  completed?: CodexEvent;
+  completed?: boolean;
   resolve: (result: CodexTurnResult) => void;
   reject: (error: Error) => void;
 }
@@ -507,7 +559,6 @@ export class CodexAppServerRpc {
   private readonly recentUsage = new Map<string, { callback: (value: unknown) => void; expires: number }>();
   private nextId = 1;
   private fatalError?: Error;
-  private buffer = "";
   private stderr = "";
 
   constructor(
@@ -558,9 +609,12 @@ export class CodexAppServerRpc {
       resolveTurn = resolve;
       rejectTurn = reject;
     });
+    // A disconnect can reject both turn/start and completion before the latter is awaited.
+    void completion.catch(() => undefined);
     const turn: CodexTurnAccumulator = {
       threadId,
-      items: [],
+      itemsAfterResponse: 0,
+      pendingReceipts: [],
       pendingUsage: [],
       pendingActivity: [],
       onUsage,
@@ -571,38 +625,44 @@ export class CodexAppServerRpc {
     this.turns.set(threadId, turn);
     try {
       const response = await this.request("turn/start", params);
-      turn.turnId = readString(asRecord(response)?.turn, "id");
-      if (turn.turnId) await onTurnStarted?.(turn.turnId);
-      if (turn.turnId) {
-        const providerTurnId = turn.turnId;
-        await onControlReady?.({
-          providerThreadId: threadId,
-          providerTurnId,
-          steer: async (prompt) => {
-            const result = asRecord(await this.request("turn/steer", {
-              threadId,
-              expectedTurnId: providerTurnId,
-              input: [{ type: "text", text: prompt }],
-            }));
-            const turnId = readString(result, "turnId");
-            if (turnId !== providerTurnId) throw new Error("Codex accepted steering for a different turn identity.");
-            return { turnId };
-          },
-          interrupt: async () => {
-            await this.request("turn/interrupt", { threadId, turnId: providerTurnId });
-          },
-          isAlive: () => !this.fatalError && this.turns.get(threadId) === turn,
+      const providerTurnId = readString(asRecord(response)?.turn, "id");
+      if (!providerTurnId) {
+        throw new AgentProviderProtocolError({
+          code: "PROVIDER_PROTOCOL_ERROR", provider: "codex", operation: "turn/start", retryable: false,
+          message: "Codex app-server did not return the started turn's identity.",
         });
       }
+      turn.turnId = providerTurnId;
+      for (const receipt of turn.pendingReceipts) this.handleTurnReceipt(turn, receipt);
+      turn.pendingReceipts = [];
+      await onTurnStarted?.(providerTurnId);
+      await onControlReady?.({
+        providerThreadId: threadId,
+        providerTurnId,
+        steer: async (prompt) => {
+          const result = asRecord(await this.request("turn/steer", {
+            threadId,
+            expectedTurnId: providerTurnId,
+            input: [{ type: "text", text: prompt }],
+          }));
+          const turnId = readString(result, "turnId");
+          if (turnId !== providerTurnId) throw new Error("Codex accepted steering for a different turn identity.");
+          return { turnId };
+        },
+        interrupt: async () => {
+          await this.request("turn/interrupt", { threadId, turnId: providerTurnId });
+        },
+        isAlive: () => !this.fatalError && !turn.completed && this.turns.get(threadId) === turn,
+      });
       for (const pending of turn.pendingActivity) {
-        if (turn.turnId && turnMatchesEvent(turn, pending.event)) turn.onActivity?.(pending.activity);
+        if (turnMatchesEvent(turn, pending.event)) turn.onActivity?.(pending.activity);
       }
       turn.pendingActivity = [];
       for (const usage of turn.pendingUsage) {
-        if (turn.turnId && asRecord(usage)?.turnId === turn.turnId) turn.onUsage?.(usage);
+        if (asRecord(usage)?.turnId === providerTurnId) turn.onUsage?.(usage);
       }
       turn.pendingUsage = [];
-      const result = turn.completed ? { event: turn.completed, items: turn.items } : await completion;
+      const result = await completion;
       // Bounded grace for final usage notifications delivered immediately after completion.
       if (onUsage) await settle(150);
       return result;
@@ -631,9 +691,7 @@ export class CodexAppServerRpc {
   }
 
   private handleLine(line: string): void {
-    this.buffer += line;
-    const trimmed = this.buffer.trim();
-    this.buffer = "";
+    const trimmed = line.trim();
     if (!trimmed) return;
     let message: Record<string, unknown>;
     try {
@@ -690,13 +748,29 @@ export class CodexAppServerRpc {
       } else if (params?.turnId === turn.turnId) turn.onUsage?.(event.params);
       return;
     }
-    if (params?.item !== undefined) {
-      turn.items.push(params.item);
-      if (turn.items.length > MAX_TURN_ITEMS) turn.items.shift();
+    if (event.method !== "turn/completed" && params?.item === undefined) return;
+    const receipt = turnReceipt(event, params);
+    if (!turn.turnId) {
+      turn.pendingReceipts.push(receipt);
+      if (turn.pendingReceipts.length > MAX_TURN_ITEMS) turn.pendingReceipts.shift();
+      return;
     }
-    if (event.method !== "turn/completed" || !turnMatchesEvent(turn, event)) return;
-    turn.completed = event;
-    turn.resolve({ event, items: turn.items.slice() });
+    this.handleTurnReceipt(turn, receipt);
+  }
+
+  private handleTurnReceipt(turn: CodexTurnAccumulator, receipt: CodexTurnReceipt): void {
+    if (turn.completed || receipt.turnId !== turn.turnId) return;
+    if (receipt.kind === "completed") {
+      turn.completed = true;
+      const finalResponse = receipt.completion.finalResponse ?? turn.finalResponse ?? "";
+      turn.finalResponse = undefined;
+      turn.resolve({ ...receipt.completion, finalResponse });
+    } else if (receipt.text !== undefined) {
+      turn.finalResponse = receipt.text;
+      turn.itemsAfterResponse = 0;
+    } else if (turn.finalResponse !== undefined && ++turn.itemsAfterResponse === MAX_TURN_ITEMS) {
+      turn.finalResponse = undefined;
+    }
   }
 
   private findTurn(event: CodexEvent): CodexTurnAccumulator | undefined {
@@ -784,29 +858,34 @@ function sandboxPolicyFor(writeMode: LocalAgentWriteMode | undefined): Record<st
   }
 }
 
-function parseCompletedTurn(params: unknown, items: unknown[]): {
-  finalResponse: string;
-  items: unknown[];
-  failure?: string;
-} {
-  const turn = asRecord(asRecord(params)?.turn);
-  const turnItems = turn?.items;
-  const completedItems = (Array.isArray(turnItems) && turnItems.length > 0 ? turnItems : items).slice(-MAX_TURN_ITEMS);
-  let finalResponse = "";
-  for (const item of completedItems) {
-    const record = asRecord(item);
-    if (!record) continue;
-    const type = record.type;
-    if ((type === "agentMessage" || type === "agent_message") && typeof record.text === "string") {
-      finalResponse = record.text;
+function agentMessageText(item: unknown): string | undefined {
+  const record = asRecord(item);
+  return (record?.type === "agentMessage" || record?.type === "agent_message") &&
+    typeof record.text === "string" ? record.text : undefined;
+}
+
+function turnReceipt(event: CodexEvent, params: Record<string, unknown> | undefined): CodexTurnReceipt {
+  const turn = asRecord(params?.turn);
+  const turnId = readString(turn, "id");
+  if (event.method !== "turn/completed") {
+    return { kind: "item", turnId: readString(params, "turnId") ?? turnId, text: agentMessageText(params?.item) };
+  }
+  const status = readString(turn, "status");
+  const items = turn?.items;
+  let finalResponse: string | undefined;
+  if (status === "completed" && Array.isArray(items) && items.length > 0) {
+    // A populated terminal receipt takes precedence over streamed items.
+    finalResponse = "";
+    const first = Math.max(0, items.length - MAX_TURN_ITEMS);
+    for (let i = items.length - 1; i >= first; i--) {
+      const text = agentMessageText(items[i]);
+      if (text === undefined) continue;
+      finalResponse = text;
+      break;
     }
   }
-  const status = turn?.status;
-  const error = asRecord(turn?.error);
-  const failure = status === "failed"
-    ? directString(error?.message) ?? "Codex turn failed."
-    : undefined;
-  return { finalResponse, items: completedItems, failure };
+  return { kind: "completed", turnId, completion: { status, finalResponse,
+    params: { threadId: params?.threadId, turn: { id: turnId, status, error: turn?.error }, error: params?.error } } };
 }
 
 export function codexAppServerError(message: string, version?: string, stderr?: string): Error {
@@ -836,12 +915,10 @@ function usesWindowsCommandShell(command: string): boolean {
 function turnMatchesEvent(turn: CodexTurnAccumulator, event: CodexEvent): boolean {
   const params = asRecord(event.params);
   const eventThreadId = typeof params?.threadId === "string" ? params.threadId : undefined;
-  const eventTurnId = typeof params?.turnId === "string"
+  const eventTurnId = event.method !== "turn/completed" && typeof params?.turnId === "string"
     ? params.turnId
     : readString(asRecord(params?.turn), "id");
-  if (eventThreadId && eventThreadId !== turn.threadId) return false;
-  if (turn.turnId && eventTurnId && turn.turnId !== eventTurnId) return false;
-  return eventThreadId === turn.threadId || Boolean(turn.turnId && eventTurnId === turn.turnId);
+  return Boolean(turn.turnId && eventTurnId === turn.turnId && (!eventThreadId || eventThreadId === turn.threadId));
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {

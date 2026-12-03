@@ -12,6 +12,7 @@ import {
   writeSync,
 } from "node:fs";
 import { join, resolve } from "node:path";
+import { acquireAlinkLifecycleLock, AlinkLifecycleBusyError } from "./alink-lifecycle-lock.js";
 
 // Older daemons cannot enforce the combined task identity, admission, turn
 // persistence, event-wait, provider-environment, and config-revision contracts.
@@ -81,16 +82,34 @@ export class LocalAgentDaemonAlreadyRunningError extends Error {
 
 export class LocalAgentDaemonLock {
   private acquired = false;
+  private releaseLease?: () => void;
 
-  constructor(readonly paths: LocalAgentDaemonPaths) {}
+  constructor(readonly paths: LocalAgentDaemonPaths, private readonly useKernelLease = false) {}
 
   acquire(): void {
+    if (this.acquired) throw new LocalAgentDaemonAlreadyRunningError(process.pid);
     ensureLocalAgentDaemonStateDir(this.paths.stateDir);
+    if (this.useKernelLease) {
+      try { this.releaseLease = acquireAlinkLifecycleLock(this.paths.stateDir, "agent"); }
+      catch (error) {
+        if (error instanceof AlinkLifecycleBusyError) throw new LocalAgentDaemonAlreadyRunningError(readDaemonPid(this.paths.lockPath));
+        throw error;
+      }
+    }
+    try { this.publishOwner(); }
+    catch (error) {
+      this.releaseLease?.();
+      this.releaseLease = undefined;
+      throw error;
+    }
+  }
+
+  private publishOwner(): void {
     for (let attempt = 0; attempt < 2; attempt += 1) {
       const temporaryPath = `${this.paths.lockPath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
       let published = false;
       try {
-        writeFileSecure(temporaryPath, `${process.pid}\n`);
+        writeFileSecure(temporaryPath, this.useKernelLease ? `${process.pid}\nsqlite-v1\n` : `${process.pid}\n`);
         // Publish the owner record atomically. An empty lock must never be
         // visible to stale-lock recovery between create and write.
         linkSync(temporaryPath, this.paths.lockPath);
@@ -106,15 +125,17 @@ export class LocalAgentDaemonLock {
           rmSync(this.paths.lockPath, { force: true });
         }
         if (!isFileExistsError(error)) throw error;
-        const pid = readDaemonPid(this.paths.lockPath);
-        if (pid !== undefined && isProcessAlive(pid)) {
-          throw new LocalAgentDaemonAlreadyRunningError(pid);
-        }
-        if (pid === undefined) {
+        const owner = readDaemonOwner(this.paths.lockPath);
+        if (!owner) {
           // An undecodable lock may belong to a process that has not finished
           // publishing its owner record. Refuse to delete it automatically.
           throw new LocalAgentDaemonAlreadyRunningError();
         }
+        // A tagged owner must hold the SQLite lease until it removes its marker.
+        // A legacy marker can only be reclaimed when its positive PID is absent.
+        const stale = owner.usesKernelLease ? this.useKernelLease
+          : this.useKernelLease ? daemonPidAbsent(owner.pid) : !isProcessAlive(owner.pid);
+        if (!stale) throw new LocalAgentDaemonAlreadyRunningError(owner.pid);
         if (!removeStaleLock(this.paths.lockPath)) continue;
       }
     }
@@ -124,11 +145,17 @@ export class LocalAgentDaemonLock {
   release(): void {
     if (!this.acquired) return;
     this.acquired = false;
-    if (readDaemonPid(this.paths.pidPath) === process.pid) {
-      rmSync(this.paths.pidPath, { force: true });
-    }
-    if (readDaemonPid(this.paths.lockPath) === process.pid) {
-      rmSync(this.paths.lockPath, { force: true });
+    try {
+      if (readDaemonPid(this.paths.pidPath) === process.pid) {
+        rmSync(this.paths.pidPath, { force: true });
+      }
+      const owner = readDaemonOwner(this.paths.lockPath);
+      if (owner?.pid === process.pid && owner.usesKernelLease === this.useKernelLease) {
+        rmSync(this.paths.lockPath, { force: true });
+      }
+    } finally {
+      this.releaseLease?.();
+      this.releaseLease = undefined;
     }
   }
 }
@@ -175,14 +202,22 @@ export function removeLocalAgentDaemonFiles(paths: LocalAgentDaemonPaths): void 
 }
 
 export function readDaemonPid(pidPath: string): number | undefined {
+  return readDaemonOwner(pidPath)?.pid;
+}
+
+function readDaemonOwner(path: string): { pid: number; usesKernelLease: boolean } | undefined {
   try {
-    const value = readFileSync(pidPath, "utf8").trim();
-    if (!/^\d+$/.test(value)) return undefined;
-    const pid = Number(value);
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+    const value = /^(\d+)(?:\r?\n(sqlite-v1))?$/.exec(readFileSync(path, "utf8").trim());
+    const pid = Number(value?.[1]);
+    return Number.isSafeInteger(pid) && pid > 0 ? { pid, usesKernelLease: value?.[2] === "sqlite-v1" } : undefined;
   } catch {
     return undefined;
   }
+}
+
+function daemonPidAbsent(pid: number): boolean {
+  try { process.kill(pid, 0); return false; }
+  catch (error) { return (error as NodeJS.ErrnoException).code === "ESRCH"; }
 }
 
 export function isProcessAlive(pid: number): boolean {

@@ -8,8 +8,7 @@ Alink 是轻量的本地 MCP 工具与 Agent 执行平台，源于 TaskQuay 和 
 
 - Windows x64：提供内置 Node.js 和生产依赖的离线安装候选包。
 - macOS Apple Silicon：提供需要本机 Node.js 和 pnpm 的安装包，支持可选 LaunchAgent 登录启动。
-- Linux：尚未完成实际运行验收，不承诺正式支持。
-- Agent：复用本机 Codex、Claude Code、Pi、OpenCode CLI，不内置 Agent SDK 或账户。真实推理已验证 Codex、Pi；OpenCode 模型连接与 Claude 实机仍待验收。
+- Agent：复用本机 Codex、Claude Code、Pi、OpenCode CLI。真实推理已覆盖 macOS 上的 Codex、Pi、OpenCode，以及 Windows 上的 Claude Code。Claude Code 2.1.302 已通过跨 Job Object 会话续接和活动回合取消验收。
 
 ## 安装与使用
 
@@ -34,7 +33,11 @@ node install-macos.mjs owner-token
 
 浏览器打开 http://127.0.0.1:7687，使用本地 owner token 登录，授权需要的目录、操作权限、工具及 Agent，保存后安全重启。为远程 MCP 客户端创建独立、最小权限的 Token，默认 MCP 入口为 http://127.0.0.1:7686/mcp。不要公开管理端口或 owner token。
 
-Shell 和 Agent 权限是入口控制，不是操作系统级沙箱；仅向可信客户端授权。POSIX 同启动周期内无法证明异常退出的子进程完全消失时，资源锁保留，不强制释放。Windows 使用 Job Object；macOS 尚不具备等价的完整进程树隔离。当前候选版不适合未受控的公网暴露。
+Shell 和 Agent 授权控制工具入口，命令以本地用户权限运行。仅向可信客户端授权。Windows 使用 Job Object。macOS 的正常前台回执覆盖 Shell 和原进程组，后代仍可能脱离该组。查询、输入和取消需同时提供 `session_id` 和 `execution_id`。取消、信号退出、残留进程或管道以及无法核验的结算会保留资源锁。`recover_tasks` 可在派发前回收，或凭同一设备的不同内核启动代次回收。已经派发且终止证据不足的命令在本次启动期间继续隔离。
+
+运行 `node bin/alink.js check-update` 查询当前平台的新版。加上 `--prerelease` 可查询预发布版。
+
+从单独解包的候选运行时，可加上 `--destination ABSOLUTE_PATH` 查询指定安装的更新。若该安装使用自定义数据目录，请将 `ALINK_HOME` 指向该目录。
 
 ## 从独立源码构建
 

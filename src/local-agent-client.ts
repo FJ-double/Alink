@@ -2,17 +2,16 @@ import { existsSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createConnection } from "node:net";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { matchError, Result, type Result as BetterResult } from "better-result";
 import type { ServerConfig } from "./config.js";
 import {
   AgentDaemonConfigChangedError,
-  AgentDaemonInvalidRequestError,
   AgentDaemonInvalidResponseError,
   AgentDaemonProtocolMismatchError,
   AgentDaemonStartupError,
   AgentDaemonTimeoutError,
-  AgentDaemonUnauthorizedError,
   AgentDaemonUnavailableError,
   agentErrorFromPayload,
   isAgentDaemonError,
@@ -23,6 +22,7 @@ import {
 import {
   decodeAgentRecord,
   decodeAgentRecordList,
+  decodeAgentSummaryList,
   decodeAgentControlReceipt,
   decodeAgentWaitResults,
   decodeDaemonHello,
@@ -30,6 +30,7 @@ import {
   decodeDaemonStatus,
   decodeLocalAgentDaemonResponse,
   encodeLocalAgentDaemonRequest,
+  readLocalAgentDaemonLine,
   LocalAgentDaemonProtocolError,
   type LocalAgentDaemonErrorPayload,
   type LocalAgentDaemonRequest,
@@ -57,7 +58,7 @@ import type {
   RunOverrides,
   StartLocalAgentInput,
 } from "./local-agent-manager.js";
-import type { LocalAgentRecord, LocalAgentWorkspaceScope } from "./local-agent-store.js";
+import type { LocalAgentRecord, LocalAgentSummary, LocalAgentWorkspaceScope } from "./local-agent-store.js";
 import { devspaceConfigDir } from "./user-config.js";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 8_000;
@@ -78,7 +79,7 @@ export interface LocalAgentClientOptions {
   configDir?: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
-  spawnDaemon?: () => void;
+  spawnDaemon?: () => void | Promise<void>;
   endpoint?: string;
 }
 
@@ -89,7 +90,7 @@ export class LocalAgentClient {
   private readonly endpoint: string;
   private readonly startupTimeoutMs: number;
   private readonly requestTimeoutMs: number;
-  private readonly spawnDaemon: () => void;
+  private readonly spawnDaemon: NonNullable<LocalAgentClientOptions["spawnDaemon"]>;
   private startupPromise?: Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>>;
 
   constructor(options: LocalAgentClientOptions) {
@@ -140,9 +141,15 @@ export class LocalAgentClient {
   async get(
     agentId: string,
     scope: LocalAgentWorkspaceScope,
+    signal?: AbortSignal,
+    omitResponse = false,
   ): Promise<BetterResult<LocalAgentRecord, AgentLookupError | AgentDaemonError>> {
-    const result = await this.request("agent.get", { id: agentId, scope });
-    return decodeRequestResult(result, "agent.get", decodeAgentRecord);
+    const result = await this.request("agent.get", { id: agentId, scope, ...(omitResponse ? { omitResponse } : {}) }, undefined, signal);
+    return decodeRequestResult(result, "agent.get", value => {
+      const record = decodeAgentRecord(value);
+      if (omitResponse) delete record.latestResponse;
+      return record;
+    });
   }
 
   async cancelQueued(agentId: string, scope: LocalAgentWorkspaceScope): Promise<BetterResult<LocalAgentRecord, AgentContinueError | AgentDaemonError>> {
@@ -150,17 +157,19 @@ export class LocalAgentClient {
     return decodeRequestResult(result, "agent.cancelQueued", decodeAgentRecord);
   }
 
-  async list(
-    scope: LocalAgentWorkspaceScope,
-  ): Promise<BetterResult<LocalAgentRecord[], AgentListError | AgentDaemonError>> {
-    const result = await this.request("agent.list", scope);
-    return decodeRequestResult(result, "agent.list", decodeAgentRecordList);
+  list(scope: LocalAgentWorkspaceScope): Promise<BetterResult<LocalAgentRecord[], AgentListError | AgentDaemonError>>;
+  list(scope: LocalAgentWorkspaceScope, summaryLimit: number): Promise<BetterResult<LocalAgentSummary[], AgentListError | AgentDaemonError>>;
+  async list(scope: LocalAgentWorkspaceScope, summaryLimit?: number) {
+    const result = await this.request("agent.list", { ...scope, summaryLimit });
+    return summaryLimit === undefined ? decodeRequestResult(result, "agent.list", decodeAgentRecordList)
+      : decodeRequestResult(result, "agent.list", value => decodeAgentSummaryList(value, summaryLimit));
   }
 
   async wait(
     agentIds: readonly string[],
     scope: LocalAgentWorkspaceScope,
     timeoutMs?: number,
+    options: { signal?: AbortSignal; omitResponse?: boolean } = {},
   ): Promise<BetterResult<LocalAgentWaitResult[], AgentWaitError | AgentDaemonError>> {
     const transportTimeoutMs = timeoutMs === undefined
       ? null
@@ -169,7 +178,8 @@ export class LocalAgentClient {
       ids: [...agentIds],
       scope,
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
-    }, transportTimeoutMs);
+      ...(options.omitResponse ? { omitResponse: true } : {}),
+    }, transportTimeoutMs, options.signal);
     return decodeRequestResult(result, "agent.wait", decodeAgentWaitResults);
   }
 
@@ -196,8 +206,9 @@ export class LocalAgentClient {
     return this.startupPromise;
   }
 
-  private async ensureReadyForObservation(): Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>> {
-    const existing = await this.tryHello(true);
+  private async ensureReadyForObservation(signal?: AbortSignal): Promise<BetterResult<LocalAgentDaemonStatus, AgentDaemonError>> {
+    const existing = await this.tryHello(true, signal);
+    signal?.throwIfAborted();
     if (existing.isErr()) return existing;
     if (existing.value) return Result.ok(existing.value);
     return this.ensureReady();
@@ -208,8 +219,22 @@ export class LocalAgentClient {
     if (existing.isErr()) return existing;
     if (existing.value) return Result.ok(existing.value);
 
+    const deadline = Date.now() + this.startupTimeoutMs;
     try {
-      this.spawnDaemon();
+      const started = this.spawnDaemon();
+      if (started) {
+        // The in-process import resolves when the daemon has opened its listener.
+        const timeout = new AbortController();
+        const ready = await Promise.race([
+          started.then(() => true),
+          delay(this.startupTimeoutMs, false, { signal: timeout.signal, ref: false }),
+        ]).finally(() => timeout.abort());
+        if (ready) {
+          const hello = await this.tryHello();
+          if (hello.isErr()) return hello;
+          if (hello.value) return Result.ok(hello.value);
+        }
+      }
     } catch (cause) {
       return Result.err(new AgentDaemonStartupError({
         code: "DAEMON_STARTUP_FAILURE",
@@ -219,7 +244,6 @@ export class LocalAgentClient {
         message: `Unable to start the local agent daemon in ${this.stateDir}.`,
       }));
     }
-    const deadline = Date.now() + this.startupTimeoutMs;
     let lastError: AgentDaemonError | undefined;
     while (Date.now() < deadline) {
       await delay(RETRY_DELAY_MS);
@@ -245,6 +269,7 @@ export class LocalAgentClient {
 
   private async tryHello(
     allowStaleBusyConfig = false,
+    signal?: AbortSignal,
   ): Promise<BetterResult<LocalAgentDaemonStatus | undefined, AgentDaemonError>> {
     const authToken = this.authTokenResult("hello");
     if (authToken.isErr()) return authToken;
@@ -255,7 +280,7 @@ export class LocalAgentClient {
       method: "hello",
       params: {},
       configRevision: this.configRevision,
-    }, this.requestTimeoutMs);
+    }, this.requestTimeoutMs, signal);
     if (response.isErr()) {
       if (
         response.error.code === "DAEMON_UNAVAILABLE"
@@ -400,10 +425,13 @@ export class LocalAgentClient {
     method: M,
     params: Extract<LocalAgentDaemonRequest, { method: M }>['params'],
     timeoutMs: number | null = this.requestTimeoutMs,
+    signal?: AbortSignal,
   ): Promise<BetterResult<unknown, RequestError<M>>> {
+    signal?.throwIfAborted();
     const ready = await (isObservationRequest(method)
-      ? this.ensureReadyForObservation()
+      ? this.ensureReadyForObservation(signal)
       : this.ensureReady());
+    signal?.throwIfAborted();
     if (ready.isErr()) return ready as BetterResult<unknown, RequestError<M>>;
     const authToken = this.authTokenResult(method);
     if (authToken.isErr()) return authToken as BetterResult<unknown, RequestError<M>>;
@@ -413,7 +441,7 @@ export class LocalAgentClient {
       authToken: authToken.value,
       method,
       params,
-    } as LocalAgentDaemonRequest, timeoutMs ?? undefined);
+    } as LocalAgentDaemonRequest, timeoutMs ?? undefined, signal);
     if (response.isErr()) return response as BetterResult<unknown, RequestError<M>>;
     if (!response.value.ok) {
       const error = decodeRemoteError(response.value.error, method);
@@ -574,10 +602,12 @@ async function sendRequest(
   endpoint: string,
   request: LocalAgentDaemonRequest,
   timeoutMs?: number,
+  signal?: AbortSignal,
 ): Promise<BetterResult<LocalAgentDaemonResponse, AgentDaemonError>> {
-  return new Promise((resolve) => {
+  signal?.throwIfAborted();
+  return new Promise((resolve, reject) => {
     const socket = createConnection(endpoint);
-    let buffer = "";
+    const fragments: string[] = [];
     let settled = false;
     const timer = timeoutMs === undefined
       ? undefined
@@ -591,23 +621,28 @@ async function sendRequest(
         }, timeoutMs);
 
     const finish = (
-      result: BetterResult<LocalAgentDaemonResponse, AgentDaemonError>,
+      result: BetterResult<LocalAgentDaemonResponse, AgentDaemonError> | undefined,
       destroy = false,
     ) => {
       if (settled) return;
       settled = true;
+      fragments.length = 0;
       if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       if (destroy) socket.destroy();
-      resolve(result);
+      if (result) resolve(result);
+      else reject(signal?.reason);
     };
+    const onAbort = () => finish(undefined, true);
+    signal?.addEventListener("abort", onAbort, { once: true });
 
     socket.setEncoding("utf8");
-    socket.on("data", (chunk: string | Buffer) => {
-      buffer += chunk.toString();
-      const newline = buffer.indexOf("\n");
-      if (newline === -1) return;
+    socket.on("data", (chunk: string) => {
+      if (settled) return;
+      const line = readLocalAgentDaemonLine(fragments, chunk);
+      if (line === undefined) return;
       try {
-        const response = decodeLocalAgentDaemonResponse(JSON.parse(buffer.slice(0, newline)) as unknown);
+        const response = decodeLocalAgentDaemonResponse(JSON.parse(line) as unknown);
         if (response.requestId !== request.requestId) {
           throw new LocalAgentDaemonProtocolError("INVALID_RESPONSE", "Daemon response request id did not match.");
         }
@@ -728,8 +763,4 @@ function isRequestError(
     case "daemon.logs":
       return false;
   }
-}
-
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }

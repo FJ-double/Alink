@@ -1,6 +1,7 @@
 import type {
   LocalAgentRecord,
   LocalAgentStatus,
+  LocalAgentSummary,
   LocalAgentWorkspaceScope,
 } from "./local-agent-store.js";
 import type {
@@ -13,42 +14,28 @@ import type {
 import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
 import { validateContextShape } from "./workspace-context.js";
 import { decodeAgentProgress } from "./agent-progress.js";
-import { LOCAL_AGENT_DAEMON_PROTOCOL_VERSION } from "./local-agent-daemon-lifecycle.js";
-
-export type LocalAgentDaemonMethod =
-  | "hello"
-  | "agent.start"
-  | "agent.continue"
-  | "agent.cancelQueued"
-  | "agent.control"
-  | "agent.get"
-  | "agent.list"
-  | "agent.wait"
-  | "daemon.status"
-  | "daemon.stop"
-  | "daemon.logs";
 
 export type LocalAgentDaemonRequest =
   | (AgentDaemonRequestBase<"hello", Record<string, never>> & { configRevision?: string })
   | AgentDaemonRequestBase<"agent.start", StartLocalAgentInput>
   | AgentDaemonRequestBase<"agent.continue", { id: string; prompt: string; scope: LocalAgentWorkspaceScope; overrides?: RunOverrides }>
-  | AgentDaemonRequestBase<"agent.get", { id: string; scope: LocalAgentWorkspaceScope }>
+  | AgentDaemonRequestBase<"agent.get", { id: string; scope: LocalAgentWorkspaceScope; omitResponse?: boolean }>
   | AgentDaemonRequestBase<"agent.cancelQueued", { id: string; scope: LocalAgentWorkspaceScope }>
   | AgentDaemonRequestBase<"agent.control", LocalAgentControlInput>
-  | AgentDaemonRequestBase<"agent.list", LocalAgentWorkspaceScope>
+  | AgentDaemonRequestBase<"agent.list", LocalAgentWorkspaceScope & { summaryLimit?: number }>
   | AgentDaemonRequestBase<"agent.wait", {
       ids: string[];
       scope: LocalAgentWorkspaceScope;
       timeoutMs?: number;
+      omitResponse?: boolean;
     }>
   | AgentDaemonRequestBase<"daemon.status", Record<string, never>>
   | AgentDaemonRequestBase<"daemon.stop", { ifIdle?: boolean }>
   | AgentDaemonRequestBase<"daemon.logs", { lines?: number }>;
 
-interface AgentDaemonRequestBase<
-  M extends LocalAgentDaemonMethod,
-  P,
-> {
+export type LocalAgentDaemonMethod = LocalAgentDaemonRequest["method"];
+
+interface AgentDaemonRequestBase<M extends string, P> {
   requestId: string;
   protocolVersion: number;
   authToken: string;
@@ -97,6 +84,21 @@ export type LocalAgentDaemonResponse =
       error: LocalAgentDaemonErrorPayload;
     };
 
+// Each RPC connection reads a single newline-delimited UTF-8 frame.
+export function readLocalAgentDaemonLine(fragments: string[], chunk: string): string | undefined {
+  const newline = chunk.indexOf("\n");
+  if (newline === -1) {
+    fragments.push(chunk);
+    return undefined;
+  }
+  const tail = chunk.slice(0, newline);
+  if (!fragments.length) return tail;
+  fragments.push(tail);
+  const line = fragments.join("");
+  fragments.length = 0;
+  return line;
+}
+
 export function encodeLocalAgentDaemonRequest(request: LocalAgentDaemonRequest): string {
   return `${JSON.stringify(request)}\n`;
 }
@@ -107,86 +109,51 @@ export function encodeLocalAgentDaemonResponse(response: LocalAgentDaemonRespons
 
 export function decodeLocalAgentDaemonRequest(value: unknown): LocalAgentDaemonRequest {
   const record = asRecord(value);
-  const requestId = requiredString(record?.requestId, "requestId");
-  const protocolVersion = requiredInteger(record?.protocolVersion, "protocolVersion");
-  const authToken = requiredString(record?.authToken, "authToken");
-  const method = requiredString(record?.method, "method") as LocalAgentDaemonMethod;
+  const header = {
+    requestId: requiredString(record?.requestId, "requestId"),
+    protocolVersion: requiredInteger(record?.protocolVersion, "protocolVersion"),
+    authToken: requiredString(record?.authToken, "authToken"),
+  };
+  const method = requiredString(record?.method, "method");
   const params = record?.params;
 
   switch (method) {
     case "hello":
       return {
-        requestId,
-        protocolVersion,
-        authToken,
+        ...header,
         method,
         params: decodeEmptyParams(params),
         configRevision: optionalString(record?.configRevision),
       };
     case "daemon.status":
-      return { requestId, protocolVersion, authToken, method, params: decodeEmptyParams(params) } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeEmptyParams(params) };
     case "daemon.stop":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeStopParams(params),
-      };
+      return { ...header, method, params: decodeStopParams(params) };
     case "agent.start":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeStartInput(params),
-      } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeStartInput(params) };
     case "agent.continue":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeContinueInput(params),
-      } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeContinueInput(params) };
     case "agent.control":
-      return { requestId, protocolVersion, authToken, method, params: decodeControlInput(params) };
+      return { ...header, method, params: decodeControlInput(params) };
     case "agent.cancelQueued":
-    case "agent.get":
+    case "agent.get": {
+      const target = asRecord(params);
       return {
-        requestId,
-        protocolVersion,
+        ...header,
         method,
-        authToken,
         params: {
-          id: requiredString(asRecord(params)?.id, "id"),
-          scope: decodeWorkspaceScope(asRecord(params)?.scope),
+          id: requiredString(target?.id, "id"),
+          scope: decodeWorkspaceScope(target?.scope),
+          ...(method === "agent.get" && target?.omitResponse === true ? { omitResponse: true } : {}),
         },
-      } as LocalAgentDaemonRequest;
+      };
+    }
     case "agent.list":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeListScope(params),
-      } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeListScope(params) };
     case "agent.wait":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeWaitParams(params),
-      } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeWaitParams(params) };
     case "daemon.logs":
-      return {
-        requestId,
-        protocolVersion,
-        authToken,
-        method,
-        params: decodeLogsParams(params),
-      } as LocalAgentDaemonRequest;
+      return { ...header, method, params: decodeLogsParams(params) };
     default:
       throw new LocalAgentDaemonProtocolError("UNKNOWN_METHOD", `Unknown daemon method: ${method}`);
   }
@@ -222,14 +189,13 @@ export function decodeLocalAgentDaemonResponse(value: unknown): LocalAgentDaemon
 
 export function decodeAgentRecord(value: unknown): LocalAgentRecord {
   const record = asRecord(value);
-  const status = requiredString(record?.status, "status");
-  if (!isLocalAgentStatus(status)) throw new LocalAgentDaemonProtocolError("INVALID_RECORD", "Invalid agent status.");
+  const { id, status, provider } = decodeAgentSummary(record);
   return {
-    id: requiredString(record?.id, "id"),
+    id,
     workspaceId: optionalString(record?.workspaceId),
     workspaceRoot: requiredString(record?.workspaceRoot, "workspaceRoot"),
     profileName: requiredString(record?.profileName, "profileName"),
-    provider: requiredString(record?.provider, "provider"),
+    provider,
     model: optionalString(record?.model),
     effort: optionalString(record?.effort),
     providerSessionId: optionalString(record?.providerSessionId),
@@ -255,6 +221,17 @@ export function decodeAgentRecord(value: unknown): LocalAgentRecord {
 export function decodeAgentRecordList(value: unknown): LocalAgentRecord[] {
   if (!Array.isArray(value)) throw new LocalAgentDaemonProtocolError("INVALID_RESULT", "Daemon returned an invalid agent list.");
   return value.map(decodeAgentRecord);
+}
+
+export function decodeAgentSummaryList(value: unknown, limit: number): LocalAgentSummary[] {
+  if (!Array.isArray(value)) throw new LocalAgentDaemonProtocolError("INVALID_RESULT", "Daemon returned an invalid agent list.");
+  return value.slice(0, limit).map(entry => decodeAgentSummary(asRecord(entry)));
+}
+
+function decodeAgentSummary(record: ReturnType<typeof asRecord>): LocalAgentSummary {
+  const status = requiredString(record?.status, "status");
+  if (!isLocalAgentStatus(status)) throw new LocalAgentDaemonProtocolError("INVALID_RECORD", "Invalid agent status.");
+  return { id: requiredString(record?.id, "id"), status, provider: requiredString(record?.provider, "provider") };
 }
 
 export function decodeAgentControlReceipt(value: unknown): LocalAgentControlReceipt {
@@ -418,8 +395,13 @@ function decodeWorkspaceScope(value: unknown): LocalAgentWorkspaceScope {
   };
 }
 
-function decodeListScope(value: unknown): LocalAgentWorkspaceScope {
-  return decodeWorkspaceScope(value);
+function decodeListScope(value: unknown): LocalAgentWorkspaceScope & { summaryLimit?: number } {
+  const scope = decodeWorkspaceScope(value);
+  const supplied = asRecord(value)?.summaryLimit;
+  if (supplied === undefined) return scope;
+  const summaryLimit = requiredInteger(supplied, "summaryLimit");
+  if (summaryLimit < 1 || summaryLimit > 101) throw new LocalAgentDaemonProtocolError("INVALID_PARAMS", "Invalid agent list limit.");
+  return { ...scope, summaryLimit };
 }
 
 function decodeStopParams(value: unknown): { ifIdle?: boolean } {
@@ -433,6 +415,7 @@ function decodeWaitParams(value: unknown): {
   ids: string[];
   scope: LocalAgentWorkspaceScope;
   timeoutMs?: number;
+  omitResponse?: boolean;
 } {
   const record = asRecord(value);
   if (!record) {
@@ -459,6 +442,7 @@ function decodeWaitParams(value: unknown): {
     ids: ids.map((id, index) => requiredString(id, `ids[${index}]`)),
     scope: decodeWorkspaceScope(record.scope),
     ...(timeoutMs === undefined ? {} : { timeoutMs }),
+    ...(record.omitResponse === true ? { omitResponse: true } : {}),
   };
 }
 
@@ -551,8 +535,4 @@ function optionalBoolean(value: unknown): boolean | undefined {
 function asRecord(value: unknown): Record<string, unknown> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   return value as Record<string, unknown>;
-}
-
-export function supportedDaemonProtocolVersion(): number {
-  return LOCAL_AGENT_DAEMON_PROTOCOL_VERSION;
 }

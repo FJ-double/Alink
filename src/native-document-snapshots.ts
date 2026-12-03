@@ -10,7 +10,7 @@ export type ImmutableDocumentData<T> = T extends readonly (infer U)[] ? readonly
 interface Entry { value: unknown; bytes: number; expires: number }
 const DEFAULT_BYTES = 16 * 1024 * 1024;
 const DEFAULT_ENTRIES = 32;
-const DEFAULT_TTL_MS = 120_000;
+export const DOCUMENT_SNAPSHOT_TTL_MS = 120_000;
 /** Conservative deterministic JS-data accounting, not measured heap allocation or process RSS. */
 export function documentSnapshotBytes(value: unknown, limit = Number.MAX_SAFE_INTEGER): number {
   const seen = new WeakSet<object>();
@@ -47,7 +47,7 @@ export class DocumentSnapshotCache {
   constructor(options: DocumentSnapshotCacheOptions = {}) {
     this.maxBytes = options.maxBytes ?? DEFAULT_BYTES;
     this.maxEntries = options.maxEntries ?? DEFAULT_ENTRIES;
-    this.ttlMs = options.ttlMs ?? DEFAULT_TTL_MS;
+    this.ttlMs = options.ttlMs ?? DOCUMENT_SNAPSHOT_TTL_MS;
     this.now = options.now ?? Date.now;
     if (![this.maxBytes, this.maxEntries, this.ttlMs].every(n => Number.isSafeInteger(n) && n >= 0))
       throw new Error("Document snapshot limits must be nonnegative safe integers.");
