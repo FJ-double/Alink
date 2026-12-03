@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Alink · 首次连接</title>
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.mjs"></script>
+</head>
+<body>
+<header class="top"><div class="brand"><span class="mark" aria-hidden="true">A</span><span>Alink <small>首次连接</small></span></div><span class="badge">演示 · 未连接真实公网</span></header>
+<main>
+  <section class="intro">
+    <p class="eyebrow">安装完成　/　首次设置</p>
+    <h1>让云端助手访问<br>你选的工作目录<span>.</span></h1>
+    <p>选一种隧道方式，再明确授权一个文件夹。管理和撤销权限始终在这台电脑完成。</p>
+  </section>
+  <div class="layout">
+    <div class="main-flow">
+      <section class="box">
+        <div class="section-title"><span class="number">01</span><div><h2>你想怎么连接？</h2><p>对于已经购买隧道的用户，不用填写 Cloudflare Token、IP 或隧道配置。</p></div></div>
+        <fieldset id="modes"><legend class="sr-only">隧道方式</legend>
+          <label class="choice"><input type="radio" name="mode" value="bought" checked><span class="choice-body"><strong>使用购买的隧道</strong><small>填一次激活码，由 Alink 管理连接。</small></span></label>
+          <label class="choice"><input type="radio" name="mode" value="byo"><span class="choice-body"><strong>我自己配置</strong><small>已有自己的域名和 Cloudflare 隧道。</small></span></label>
+        </fieldset>
+        <form id="bought-form" autocomplete="off">
+          <label for="code">一次性激活码</label>
+          <div class="input-action"><input id="code" placeholder="输入演示激活码" maxlength="24" required aria-describedby="buy-hint" spellcheck="false"><button id="activate">绑定这台设备</button></div>
+          <small id="buy-hint">试用演示码 <code>ALINK-DEMO-7K2Q</code>。不要输入真实激活码。</small>
+        </form>
+        <form id="byo-form" autocomplete="off" hidden>
+          <div class="byo-grid">
+            <div><label for="hostname">自己的 MCP 主机名</label><input id="hostname" placeholder="my-link.invalid" maxlength="64" required spellcheck="false"></div>
+            <div><label for="credential">自己的隧道凭据</label><input id="credential" type="password" placeholder="只填演示凭据" maxlength="28" required aria-describedby="byo-hint" autocomplete="off"></div>
+          </div>
+          <div class="byo-actions"><small id="byo-hint">试用 <code>my-link.invalid</code> 和 <code>DEMO-OWN-TUNNEL</code>。不要贴真实凭据；本页不会传输或保存凭据。</small><button id="save-byo">校验演示设置</button></div>
+        </form>
+        <p id="message" role="status" aria-live="polite"></p>
+      </section>
+      <section class="box" id="access">
+        <div class="section-title"><span class="number">02</span><div><h2>授权一个文件夹</h2><p>只有你确认后，云端助手才可读取这个范围。其他目录、写入和终端均不开放。</p></div></div>
+        <div class="folder"><div><strong>📁　工作资料</strong><small>演示文件夹 · 不会读取真实磁盘</small></div><span class="permission">仅可读取</span></div>
+        <button type="button" id="grant" class="secondary" disabled>确认授权此文件夹</button>
+        <p id="access-note">先绑定本机，再确认要开放的目录。</p>
+      </section>
+    </div>
+    <aside class="box monitor" aria-label="连接状态">
+      <p class="eyebrow">逐步验证</p><h2>连接状态</h2>
+      <ol class="timeline" aria-live="polite">
+        <li id="stage-device"><span class="dot"></span><div><strong>设备绑定</strong><span id="device-state">未绑定</span></div></li>
+        <li id="stage-tunnel"><span class="dot"></span><div><strong>隧道连接</strong><span id="tunnel-state">未上线</span></div></li>
+        <li id="stage-mcp"><span class="dot"></span><div><strong>MCP 检查</strong><span id="mcp-state">未验证</span></div></li>
+      </ol>
+      <div class="endpoint" id="endpoint" hidden>
+        <strong>MCP 演示地址</strong><code id="mcp-address"></code>
+        <small id="endpoint-note">不是实际公网连接。</small>
+      </div>
+      <div class="lab">
+        <p>仅用于演示的操作</p>
+        <button type="button" id="simulate-online" class="secondary" disabled>模拟隧道上线</button>
+        <button type="button" id="simulate-probe" class="secondary" disabled>模拟 MCP 检查通过</button>
+        <button type="button" id="simulate-probe-fail" class="secondary" disabled>模拟 MCP 检查失败</button>
+        <button type="button" id="simulate-offline" class="secondary" disabled>模拟隧道掉线</button>
+        <button type="button" id="reset" class="tertiary">重置演示</button>
+      </div>
+    </aside>
+  </div>
+  <footer>管理 WebUI 仅在本机 127.0.0.1 打开，不随 MCP 隧道公开。本演示不创建连接、不读取真实目录。</footer>
+</main>
+</body>
+</html>
