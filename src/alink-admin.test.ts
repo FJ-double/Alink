@@ -3,7 +3,7 @@ import test from "node:test";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join, parse } from "node:path";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { Script } from "node:vm";
 import { request } from "node:http";
 import type { Server } from "node:http";
@@ -140,14 +140,24 @@ test("Alink local administration saves settings and issues scoped credentials wi
 
 test("Alink launch CLI pairs only with its own profile; first-run setup is read-only and one-time", { timeout: 30000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "alink-onboarding-")));
-  const home = join(root, "setup"), wrongHome = join(root, "other"), selected = join(root, "selected");
-  const admin = await listenFixtureServer(home);
+  const home = join(root, "setup"), wrongHome = join(root, "other");
+  const cleanup = { recursive: true, force: true, maxRetries: 12, retryDelay: 100 } as const;
+  let admin: Awaited<ReturnType<typeof listenFixtureServer>> | undefined;
+  let created: string | undefined;
   t.after(async () => {
-    await admin.close();
-    await rm(root, { recursive: true, force: true, maxRetries: 12, retryDelay: 100 });
+    try { await admin?.close(); }
+    finally {
+      try { if (created) await rm(created, cleanup); }
+      finally { await rm(root, cleanup); }
+    }
   });
+  // Windows TEMP can be in protected AppData. Use a disposable child of the
+  // current user's home instead, not the home itself or an application-data folder.
+  const fixtureParent = process.platform === "win32" ? await realpath(homedir()) : root;
+  created = await mkdtemp(join(fixtureParent, "alink-onboarding-fixture-"));
+  const selected = await realpath(created);
+  admin = await listenFixtureServer(home);
   const { origin, port, config, env } = admin;
-  await mkdir(selected);
   initAlink({ ALINK_HOME: wrongHome });
   setDevspaceConfigValues([{ path: ["ui","liteAdminPort"], value: port }], { DEVSPACE_CONFIG_DIR: wrongHome });
   const command = (ALINK_HOME: string) => execFileAsync(process.execPath, ["bin/alink.js", "local-ui-url"],
@@ -186,7 +196,7 @@ test("Alink launch CLI pairs only with its own profile; first-run setup is read-
   assert.equal((await post("/api/setup", { revision: settings.revision, directory: selected }, { ...authentication, Origin: "" })).status, 401);
   assert.deepEqual(await readFile(join(home, "config.jsonc")), before);
   const success = await post("/api/setup", { revision: settings.revision, directory: selected }, authentication);
-  assert.equal(success.status, 200);
+  assert.equal(success.status, 200, success.ok ? undefined : await success.clone().text());
   assert.deepEqual(await success.json(), { root: selected, restartRequired: true });
   assert.equal((await post("/api/setup", { revision: settings.revision }, authentication)).status, 409);
   const saved = loadDevspaceFiles(env).config;
