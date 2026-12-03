@@ -23,11 +23,46 @@ import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
 import { ProcessSessionManager } from "./process-sessions.js";
 import { ClaudeCliDriver, claudePrintResult } from "./local-agent-claude-cli.js";
 import { CodexAppServerRuntime } from "./local-agent-codex.js";
-import { AgentProviderCancelledError, AgentProviderExecutionError, AgentStoreError } from "./local-agent-errors.js";
+import { agentErrorFromPayload, AgentProviderCancelledError, AgentProviderExecutionError, AgentStoreError, isAgentDaemonError, toAgentErrorPayload } from "./local-agent-errors.js";
 import { isolatedProviderError } from "./provider-managed-dispatch.js";
 import { WorkLedger } from "./work-ledger.js";
 import type { LocalAgentDriver, LocalAgentRuntime } from "./local-agent-runtime.js";
 import type { ServerConfig } from "./config.js";
+
+test("Agent error wire format preserves tags, defaults and existing optional fields", () => {
+  const types = [
+    ["DAEMON_UNAVAILABLE", "AgentDaemonUnavailableError", "request"],
+    ["DAEMON_STARTUP_FAILURE", "AgentDaemonStartupError", "startup"],
+    ["DAEMON_TIMEOUT", "AgentDaemonTimeoutError", "request"],
+    ["DAEMON_PROTOCOL_MISMATCH", "AgentDaemonProtocolMismatchError", "hello"],
+    ["DAEMON_CONFIG_CHANGED", "AgentDaemonConfigChangedError", "hello"],
+    ["DAEMON_UNAUTHORIZED", "AgentDaemonUnauthorizedError", "request"],
+    ["DAEMON_INVALID_REQUEST", "AgentDaemonInvalidRequestError", "request"],
+    ["DAEMON_INVALID_RESPONSE", "AgentDaemonInvalidResponseError", "request"],
+    ["DAEMON_INTERNAL_ERROR", "AgentDaemonInternalError", "request"],
+  ] as const;
+  for (const [code, tag, fallback] of types) {
+    for (const operation of [undefined, "", "custom"]) {
+      const retryable = operation === undefined ? undefined : true;
+      const error = agentErrorFromPayload({ code, message: "测试🙂", operation, retryable, agentId: "unused" });
+      assert.ok(isAgentDaemonError(error));
+      assert.equal(error._tag, tag);
+      assert.deepEqual(toAgentErrorPayload(error), { code, message: "测试🙂", operation: operation ?? fallback, retryable: retryable ?? false });
+    }
+  }
+  for (const [input, expected] of [
+    [{ code: "AGENT_STORE_ERROR", message: "store" }, { operation: "request", retryable: false }],
+    [{ code: "AGENT_CONFLICT", message: "conflict", agentId: "agent" }, { operation: "request", retryable: false, agentId: "agent" }],
+    [{ code: "WORKSPACE_MISMATCH", message: "scope", workspaceId: "workspace" }, { operation: "request", retryable: false, workspaceId: "workspace" }],
+    [{ code: "PROVIDER_UNAVAILABLE", message: "provider", provider: "pi", retryable: true }, { operation: "run", retryable: true, provider: "pi" }],
+  ] as const) {
+    const error = agentErrorFromPayload(input);
+    assert.ok(error);
+    assert.deepEqual(toAgentErrorPayload(error), { code: input.code, message: input.message, ...expected });
+  }
+  assert.equal(agentErrorFromPayload({ code: "PROVIDER_UNAVAILABLE", message: "invalid", provider: "unknown" }), undefined);
+  assert.equal(agentErrorFromPayload({ code: "UNKNOWN_WIRE_CODE", message: "unknown" }), undefined);
+});
 
 test("Agent client shares an asynchronous daemon start and reports its failure", async t => {
   const stateDir = await mkdtemp(join(tmpdir(), "alink-agent-start-"));

@@ -209,16 +209,16 @@ export function toAgentErrorPayload(error: LocalAgentError): AgentErrorPayload {
     AgentProviderCancelledError: providerErrorPayload,
     AgentProviderProtocolError: providerErrorPayload,
     AgentProviderExecutionError: providerErrorPayload,
-    AgentDaemonUnavailableError: daemonErrorPayload,
-    AgentDaemonStartupError: daemonErrorPayload,
-    AgentDaemonTimeoutError: daemonErrorPayload,
-    AgentDaemonProtocolMismatchError: daemonErrorPayload,
-    AgentDaemonConfigChangedError: daemonErrorPayload,
-    AgentDaemonUnauthorizedError: daemonErrorPayload,
-    AgentDaemonInvalidRequestError: daemonErrorPayload,
-    AgentDaemonInvalidResponseError: daemonErrorPayload,
-    AgentDaemonInternalError: daemonErrorPayload,
-    AgentStoreError: storeErrorPayload,
+    AgentDaemonUnavailableError: operationErrorPayload,
+    AgentDaemonStartupError: operationErrorPayload,
+    AgentDaemonTimeoutError: operationErrorPayload,
+    AgentDaemonProtocolMismatchError: operationErrorPayload,
+    AgentDaemonConfigChangedError: operationErrorPayload,
+    AgentDaemonUnauthorizedError: operationErrorPayload,
+    AgentDaemonInvalidRequestError: operationErrorPayload,
+    AgentDaemonInvalidResponseError: operationErrorPayload,
+    AgentDaemonInternalError: operationErrorPayload,
+    AgentStoreError: operationErrorPayload,
   });
 }
 
@@ -233,6 +233,9 @@ export function agentErrorFromPayload(payload: {
   target?: string;
 }): LocalAgentError | undefined {
   const retryable = payload.retryable ?? false;
+  const operationFields = (fallback = "request") => ({
+    operation: payload.operation ?? fallback, retryable, message: payload.message,
+  });
   const provider = payload.provider && isLocalAgentProvider(payload.provider)
     ? payload.provider
     : undefined;
@@ -254,9 +257,7 @@ export function agentErrorFromPayload(payload: {
       return new AgentConflictError({
         code: payload.code,
         agentId: payload.agentId,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
+        ...operationFields(),
       });
     case "WORKSPACE_MISMATCH":
     case "WORKSPACE_NOT_ALLOWED":
@@ -265,9 +266,7 @@ export function agentErrorFromPayload(payload: {
         code: payload.code,
         agentId: payload.agentId,
         workspaceId: payload.workspaceId,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
+        ...operationFields(),
       });
     case "PROVIDER_UNAVAILABLE":
     case "PROVIDER_CANCELLED":
@@ -277,9 +276,7 @@ export function agentErrorFromPayload(payload: {
       const fields = {
         provider,
         agentId: payload.agentId,
-        operation: payload.operation ?? "run",
-        retryable,
-        message: payload.message,
+        ...operationFields("run"),
       };
       if (payload.code === "PROVIDER_UNAVAILABLE") {
         return new AgentProviderUnavailableError({ code: payload.code, ...fields });
@@ -295,68 +292,23 @@ export function agentErrorFromPayload(payload: {
     case "AGENT_STORE_ERROR":
       return new AgentStoreError(payload.operation ?? "request", undefined, payload.message);
     case "DAEMON_UNAVAILABLE":
-      return new AgentDaemonUnavailableError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonUnavailableError({ code: payload.code, ...operationFields() });
     case "DAEMON_STARTUP_FAILURE":
-      return new AgentDaemonStartupError({
-        code: payload.code,
-        operation: payload.operation ?? "startup",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonStartupError({ code: payload.code, ...operationFields("startup") });
     case "DAEMON_TIMEOUT":
-      return new AgentDaemonTimeoutError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonTimeoutError({ code: payload.code, ...operationFields() });
     case "DAEMON_PROTOCOL_MISMATCH":
-      return new AgentDaemonProtocolMismatchError({
-        code: payload.code,
-        operation: payload.operation ?? "hello",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonProtocolMismatchError({ code: payload.code, ...operationFields("hello") });
     case "DAEMON_CONFIG_CHANGED":
-      return new AgentDaemonConfigChangedError({
-        code: payload.code,
-        operation: payload.operation ?? "hello",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonConfigChangedError({ code: payload.code, ...operationFields("hello") });
     case "DAEMON_UNAUTHORIZED":
-      return new AgentDaemonUnauthorizedError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonUnauthorizedError({ code: payload.code, ...operationFields() });
     case "DAEMON_INVALID_REQUEST":
-      return new AgentDaemonInvalidRequestError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonInvalidRequestError({ code: payload.code, ...operationFields() });
     case "DAEMON_INVALID_RESPONSE":
-      return new AgentDaemonInvalidResponseError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonInvalidResponseError({ code: payload.code, ...operationFields() });
     case "DAEMON_INTERNAL_ERROR":
-      return new AgentDaemonInternalError({
-        code: payload.code,
-        operation: payload.operation ?? "request",
-        retryable,
-        message: payload.message,
-      });
+      return new AgentDaemonInternalError({ code: payload.code, ...operationFields() });
     default:
       return undefined;
   }
@@ -511,20 +463,6 @@ function providerErrorPayload(error: AgentProviderError): AgentErrorPayload {
   };
 }
 
-function daemonErrorPayload(error: AgentDaemonError): AgentErrorPayload {
-  return {
-    code: error.code,
-    message: error.message,
-    retryable: error.retryable,
-    operation: error.operation,
-  };
-}
-
-function storeErrorPayload(error: AgentStoreError): AgentErrorPayload {
-  return {
-    code: error.code,
-    message: error.message,
-    retryable: error.retryable,
-    operation: error.operation,
-  };
+function operationErrorPayload(error: AgentDaemonError | AgentStoreError): AgentErrorPayload {
+  return { code: error.code, message: error.message, retryable: error.retryable, operation: error.operation };
 }

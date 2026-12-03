@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { DOCUMENT_SNAPSHOT_TTL_MS } from "./native-document-snapshots.js";
-import { finalizeDocumentOperation, isDocumentEdit, loadDocumentSource, validateDocumentInputSize, type DocumentInput, type DocumentPreparedResult } from "./native-documents.js";
+import { MAX_DOCUMENT_BYTES, finalizeDocumentOperation, isDocumentEdit, loadDocumentSource, validateDocumentInputSize, type DocumentInput, type DocumentPreparedResult } from "./native-documents.js";
 
 export interface DocumentOperationMeasurement {
   operation_id: number;
@@ -241,7 +241,7 @@ export class NativeDocumentExecutor {
       finally { job.measurement.worker_ms = elapsed(started); }
       if (prepared.kind !== (writeAction ? "write" : "read") || !prepared.metrics || typeof prepared.metrics !== "object" || Array.isArray(prepared.metrics)
         || (prepared.kind === "read" && typeof prepared.result !== "string")
-        || (prepared.kind === "write" && (!(prepared.output instanceof Uint8Array) || prepared.output.byteLength > 20 * 1024 * 1024
+        || (prepared.kind === "write" && (!(prepared.output instanceof Uint8Array) || prepared.output.byteLength > MAX_DOCUMENT_BYTES
           || typeof prepared.sourceHash !== "string" || !/^[a-f0-9]{64}$/.test(prepared.sourceHash)
           || !prepared.response || typeof prepared.response !== "object" || Array.isArray(prepared.response)))) {
         const error = new DocumentExecutorError("DOCUMENT_WORKER_PROTOCOL", "Document worker preparation does not match the requested action; no write performed.");

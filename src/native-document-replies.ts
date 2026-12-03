@@ -4,6 +4,7 @@ import { buildDocumentTextIndex, documentTextOffset, type DocumentTextIndex, typ
 export const MAX_DOCUMENT_REPLY_BYTES = 48 * 1024;
 // Leave room for small SDK-added metadata when measuring a received tool result.
 export const DOCUMENT_PAYLOAD_BYTES = MAX_DOCUMENT_REPLY_BYTES - 256;
+export function documentCompletion(next: string | null) { return { complete: next === null, truncated: next !== null, next_cursor: next }; }
 export function documentReply(result: string) {
   return { content: [{ type: "text" as const, text: result }], structuredContent: { result } };
 }

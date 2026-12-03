@@ -274,14 +274,20 @@ test("Document workers return edited PDF and DOCX bytes and exact source backups
   assert.equal((await PDFDocument.load(await readFile(pdfPath))).getPageCount(), 2);
 
   const zip = new PizZip();
-  zip.file("word/document.xml", "<w:document><w:t>before🙂</w:t></w:document>");
+  const wordXml = '<w:document><w:t xml:space="preserve"> before🙂 &amp; </w:t><w:t>split</w:t><w:t>run</w:t></w:document>';
+  zip.file("word/document.xml", wordXml);
   const docxPath = join(root, "fixture.docx"), docxBytes = zip.generate({ type: "nodebuffer" });
   await writeFile(docxPath, docxBytes);
+  const inspectDocx = async () => JSON.parse(await executor.execute(docxPath, { action: "inspect", path: docxPath })).text;
+  assert.equal(await inspectDocx(), " before🙂 & splitrun");
+  await assert.rejects(executor.execute(docxPath, { action: "text_replace", path: docxPath, find: "splitrun", replacement: "changed" }), /Split-run replacements/);
+  assert.deepEqual(await readFile(docxPath), docxBytes);
   const docxReceipt = JSON.parse(await executor.execute(docxPath, { action: "text_replace", path: docxPath, find: "before🙂", replacement: "after🙂" }));
   assert.equal(docxReceipt.replacements, 1);
   assert.deepEqual(await readFile(docxReceipt.backup), docxBytes);
   assert.equal(new PizZip(await readFile(docxPath)).file("word/document.xml")?.asText(),
-    "<w:document><w:t>after🙂</w:t></w:document>");
+    wordXml.replace("before🙂", "after🙂"));
+  assert.equal(await inspectDocx(), " after🙂 & splitrun");
 });
 
 test("Document replacement preserves external same-size edits, truncation, and growth", async t => {
@@ -455,8 +461,13 @@ test("Document reads expose only initialized bytes and enforce the size and canc
   const cancel = new AbortController();
   cancel.abort();
   await assert.rejects(loadDocumentSource(path, cancel.signal), { name: "AbortError" });
+  const limit = 20 * 1024 * 1024;
   const file = await open(path, "r+");
-  try { await file.truncate(20 * 1024 * 1024 + 1); }
+  try {
+    await file.truncate(limit);
+    assert.equal((await loadDocumentSource(path)).length, limit);
+    await file.truncate(limit + 1);
+  }
   finally { await file.close(); }
   await assert.rejects(loadDocumentSource(path), /regular file <= 20 MiB/);
 });

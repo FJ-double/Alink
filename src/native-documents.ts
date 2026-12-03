@@ -3,13 +3,13 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type ExcelJS from "exceljs";
 import type PizZip from "pizzip";
-import { documentReply, encodeDocumentResult, fitsDocumentResult, pageDocumentText, pageDocumentTextView } from "./native-document-replies.js";
+import { documentCompletion as completion, documentReply, encodeDocumentResult, fitsDocumentResult, pageDocumentText, pageDocumentTextView } from "./native-document-replies.js";
 import { buildDocumentTextIndex, buildJoinedDocumentTextIndex, findDocumentTextCaseInsensitive, sliceDocumentText, sliceJoinedDocumentText,
   type IndexedDocumentText, type JoinedDocumentTextIndex } from "./native-document-text.js";
 import { DocumentArrayReplyBudget } from "./native-document-budget.js";
 import { DocumentSnapshotCache, documentSnapshotBytes, type DocumentSnapshotCacheOptions } from "./native-document-snapshots.js";
 
-const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
 const FILE_READ_CHUNK_BYTES = 256 * 1024;
 const MAX_EXPANDED_DOCX_BYTES = 40 * 1024 * 1024;
 const MAX_XML_CHARS = 10_000_000;
@@ -198,7 +198,6 @@ function readCursor(input: DocumentInput, sourceHash: string, scope: string): Po
 function makeCursor(sourceHash: string, scope: string, position: Position): string {
   return Buffer.from(JSON.stringify({ v: 1, sha256: sourceHash, query: scope, position } satisfies Cursor)).toString("base64url");
 }
-function completion(next: string | null) { return { complete: next === null, truncated: next !== null, next_cursor: next }; }
 interface Selection { firstRow: number; lastRow: number; firstColumn: number; lastColumn: number }
 function address(value: string): { row: number; column: number; address: string } {
   const match = /^([A-Z]{1,3})([1-9]\d{0,6})$/i.exec(value);
@@ -380,21 +379,16 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
   const nextCursor = (index: number, row: number, column: number, offset = 0) => makeCursor(sourceHash, scope, { index, row, column, offset });
   // Preserve the original small-result row.values shape. Continuations opt into explicit cell records.
   if (input.action === "inspect" && !input.paged && !input.range && !input.cursor) {
-    const rows: Array<{ row: number; cells: unknown[] }> = [];
-    const budget = new DocumentArrayReplyBudget({ ...base, format: "rows" }, "rows");
-    let next: string | null = null;
+    const budget = new DocumentArrayReplyBudget<{ row: number; cells: unknown[] }>({ ...base, format: "rows" }, "rows");
     for (let n = 1; n <= worksheet.rowCount; n++) {
       const row = excelRow(worksheet, n);
       if (!row) continue;
       const candidate = { row: n, cells: excelRowValues(row) };
       const following = n < worksheet.rowCount ? nextCursor(0, n + 1, 1) : null;
-      if (!budget.tryAppend(candidate, following)) {
-        next = nextCursor(0, n, 1); break;
-      }
-      rows.push(candidate);
-      if (rows.length >= 40) { next = following; break; }
+      if (!budget.tryAppend(candidate, following)) return encode(budget.result(nextCursor(0, n, 1)));
+      if (budget.length >= 40) return encode(budget.result(following));
     }
-    return encode({ ...base, format: "rows", rows, ...completion(next) });
+    return encode(budget.result(null));
   }
   let index = position.index ?? 0;
   let rowNumber = position.row ?? firstSelection.firstRow;
@@ -407,12 +401,10 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
     || (offset > 0 && (rowNumber > initialBounds.lastRow || column > initialBounds.lastColumn)))
     throw new Error("XLSX cursor position is outside the selected range.");
   const key = input.action === "search" ? "matches" : "cells";
-  const entries: Array<Record<string, unknown>> = [];
   const outputBase = input.action === "inspect" ? { ...base, format: "cells", range: input.range ?? null } : base;
-  const budget = new DocumentArrayReplyBudget(outputBase, key);
+  const budget = new DocumentArrayReplyBudget<Record<string, unknown>>(outputBase, key);
   const find = input.action === "search" ? input.find!.toLowerCase() : undefined;
-  let next: string | null = null;
-  outer: for (; index < sheets.length; index++) {
+  for (; index < sheets.length; index++) {
     const sheet = sheets[index]; const bounds = selection(input.range, sheet);
     for (; rowNumber <= bounds.lastRow; rowNumber++, column = bounds.firstColumn) {
       const row = excelRow(sheet, rowNumber);
@@ -424,37 +416,30 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
         if (find && !cell.text.toLowerCase().includes(find)) { if (offset) throw new Error("Invalid XLSX fragment cursor."); continue; }
         const identity = { sheet: sheet.name, cell: cell.address };
         const following = nextCursor(index, rowNumber, column + 1);
-        const full = { ...identity, value };
-        if (!offset && budget.tryAppend(full, following)) {
-          entries.push(full);
-        } else if (entries.length && !offset) {
-          next = nextCursor(index, rowNumber, column); break outer;
-        } else {
+        if (offset || !budget.tryAppend({ ...identity, value }, following)) {
+          if (budget.length && !offset) return encode(budget.result(nextCursor(index, rowNumber, column)));
           const encoded = input.action === "search" ? JSON.stringify(cell.text) : cell.json;
           const fragment = pageDocumentText(encoded, offset, (text, end, total) => {
             const more = end < total ? nextCursor(index, rowNumber, column, end) : following;
-            return { ...outputBase, [key]: [...entries, { ...identity, value_encoding: "json", value_fragment: text,
-              value_offset: offset, value_end: end, value_codepoints: total, value_complete: end === total }], ...completion(more) };
+            return budget.result(more, { ...identity, value_encoding: "json", value_fragment: text,
+              value_offset: offset, value_end: end, value_codepoints: total, value_complete: end === total });
           });
           // A fragment page always terminates here, allowing exact reconstruction by cell/address.
           return encode(fragment);
         }
         offset = 0;
-        if (entries.length >= (input.action === "search" ? 60 : 200)) { next = following; break outer; }
+        if (budget.length >= (input.action === "search" ? 60 : 200)) return encode(budget.result(following));
       }
     }
     rowNumber = index + 1 < sheets.length ? selection(input.range, sheets[index + 1]).firstRow : 1;
     column = index + 1 < sheets.length ? selection(input.range, sheets[index + 1]).firstColumn : 1;
   }
-  return encode({ ...outputBase, [key]: entries, ...completion(next) });
+  return encode(budget.result(null));
 }
 function docxParts(zip: PizZip): string[] {
   return Object.keys(zip.files).filter(name => name === "word/document.xml" || /^word\/(header|footer)\d+\.xml$/.test(name));
 }
-function xmlText(xml: string): string {
-  if (xml.length > MAX_XML_CHARS) throw new Error("Document XML is too large.");
-  return [...xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map(m => unescapeXml(m[1])).join("");
-}
+const WORD_TEXT_RUN = /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g;
 function checkedDocxParts(zip: PizZip): Map<string, string> {
   let expandedBytes = 0;
   // Check ZIP metadata before inflating XML, then check the actual decoded bytes too.
@@ -482,12 +467,15 @@ interface WordReadSnapshot {
 async function extractWordSnapshot(bytes: Buffer): Promise<WordReadSnapshot> {
   const { default: PizZip } = await import("pizzip");
   const zip = new PizZip(bytes); const parts = checkedDocxParts(zip);
-  const extracted = [...parts].map(([name, xml]) => { const text = xmlText(xml); return { name, text, index: buildDocumentTextIndex(text) }; });
+  const extracted = Array.from(parts, ([name, xml]) => {
+    const text = Array.from(xml.matchAll(WORD_TEXT_RUN), match => unescapeXml(match[2])).join("");
+    return { name, text, index: buildDocumentTextIndex(text) };
+  });
   return { format: "docx", parts: extracted, textIndex: buildJoinedDocumentTextIndex(extracted) };
 }
 function readWordSnapshot(snapshot: WordReadSnapshot, input: DocumentInput, sourceHash: string, scope: string, position: Position, encode: typeof encodeDocumentResult): string {
-  const parts = snapshot.parts.map(part => part.name);
   if (input.action === "inspect") {
+    const parts = snapshot.parts.map(part => part.name);
     const offset = position.offset ?? 0;
     return encode(pageDocumentTextView({ codepoints: snapshot.textIndex.codepoints,
       slice: (start, end) => sliceJoinedDocumentText(snapshot.parts, snapshot.textIndex, start, end) }, offset, (page, end, total) => ({ source_sha256: sourceHash, parts, text: page,
@@ -495,20 +483,21 @@ function readWordSnapshot(snapshot: WordReadSnapshot, input: DocumentInput, sour
   }
   const find = requireNonempty(input.find, "find");
   if (input.action === "search") {
-    const hits: string[] = []; let next: string | null = null;
+    const budget = new DocumentArrayReplyBudget<string>({ source_sha256: sourceHash, query: find }, "parts");
     const start = position.index ?? 0;
+    const { parts } = snapshot;
     if (start > parts.length) throw new Error("Invalid DOCX cursor position.");
     for (let i = start; i < parts.length; i++) {
-      if (!snapshot.parts[i].text.includes(find)) continue;
+      const part = parts[i];
+      if (!part.text.includes(find)) continue;
       const following = i + 1 < parts.length ? makeCursor(sourceHash, scope, { index: i + 1 }) : null;
-      if (!fitsDocumentResult({ source_sha256: sourceHash, query: find, parts: [...hits, parts[i]], ...completion(following) })) {
-        if (!hits.length) throw new Error("Document metadata exceeds the response limit.");
-        next = makeCursor(sourceHash, scope, { index: i }); break;
+      if (!budget.tryAppend(part.name, following)) {
+        if (!budget.length) throw new Error("Document metadata exceeds the response limit.");
+        return encode(budget.result(makeCursor(sourceHash, scope, { index: i })));
       }
-      hits.push(parts[i]);
-      if (hits.length >= 60) { next = following; break; }
+      if (budget.length >= 60) return encode(budget.result(following));
     }
-    return encode({ source_sha256: sourceHash, query: find, parts: hits, ...completion(next) });
+    return encode(budget.result(null));
   }
   throw new Error("Unsupported DOCX read action.");
 }
@@ -522,7 +511,7 @@ async function prepareWordEdit(input: DocumentInput, bytes: Buffer, sourceHash: 
   if (input.replacement === undefined || input.replacement.length > 2_000) throw new Error("replacement is required, <= 2000 characters.");
   let count = 0;
   for (const [part, xml] of xmlParts) {
-    const changed = xml.replace(/(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g, (_all, start: string, value: string, end: string) => {
+    const changed = xml.replace(WORD_TEXT_RUN, (_all, start: string, value: string, end: string) => {
       const decoded = unescapeXml(value);
       if (!decoded.includes(find)) return start + value + end;
       count += decoded.split(find).length - 1;

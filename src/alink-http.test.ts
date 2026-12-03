@@ -203,6 +203,38 @@ test("Alink HTTP MCP isolates terminal sessions and persistent request keys by a
   const { operation_id } = inspected.body.result.structuredContent;
   assert.match(JSON.stringify(inspected.body.result), /ALINK_WORKBOOK/);
   assert.match(JSON.stringify((await call(first.token, "document_tool", { action: "result", operation_id })).body.result), /ALINK_WORKBOOK/);
+  await t.test("DOCX results retain legacy pagination and response bounds", async () => {
+    const { default: PizZip } = await import("pizzip");
+    const zip = new PizZip(), docxParts = ["word/document.xml"];
+    zip.file(docxParts[0], "<w:t>find🙂</w:t>");
+    for (let index = 1; index <= 125; index++) {
+      const name = `word/header${index}.xml`;
+      const matches = index % 11 !== 0;
+      zip.file(name, matches ? "<w:t>find🙂</w:t>" : "<w:t>other</w:t>");
+      if (matches) docxParts.push(name);
+    }
+    const docx = { path: "read-only/sample.docx", action: "search", find: "find🙂" };
+    await writeFile(join(cwd, docx.path), zip.generate({ type: "nodebuffer" }));
+    let cursor: string | undefined;
+    const hits: string[] = [];
+    for (let page = 0; page < 2; page++) {
+      let response = await call(first.token, "document_tool", { ...docx, cursor });
+      let payload = result(response);
+      if (payload.status) {
+        response = await call(first.token, "document_tool", { action: "result", operation_id: payload.operation_id, wait_ms: 1000 });
+        payload = result(response);
+      }
+      assert.ok(Buffer.byteLength(JSON.stringify(response.body.result)) <= 48 * 1024);
+      assert.deepEqual(payload.parts, docxParts.slice(page * 60, (page + 1) * 60));
+      assert.equal(payload.complete, page === 1);
+      assert.equal(payload.truncated, page === 0);
+      hits.push(...payload.parts);
+      if (page === 0) assert.equal(typeof payload.next_cursor, "string");
+      else assert.equal(payload.next_cursor, null);
+      cursor = payload.next_cursor ?? undefined;
+    }
+    assert.deepEqual(hits, docxParts);
+  });
   const deniedPatch = await call(first.token, "apply_patch", { request_key: "deny-patch", patch:
     "*** Begin Patch\n*** Add File: read-only/denied.txt\n+denied\n*** End Patch" });
   assert.match(JSON.stringify(deniedPatch.body.result), /denies write/);

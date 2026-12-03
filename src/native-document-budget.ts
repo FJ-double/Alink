@@ -1,4 +1,4 @@
-import { DOCUMENT_PAYLOAD_BYTES, documentReply } from "./native-document-replies.js";
+import { DOCUMENT_PAYLOAD_BYTES, documentCompletion, documentReply } from "./native-document-replies.js";
 
 /** UTF-8 bytes inside JSON.stringify(text)'s surrounding quotes. */
 export function escapedJsonContentBytes(text: string): number {
@@ -28,19 +28,19 @@ function jsonContribution(value: unknown): number {
 // The result string occupies two JSON string values in this envelope. Empty
 // strings retain their four surrounding quotes in the constant overhead.
 const ENVELOPE_BYTES = Buffer.byteLength(JSON.stringify(documentReply("")), "utf8");
-const COMPLETION_BYTES = jsonContribution({ complete: true, truncated: false, next_cursor: null }) - 2 + 1;
+const COMPLETION_BYTES = jsonContribution(documentCompletion(null)) - 2 + 1;
 
 /**
  * Exact additive budget for a plain result record with one growing array.
  * Entries are serialized individually; accepted entries are never rescanned.
  * The caller must retain its final full encodeDocumentResult validation.
  */
-export class DocumentArrayReplyBudget {
+export class DocumentArrayReplyBudget<Entry> {
   private readonly baseBytes: number;
   private entriesBytes = 0;
-  private count = 0;
+  private readonly entries: Entry[] = [];
 
-  constructor(base: Record<string, unknown>, arrayKey: string) {
+  constructor(private readonly base: Record<string, unknown>, private readonly arrayKey: string) {
     const reserved = [arrayKey, "complete", "truncated", "next_cursor"];
     if (["complete", "truncated", "next_cursor"].includes(arrayKey) || reserved.some((key) => Object.hasOwn(base, key))) {
       throw new Error("Document array budget metadata overlaps its array or completion fields.");
@@ -55,11 +55,17 @@ export class DocumentArrayReplyBudget {
     return ENVELOPE_BYTES + 2 * (this.baseBytes + this.entriesBytes + COMPLETION_BYTES + cursorBytes);
   }
 
-  tryAppend(entry: unknown, nextCursor: string | null): boolean {
-    const contribution = jsonContribution(entry) + Number(this.count > 0);
+  tryAppend(entry: Entry, nextCursor: string | null): boolean {
+    const contribution = jsonContribution(entry) + Number(this.length > 0);
     if (this.replyBytes(nextCursor) + 2 * contribution > DOCUMENT_PAYLOAD_BYTES) return false;
     this.entriesBytes += contribution;
-    this.count += 1;
+    this.entries.push(entry);
     return true;
+  }
+
+  get length(): number { return this.entries.length; }
+
+  result(next: string | null, extra?: Entry): Record<string, unknown> {
+    return { ...this.base, [this.arrayKey]: extra === undefined ? this.entries : [...this.entries, extra], ...documentCompletion(next) };
   }
 }
