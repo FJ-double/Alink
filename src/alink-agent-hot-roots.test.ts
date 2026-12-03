@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -133,13 +133,15 @@ test("The Agent daemon admits only exact hot root revisions without replacing or
   assert.ok(unavailable.isErr() && unavailable.error.code === "DAEMON_CONFIG_CHANGED");
 });
 
-test("The separate native Agent daemon executes in a hot-added directory without restarting", {
+test("A reviewed WebUI folder change reaches the separate native Agent daemon immediately", {
   skip: !((process.platform === "darwin" && process.arch === "arm64") ||
     (process.platform === "win32" && process.arch === "x64")), timeout: 35_000,
 }, async t => {
-  const { createActiveLiteRoots, writeActiveLiteRoots } = await import("./alink-active-roots.js");
-  const { alinkEnvironment, initAlink, loadAlinkConfig } = await import("./alink-home.js");
-  const { localAgentDaemonPaths } = await import("./local-agent-daemon-lifecycle.js");
+  const { createServer } = await import("node:net");
+  const { once } = await import("node:events");
+  const { alinkEnvironment, initAlink, loadAlinkConfigSnapshot } = await import("./alink-home.js");
+  const { AlinkService } = await import("./alink-service.js");
+  const { createAlinkAdmin } = await import("./alink-admin.js");
   const { setDevspaceConfigValues } = await import("./user-config.js");
   const root = await realpath(await mkdtemp(join(tmpdir(), "alink-native-hot-")));
   const a = join(root, "original"), b = join(root, "added"), home = join(root, "data");
@@ -169,46 +171,89 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     : '#!/bin/sh\nexec "' + process.execPath + '" "' + worker + '" "$@"\n', { mode: 0o755 });
   const rules = (allowedRoots: string[]) => ({ allowedRoots,
     liteRootRules: allowedRoots.map(path => ({ path, read: true, write: false, delete: false, shell: false, agent: true })) });
+  const reserve = createServer().listen(0, "127.0.0.1");
+  await once(reserve, "listening");
+  const socket = reserve.address();
+  assert.ok(socket && typeof socket !== "string");
+  await new Promise<void>((resolve, reject) => reserve.close(error => error ? reject(error) : resolve()));
   setDevspaceConfigValues([
+    { path: ["server", "port"], value: socket.port },
+    { path: ["tools", "liteAllowedTools"], value: ["agent_task"] },
+    { path: ["logging", "level"], value: "silent" },
     { path: ["workspaces", "allowedRoots"], value: [a] },
     { path: ["workspaces", "liteRootRules"], value: rules([a]).liteRootRules },
     { path: ["subagents"], value: { enabled: true, instructions: "on-demand",
       providers: [{ id: "pi", enabled: true, writeMode: "read_only", env: { PI_COMMAND: shim } }] } },
   ], env);
-  const config = loadAlinkConfig(env);
-  await mkdir(config.stateDir, { recursive: true, mode: 0o700 });
-  let applied = createActiveLiteRoots(rules([a]));
-  const publish = (roots: string[]) => {
-    applied = createActiveLiteRoots(rules(roots), applied.generation);
-    writeActiveLiteRoots(config.stateDir, applied);
-  };
-  publish([a]);
-  const client = createLocalAgentClient(config, () => applied.revision);
-  const hasLock = () => access(localAgentDaemonPaths(config.stateDir).lockPath).then(() => true, () => false);
+  const { config } = loadAlinkConfigSnapshot(env);
+  const service = new AlinkService(config, env, loadAlinkConfigSnapshot);
+  const admin = createAlinkAdmin(config, service);
+  const listener = admin.app.listen(0, "127.0.0.1");
+  await once(listener, "listening");
+  const address = listener.address();
+  assert.ok(address && typeof address !== "string");
   t.after(async () => {
-    if (await hasLock()) {
-      const stopped = await client.stop(true);
-      assert.ok(stopped.isOk(), "isolated Agent daemon refused an idle stop");
-      for (let i = 0; i < 100 && await hasLock(); i++) await delay(30);
+    let stopped = false;
+    try { await service.change("stop"); stopped = true; }
+    finally {
+      listener.closeAllConnections();
+      await new Promise<void>(resolve => listener.close(() => resolve()));
+      admin.close();
+      if (stopped) await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
     }
-    assert.equal(await hasLock(), false, "isolated Agent daemon left its dedicated lock");
-    await rm(root, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 });
   });
-  const ready = await client.ensureReady();
-  assert.ok(ready.isOk() && ready.value.pid !== process.pid, ready.isErr() ? ready.error.message : "not a separate process");
-  const run = (taskKey: string) => client.start({ workspaceRoot: b, target: "pi", prompt: "fixture",
-    taskKey, writeMode: "read_only", freshContext: true });
-  const before = await run("before");
-  assert.ok(before.isErr() && before.error.code === "WORKSPACE_NOT_ALLOWED");
-  publish([a, b]);
-  const after = await run("after");
-  assert.ok(after.isOk(), after.isErr() ? after.error.message : "");
-  const done = await client.wait([after.value.id], { workspaceRoot: b }, 10_000);
-  assert.ok(done.isOk(), done.isErr() ? done.error.message : "");
-  assert.deepEqual(done.value, [{ id: after.value.id, status: "completed", response: "added:fixture" }]);
-  publish([a]);
-  const removed = await run("removed");
-  assert.ok(removed.isErr() && removed.error.code === "WORKSPACE_NOT_ALLOWED");
-  const reused = await client.status();
-  assert.ok(reused.isOk() && reused.value.pid === ready.value.pid && reused.value.startedAt === ready.value.startedAt);
+  await service.change("start");
+  const api = (path: string, method = "GET", body?: unknown) =>
+    fetch("http://127.0.0.1:" + address.port + "/api/" + path, { method, signal: AbortSignal.timeout(10_000),
+      headers: { Authorization: "Bearer " + config.oauth.ownerToken, "Content-Type": "application/json" },
+      body: body === undefined ? undefined : JSON.stringify(body) });
+  const issued = await api("tokens", "POST", { name: "native-fixture", allowedTools: ["agent_task"] });
+  assert.equal(issued.status, 201);
+  const { token } = await issued.json();
+  const tool = async (args: Record<string, unknown>) => {
+    const response = await fetch("http://127.0.0.1:" + socket.port + "/mcp", { method: "POST", signal: AbortSignal.timeout(12_000),
+      headers: { Authorization: "Bearer " + token, "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "agent_task", arguments: args } }) });
+    assert.equal(response.status, 200);
+    const raw = await response.text();
+    return JSON.parse(raw.startsWith("event:") ? raw.split("\n").find(line => line.startsWith("data: "))!.slice(6) : raw).result;
+  };
+  const run = (cwd: string, key: string) => tool({ cwd, request_key: key, action: "start",
+    provider: "pi", prompt: "fixture", read_only: true });
+  const alive = createLocalAgentClient(config);
+  const old = await run(a, "baseline");
+  assert.ok(!old.isError, JSON.stringify(old));
+  const first = await tool({ cwd: a, action: "observe", agent_id: JSON.parse(old.content[0].text).agent_id, wait_ms: 8000 });
+  assert.equal(JSON.parse(first.content[0].text).response, "original:fixture");
+  const ready = await alive.status();
+  assert.ok(ready.isOk() && ready.value.pid !== process.pid);
+  assert.equal((await run(b, "before")).isError, true);
+  const before = await (await api("settings")).json();
+  const proposal = { revision: before.revision, activeRootsRevision: before.activeRootsRevision, rules: rules([a,b]).liteRootRules };
+  const unreviewed = await api("roots", "PUT", proposal);
+  assert.equal(unreviewed.status, 409);
+  const preflight = await unreviewed.json();
+  assert.equal(preflight.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.deepEqual(preflight.review.tokenNames, ["native-fixture"]);
+  assert.equal((await run(b, "still-denied")).isError, true);
+  const approved = await api("roots", "PUT", { ...proposal, accessReview: preflight.review.id });
+  assert.equal(approved.status, 200, approved.ok ? undefined : await approved.clone().text());
+  const applied = await approved.json();
+  assert.equal(applied.applied, true);
+  assert.equal(applied.restartRequired, false);
+  const added = await run(b, "after");
+  assert.ok(!added.isError, JSON.stringify(added));
+  const completed = await tool({ cwd: b, action: "observe", agent_id: JSON.parse(added.content[0].text).agent_id, wait_ms: 8000 });
+  assert.equal(JSON.parse(completed.content[0].text).response, "added:fixture");
+  const after = await alive.status();
+  assert.ok(after.isOk() && after.value.pid === ready.value.pid && after.value.startedAt === ready.value.startedAt);
+  for (let i = 0; i < 100; i++) {
+    const status = await alive.status();
+    if (status.isOk() && status.value.activeTurns === 0 && (status.value.activeAdmissions ?? 0) === 0) break;
+    await delay(20);
+  }
+  const revoked = await api("roots", "PUT", { revision: applied.revision, activeRootsRevision: applied.activeRootsRevision,
+    rules: rules([a]).liteRootRules });
+  assert.equal(revoked.status, 200, revoked.ok ? undefined : await revoked.clone().text());
+  assert.equal((await run(b, "removed")).isError, true);
 });
