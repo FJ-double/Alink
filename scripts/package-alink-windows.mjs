@@ -1,4 +1,4 @@
-import { cp, mkdir, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
 import { resolve, join } from "node:path";
@@ -18,6 +18,8 @@ for (const name of ["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace
   await cp(join(stage,name),join(app,name),{recursive:true});
 const install = spawnSync("pnpm.cmd",["install","--prod","--offline","--frozen-lockfile","--config.node-linker=hoisted"],{cwd:app,shell:true,stdio:"inherit"});
 if (install.error || install.status !== 0) throw install.error ?? new Error("Offline dependency install failed.");
+// Build-time pnpm bookkeeping can contain absolute machine paths; the offline runtime does not use it.
+for (const file of [".modules.yaml", ".pnpm-workspace-state-v1.json"]) await rm(join(app,"node_modules",file),{force:true});
 async function inspect(dir) {
   for (const item of await readdir(dir,{withFileTypes:true})) {
     const path=join(dir,item.name);
@@ -37,6 +39,22 @@ await cp(join(root,"scripts","node-licenses","node-v"+process.versions.node+"-LI
 for(const name of ["alink-install-windows.ps1","alink-uninstall-windows.ps1","alink-windows-path.ps1","alink-windows-uninstall-guard.mjs"]) await cp(join(root,"scripts",name),join(bundle,name));
 await cp(join(root,"scripts","alink-installed-cli.ps1"),join(bundle,"alink.ps1"));
 await cp(join(root,"docs","ALINK-WINDOWS.md"),join(bundle,"INSTALL.md"));
+// Build the thin launcher into the same offline package; the standard Setup
+// executable embeds that exact final ZIP as a PE resource, so future code
+// signing will cover both code and payload without a trailing archive overlay.
+const setupSupported = !process.env.ALINK_BUILD_GO_HOST;
+function compileWindowsWrapper(destination, payload) {
+  const compiler = join(process.env.WINDIR ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
+  execFileSync(compiler, [
+    "/nologo", "/target:winexe", "/platform:x64", "/optimize+", "/warnaserror+",
+    "/reference:System.dll,System.Core.dll,System.Windows.Forms.dll,System.Drawing.dll,System.IO.Compression.dll",
+    "/win32manifest:" + join(root, "scripts", "alink-windows-setup.manifest"),
+    "/out:" + destination,
+    ...(payload ? ["/resource:" + payload + ",Alink.OfflinePayload.zip"] : []),
+    join(root, "scripts", "alink-setup-windows.cs"),
+  ], { cwd: root, stdio: "inherit", windowsHide: true });
+}
+if (setupSupported) compileWindowsWrapper(join(bundle, "Alink.exe"));
 const zip=join(output,"alink-windows-x64-offline.zip");
 await rm(zip,{force:true});
 execFileSync("tar.exe",["-a","-cf",zip,"alink-windows-x64"],{cwd:output,stdio:"inherit"});
@@ -46,3 +64,22 @@ const sha256=hash.digest("hex");
 const info={...JSON.parse(await readFile(join(app,"build-info.json"),"utf8")),artifact:"alink-windows-x64-offline.zip",bytes:(await stat(zip)).size,sha256,node:process.versions.node};
 await writeFile(zip+".json",JSON.stringify(info,null,2)+"\n");
 console.log(JSON.stringify(info));
+
+if (setupSupported) {
+  const setup = join(output, "AlinkSetup.exe");
+  const staged = join(output, ".AlinkSetup-building.exe");
+  await rm(staged, { force: true });
+  try {
+    compileWindowsWrapper(staged, zip);
+    const hash = createHash("sha256");
+    for await (const chunk of createReadStream(staged)) hash.update(chunk);
+    const setupInfo = { ...info, artifact: "AlinkSetup.exe", bytes: (await stat(staged)).size,
+      sha256: hash.digest("hex"), payloadSha256: info.sha256, signature: "unsigned" };
+    await rm(setup, { force: true });
+    await rename(staged, setup);
+    await writeFile(setup + ".json", JSON.stringify(setupInfo, null, 2) + "\n");
+    console.log(JSON.stringify(setupInfo));
+  } finally {
+    await rm(staged, { force: true });
+  }
+}

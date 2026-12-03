@@ -78,6 +78,12 @@ try {
   foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1','alink-windows-path.ps1','alink-windows-uninstall-guard.mjs')) {
     Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $stage -Recurse
   }
+  # The standard N29 bundle adds a native double-click WebUI launcher. Keep
+  # compatibility with earlier offline ZIPs and optional hybrid bundles.
+  $openApp = Join-Path $Source 'Alink.exe'
+  if (Test-Path -LiteralPath $openApp -PathType Leaf) {
+    Copy-Item -LiteralPath $openApp -Destination $stage
+  }
   $node = Join-Path $Destination 'runtime\node.exe'
   $cli = Join-Path $Destination 'app\dist\alink-cli.js'
   $env:ALINK_HOME = $DataDirectory
