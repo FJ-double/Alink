@@ -15,7 +15,9 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 assert.equal(process.platform + "/" + process.arch, "win32/x64");
 const requirePair = process.argv.includes("--require-pair");
+const n38Journey = process.argv.includes("--n38-journey");
 const cloudflaredHashOnly = process.argv.includes("--cloudflared-hash-only");
+if (n38Journey) assert.ok(requirePair && cloudflaredHashOnly, "N38 requires paired hash-only packaged acceptance");
 const releases = resolve(import.meta.dirname, "../releases");
 const setup = join(releases, "AlinkSetup.exe");
 const zip = join(releases, "alink-windows-x64-offline.zip");
@@ -121,50 +123,55 @@ try {
     try { url = new URL(invoke(installedScript, "local-ui-url")); }
     catch { throw new Error("The installed CLI did not produce a valid local pairing URL."); }
     assert.ok(url.origin === admin && url.hash.startsWith("#pair="), "Pairing must be limited to local loopback");
-    const grant = url.hash.slice("#pair=".length);
-    const headers = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };
-    const exchange = async () => fetchSafe(admin + "/api/local-ui/exchange", {
-      method: "POST", headers, body: JSON.stringify({ grant }),
-    });
-    const exchanged = await exchange();
-    assert.equal(exchanged.status, 200);
-    const { session } = await exchanged.json();
-    assert.ok(typeof session === "string" && session.length >= 16, "Local WebUI session missing");
-    assert.ok(!(await exchange()).ok, "One-time pairing grant was accepted twice");
-
-    const api = async (path, method = "GET", body, expected) => {
-      const r = await fetchSafe(admin + "/api/" + path, {
-        method, headers: { ...headers, Authorization: "Bearer " + session },
-        body: body === undefined ? undefined : JSON.stringify(body),
+    if (n38Journey) {
+      const { runN38JoinedLocalJourney } = await import("./n38-joined-local-journey.mjs");
+      await runN38JoinedLocalJourney({ lab:root, profile:data, admin, mcp, grantUrl:url.href });
+    } else {
+      const grant = url.hash.slice("#pair=".length);
+      const headers = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };
+      const exchange = async () => fetchSafe(admin + "/api/local-ui/exchange", {
+        method: "POST", headers, body: JSON.stringify({ grant }),
       });
-      if (expected === undefined) assert.ok(r.ok, "Local WebUI request failed: " + method + " " + path + " " + r.status);
-      else assert.equal(r.status, expected);
-      return r.json();
-    };
-    const initial = await api("settings");
-    assert.deepEqual(initial.active.roots, []);
-    const setup = { revision: initial.revision };
-    const review = await api("setup", "POST", setup, 409);
-    assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
-    assert.equal(review.review.oauthClients, true);
-    const wizard = await api("setup", "POST", { ...setup, accessReview: review.review.id });
-    assert.equal(wizard.restartRequired, true);
-    assert.ok(typeof wizard.sample?.text === "string" && wizard.sample.text.includes("Alink"));
-    assert.ok(typeof wizard.sample?.path === "string" && wizard.sample.path.endsWith("welcome.txt"));
-    await api("service", "POST", { action: "restart" });
-    const { token } = await api("tokens", "POST", { name: "Windows Setup scoped smoke", allowedTools: ["read"] });
-    assert.ok(typeof token === "string" && token.length >= 16);
-    client = new Client({ name: "independent Windows Setup MCP smoke", version: "1.0.0" });
-    await client.connect(new StreamableHTTPClientTransport(new URL(mcp + "/mcp"), {
-      requestInit: { headers: { Authorization: "Bearer " + token } },
-    }));
-    assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["read"]);
-    const reply = await client.callTool({ name: "read", arguments: { path: wizard.sample.path } });
-    assert.equal(reply.isError ?? false, false);
-    assert.ok(JSON.stringify(reply).includes(wizard.sample.text.split("\n")[1]), "MCP did not read the example created by the WebUI wizard");
-    await client.close();
-    client = undefined;
-    console.log("ALINK_WINDOWS_SETUP_PAIRED_OK: installed Alink.exe start/reopen, local one-time pair, WebUI setup and scoped MCP fixture read");
+      const exchanged = await exchange();
+      assert.equal(exchanged.status, 200);
+      const { session } = await exchanged.json();
+      assert.ok(typeof session === "string" && session.length >= 16, "Local WebUI session missing");
+      assert.ok(!(await exchange()).ok, "One-time pairing grant was accepted twice");
+
+      const api = async (path, method = "GET", body, expected) => {
+        const r = await fetchSafe(admin + "/api/" + path, {
+          method, headers: { ...headers, Authorization: "Bearer " + session },
+          body: body === undefined ? undefined : JSON.stringify(body),
+        });
+        if (expected === undefined) assert.ok(r.ok, "Local WebUI request failed: " + method + " " + path + " " + r.status);
+        else assert.equal(r.status, expected);
+        return r.json();
+      };
+      const initial = await api("settings");
+      assert.deepEqual(initial.active.roots, []);
+      const setup = { revision: initial.revision };
+      const review = await api("setup", "POST", setup, 409);
+      assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+      assert.equal(review.review.oauthClients, true);
+      const wizard = await api("setup", "POST", { ...setup, accessReview: review.review.id });
+      assert.equal(wizard.restartRequired, true);
+      assert.ok(typeof wizard.sample?.text === "string" && wizard.sample.text.includes("Alink"));
+      assert.ok(typeof wizard.sample?.path === "string" && wizard.sample.path.endsWith("welcome.txt"));
+      await api("service", "POST", { action: "restart" });
+      const { token } = await api("tokens", "POST", { name: "Windows Setup scoped smoke", allowedTools: ["read"] });
+      assert.ok(typeof token === "string" && token.length >= 16);
+      client = new Client({ name: "independent Windows Setup MCP smoke", version: "1.0.0" });
+      await client.connect(new StreamableHTTPClientTransport(new URL(mcp + "/mcp"), {
+        requestInit: { headers: { Authorization: "Bearer " + token } },
+      }));
+      assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["read"]);
+      const reply = await client.callTool({ name: "read", arguments: { path: wizard.sample.path } });
+      assert.equal(reply.isError ?? false, false);
+      assert.ok(JSON.stringify(reply).includes(wizard.sample.text.split("\n")[1]), "MCP did not read the example created by the WebUI wizard");
+      await client.close();
+      client = undefined;
+      console.log("ALINK_WINDOWS_SETUP_PAIRED_OK: installed Alink.exe start/reopen, local one-time pair, WebUI setup and scoped MCP fixture read");
+    }
   }
 
   invoke(uninstaller);

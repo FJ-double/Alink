@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration, fix/alink-n38-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -30,8 +30,9 @@ jobs:
     timeout-minutes: 45
     runs-on: ${{ matrix.runner }}
     env:
-      ALINK_OFFLINE_REVIEW: ${{ (github.ref == 'refs/heads/fix/alink-n36-integration' || github.ref == 'refs/heads/fix/alink-n37-integration' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/alink-n36-integration' || github.head_ref == 'fix/alink-n37-integration'))) && '1' || '0' }}
+      ALINK_OFFLINE_REVIEW: ${{ (github.ref == 'refs/heads/fix/alink-n36-integration' || github.ref == 'refs/heads/fix/alink-n37-integration' || github.ref == 'refs/heads/fix/alink-n38-integration' || (github.event_name == 'pull_request' && (github.head_ref == 'fix/alink-n36-integration' || github.head_ref == 'fix/alink-n37-integration' || github.head_ref == 'fix/alink-n38-integration'))) && '1' || '0' }}
       ALINK_N37_REVIEW: ${{ (github.ref == 'refs/heads/fix/alink-n37-integration' || (github.event_name == 'pull_request' && github.head_ref == 'fix/alink-n37-integration')) && '1' || '0' }}
+      ALINK_N38_REVIEW: ${{ (github.ref == 'refs/heads/fix/alink-n38-integration' || (github.event_name == 'pull_request' && github.head_ref == 'fix/alink-n38-integration')) && '1' || '0' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -204,13 +205,23 @@ jobs:
         run: node scripts/smoke-alink-macos-install.mjs releases/alink-unpacked/install-macos.mjs
       - name: Exercise the Windows setup EXE and local-UI handoff
         if: runner.os == 'Windows'
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
         run: |
           $flags = @('--require-pair')
           if ($env:ALINK_OFFLINE_REVIEW -eq '1') { $flags += '--cloudflared-hash-only' }
+          if ($env:ALINK_N38_REVIEW -eq '1') { $flags += '--n38-journey' }
           node scripts/smoke-alink-windows-setup.mjs @flags
       - name: Exercise the macOS desktop ZIP and local pairing
         if: runner.os == 'macOS'
-        run: node scripts/smoke-alink-macos-desktop.mjs
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: |
+          if [ "$ALINK_N38_REVIEW" = 1 ]; then
+            node scripts/smoke-alink-macos-desktop.mjs releases/alink-macos-arm64-desktop.zip --n38-journey
+          else
+            node scripts/smoke-alink-macos-desktop.mjs
+          fi
       - name: Test isolated N36 Windows AppContainer loopback denial
         if: env.ALINK_OFFLINE_REVIEW == '1' && runner.os == 'Windows'
         timeout-minutes: 2

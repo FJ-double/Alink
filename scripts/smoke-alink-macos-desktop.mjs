@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
+import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { access, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createReadStream } from "node:fs";
 import { createHash } from "node:crypto";
@@ -13,8 +13,10 @@ import { pathToFileURL } from "node:url";
 
 assert.equal(process.platform + "/" + process.arch, "darwin/arm64");
 const [archiveArg = "releases/alink-macos-arm64-desktop.zip", ...options] = process.argv.slice(2);
-assert.ok(options.every(value => value === "--finder" || value === "--packaging-only"));
+assert.ok(options.every(value => value === "--finder" || value === "--packaging-only" || value === "--n38-journey"));
 const finder = options.includes("--finder"), packagingOnly = options.includes("--packaging-only");
+const n38Journey = options.includes("--n38-journey");
+if (n38Journey) assert.ok(!finder && !packagingOnly, "N38 uses a disposable headless paired browser");
 const archive = resolve(archiveArg);
 const metadata = JSON.parse(await readFile(archive + ".json", "utf8"));
 const hash = createHash("sha256");
@@ -61,8 +63,13 @@ try {
   assert.equal(cli(["version"]).trim(), version.version);
   assert.equal(execFileSync(node, ["-p", "process.versions.node"], { env, encoding: "utf8" }).trim(), metadata.node);
   assert.equal(metadata.cloudflared.activation, "not-wired");
-  await verifyAlinkCloudflaredVersion(runtime);
-  console.log("ALINK_BUNDLED_CLOUDFLARED_OK: official Apple Silicon hash and version; not activated");
+  if (n38Journey) {
+    await verifyAlinkCloudflaredHash(runtime);
+    console.log("ALINK_N38_MAC_BUNDLED_HASH_OK: standalone official recipe stays in its deny-network CI step");
+  } else {
+    await verifyAlinkCloudflaredVersion(runtime);
+    console.log("ALINK_BUNDLED_CLOUDFLARED_OK: official Apple Silicon hash and version; not activated");
+  }
   const license = await readFile(join(runtime, "LICENSE"), "utf8");
   assert.ok(license.includes("Node.js"));
   const notices = JSON.parse(await readFile(join(app, "license-inventory.json"), "utf8"));
@@ -101,23 +108,28 @@ try {
     assert.equal((await request(admin + "/api/settings")).status, 401);
     const grantURL = new URL(cli(["local-ui-url"]));
     assert.ok(grantURL.origin === admin && grantURL.pathname === "/" && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grantURL.hash), "Setup URL must be an opaque loopback grant");
-    const grant = grantURL.hash.slice(6);
-    const exchange = (origin = admin) => request(admin + "/api/local-ui/exchange", { method: "POST",
-      headers: { Origin: origin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" }, body: JSON.stringify({ grant }) });
-    assert.equal((await exchange("https://outside.invalid")).status, 403);
-    const response = await exchange();
-    assert.equal(response.status, 200);
-    const { session } = await response.json();
-    assert.ok(typeof session === "string" && session.length > 20, "No in-memory management session");
-    assert.ok(!(await exchange()).ok, "Bootstrap grant was accepted a second time");
-    const authenticated = await request(admin + "/api/settings", {
-      headers: { Authorization: "Bearer " + session, "X-Alink-Local-UI": "1" },
-    });
-    assert.equal(authenticated.status, 200);
-    const settings = await authenticated.json();
-    assert.deepEqual(settings.roots, []);
-    assert.equal(settings.agentsEnabled, false);
-    assert.deepEqual([...settings.allowedTools].sort(), ["list_directory", "list_roots", "read", "search"]);
+    if (n38Journey) {
+      const { runN38JoinedLocalJourney } = await import("./n38-joined-local-journey.mjs");
+      await runN38JoinedLocalJourney({ lab:temp, profile:home, admin, mcp, grantUrl:grantURL.href });
+    } else {
+      const grant = grantURL.hash.slice(6);
+      const exchange = (origin = admin) => request(admin + "/api/local-ui/exchange", { method: "POST",
+        headers: { Origin: origin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" }, body: JSON.stringify({ grant }) });
+      assert.equal((await exchange("https://outside.invalid")).status, 403);
+      const response = await exchange();
+      assert.equal(response.status, 200);
+      const { session } = await response.json();
+      assert.ok(typeof session === "string" && session.length > 20, "No in-memory management session");
+      assert.ok(!(await exchange()).ok, "Bootstrap grant was accepted a second time");
+      const authenticated = await request(admin + "/api/settings", {
+        headers: { Authorization: "Bearer " + session, "X-Alink-Local-UI": "1" },
+      });
+      assert.equal(authenticated.status, 200);
+      const settings = await authenticated.json();
+      assert.deepEqual(settings.roots, []);
+      assert.equal(settings.agentsEnabled, false);
+      assert.deepEqual([...settings.allowedTools].sort(), ["list_directory", "list_roots", "read", "search"]);
+    }
     cli(["shutdown"]);
     if (exited) {
       const boundedWait = new AbortController();
