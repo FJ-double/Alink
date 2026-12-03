@@ -10,7 +10,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 
-internal static class OwnedJobFixture
+internal static partial class OwnedJobFixture
 {
     private const uint CREATE_SUSPENDED = 0x00000004,
         CREATE_UNICODE_ENVIRONMENT = 0x00000400, EXTENDED_STARTUPINFO_PRESENT = 0x00080000,
@@ -132,7 +132,8 @@ internal static class OwnedJobFixture
         Check(!String.IsNullOrEmpty(sys), "Windows system root not available");
         // Explicit minimal child block. No inherited application, identity-provider or proxy settings.
         return Marshal.StringToHGlobalUni("PATH="+Path.Combine(sys, "System32")+"\0SystemRoot="+sys+
-            "\0TEMP="+dir+"\0TMP="+dir+"\0WINDIR="+sys+"\0\0");
+            "\0TEMP="+dir+"\0TMP="+dir+"\0WINDIR="+sys+"\0HOME="+dir+"\0USERPROFILE="+dir+
+            "\0APPDATA="+dir+"\0LOCALAPPDATA="+dir+"\0\0");
     }
 
     private sealed class Owned : IDisposable
@@ -143,7 +144,7 @@ internal static class OwnedJobFixture
         private readonly string dir, nonce;
         private bool stopAccepted;
 
-        internal Owned(string dir, bool pauseBeforeResume = false, bool crashWitnessRun = false)
+        internal Owned(string dir, bool pauseBeforeResume = false, bool crashWitnessRun = false, OfflineRecipe version = null)
         {
             this.dir=dir;
             nonce=(crashWitnessRun?"n34-":"")+Guid.NewGuid().ToString("N");
@@ -155,7 +156,7 @@ internal static class OwnedJobFixture
                 BitConverter.GetBytes(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE).CopyTo(config,16);
                 Need(SetInformationJobObject(job,JobObjectExtendedLimitInformation,config,(uint)config.Length),"set owned Job limit");
                 var bytes=UIntPtr.Zero;
-                InitializeProcThreadAttributeList(IntPtr.Zero,1,0,ref bytes);
+                InitializeProcThreadAttributeList(IntPtr.Zero,version==null?1:2,0,ref bytes);
                 Check(bytes.ToUInt64()>0&&bytes.ToUInt64()<=65536,"unsupported process attribute list");
                 var list=Marshal.AllocHGlobal((int)bytes.ToUInt64());
                 var value=Marshal.AllocHGlobal(IntPtr.Size);
@@ -163,13 +164,16 @@ internal static class OwnedJobFixture
                 bool initialized=false;
                 try
                 {
-                    Need(InitializeProcThreadAttributeList(list,1,0,ref bytes),"Initialize owned attributes");
+                    Need(InitializeProcThreadAttributeList(list,version==null?1:2,0,ref bytes),"Initialize owned attributes");
                     initialized=true;
                     Marshal.WriteIntPtr(value,job);
                     Need(UpdateProcThreadAttribute(list,0,JOB_LIST_ATTRIBUTE,value,new UIntPtr((uint)IntPtr.Size),
                         IntPtr.Zero,IntPtr.Zero),"attach owned Job at creation");
                     var si=new StartupInfoEx { Attributes=list, Info=new StartupInfo { cb=(uint)Marshal.SizeOf(typeof(StartupInfoEx)) } };
-                    Need(CreateWithJob(Exe,Command("--fixture-child",dir,nonce),IntPtr.Zero,IntPtr.Zero,false,
+                    var app=version==null?Exe:version.Application;
+                    var command=version==null?Command("--fixture-child",dir,nonce):version.Command;
+                    if(version!=null)version.AttachOutput(list,ref si.Info);
+                    Need(CreateWithJob(app,command,IntPtr.Zero,IntPtr.Zero,version!=null,
                         CREATE_SUSPENDED|EXTENDED_STARTUPINFO_PRESENT|CREATE_UNICODE_ENVIRONMENT|CREATE_NO_WINDOW,
                         env,dir,ref si,out root),"CreateProcessW owned suspended child");
                 }
@@ -547,7 +551,11 @@ internal static class OwnedJobFixture
             if(args.Length==3&&args[0]=="--fixture-supervisor")return Supervisor(args[1],args[2]);
             string dir=Path.GetDirectoryName(Exe);
             if(args.Length==1&&args[0]=="--crash-test")return CrashFixture(dir);
-            Check(args.Length==0,"run using --crash-test or no arguments");
+            if(args.Length==1&&args[0]=="--adapter-fixture")return AdapterFixture(dir);
+            if(args.Length==1&&args[0]=="--offline-version")return OfflineVersion(dir,true);
+            if(args.Length==1&&args[0]=="--fixture-version-probe")return OfflineVersion(dir,false);
+            if(args.Length==1&&args[0]=="--fixture-version-child")return VersionFixtureChild();
+            Check(args.Length==0,"unrecognized fixed experiment mode");
             string a=Path.Combine(dir,"tree-a"), b=Path.Combine(dir,"tree-b");
             Check(!Directory.Exists(a)&&!Directory.Exists(b),"use a fresh disposable fixture folder");
             Directory.CreateDirectory(a);Directory.CreateDirectory(b);
