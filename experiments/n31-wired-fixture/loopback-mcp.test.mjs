@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { realpathSync } from "node:fs";
+import Database from "better-sqlite3";
+import { deviceConsent } from "../n32-device-consent/store.mjs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,8 +24,11 @@ const CLIENT = "fixture-client";
 const FOLDER = "sample-project";
 
 test("N31 mock invitation to a real scoped loopback MCP read and same-client denial after revoke", { timeout: 15000 }, async () => {
-  const fixture = await mkdtemp(join(tmpdir(), "alink-n31-mcp-fixture-"));
-  const file = join(fixture, "sample.txt");
+  const fixture = realpathSync.native(await mkdtemp(join(tmpdir(), "alink-n31-mcp-fixture-")));
+  const folderPath = join(fixture, "sample-project");
+  const file = join(folderPath, "sample.txt");
+  const dbPath = join(fixture, "native-private.sqlite");
+  let db, consent, durableId;
   const body = "Alink N31 synthetic sample; no personal documents.";
   const now = Date.now;
   const journal = { devices: new Map(), enrollments: new Map(), indexes: new Map(),
@@ -82,12 +88,12 @@ test("N31 mock invitation to a real scoped loopback MCP read and same-client den
       return;
     }
     // Re-evaluate current local consent for every request, not once at SDK initialization.
-    if (!view.status().grants.some(grant => grant.id === grantId && grant.status === "approved") ||
+    if (!consent?.active(durableId, CLIENT, resource) ||
         !view.status().endpoint.verified) { res.writeHead(403).end(); return; }
     const mcp = new McpServer({ name: "alink-n31-loopback-fixture-only", version: "1.0.0" });
     mcp.registerTool("read_sample", { description: "Read one fixed synthetic fixture",
       inputSchema: { folder: z.string() } }, async ({ folder }) => {
-      if (!view.tryFixtureCall({ id: grantId, folderId: folder, action: "read" }).allowed || folder !== FOLDER) {
+      if (folder !== FOLDER || !consent?.allows(durableId, CLIENT, resource, folder, "read", folderPath)) {
         return { isError: true, content: [{ type: "text", text: "Fixture scope denied" }] };
       }
       const sample = await readFile(file, "utf8"); // No path from the client is used.
@@ -108,6 +114,7 @@ test("N31 mock invitation to a real scoped loopback MCP read and same-client den
   });
   const sdk = new Client({ name: "n31-test-sdk-client", version: "1.0.0" });
   try {
+    await mkdir(folderPath, { mode: 0o700 });
     await writeFile(file, body, { flag: "wx", mode: 0o600 });
     await new Promise((resolve, reject) => {
       gateway.once("error", reject);
@@ -167,6 +174,14 @@ test("N31 mock invitation to a real scoped loopback MCP read and same-client den
     const allowed = view.approve({ id: pending.id, verificationCode: pending.verificationCode,
       scopes: [{ folderId: FOLDER, actions: ["read"] }] });
     grantId = allowed.id;
+    const binding = { deviceId: begin.id, proof: deviceProof, resource };
+    db = new Database(dbPath);
+    consent = deviceConsent(db, binding);
+    consent.enroll();
+    durableId = consent.approve(CLIENT, allowed.scopes.map(scope => {
+      assert.equal(scope.folderId, FOLDER); // local picker, never take a path from the remote caller
+      return { ...scope, localPath: folderPath };
+    }));
     assert.equal(view.tryFixtureCall({ id: grantId, folderId: FOLDER, action: "list_directory" }).allowed, false);
 
     await sdk.connect(new StreamableHTTPClientTransport(new URL(local + MCP), {
@@ -178,11 +193,28 @@ test("N31 mock invitation to a real scoped loopback MCP read and same-client den
     assert.deepEqual(before.content, [{ type: "text", text: body }]);
     assert.equal((await sdk.callTool({ name: "read_sample", arguments: { folder: "sample-notes" } })).isError, true);
     assert.equal(allowedFileReads, 1);
-    assert.ok(view.revoke(grantId));
+    // Deny a database outage rather than using cached approval or aborting the HTTP handler.
+    db.close();
+    const requestsWhileAvailable = requestCount;
+    await assert.rejects(sdk.callTool({ name: "read_sample", arguments: { folder: FOLDER } }),
+      error => error instanceof StreamableHTTPError && error.code === 403);
+    assert.ok(requestCount > requestsWhileAvailable);
+    assert.equal(allowedFileReads, 1, "no file access while the store is unavailable");
+    // A fresh DB connection has no in-memory grant cache. Same authenticated client still works.
+    db = new Database(dbPath);
+    consent = deviceConsent(db, binding);
+    const afterRestart = await sdk.callTool({ name: "read_sample", arguments: { folder: FOLDER } });
+    assert.deepEqual(afterRestart.content, [{ type: "text", text: body }]);
+    assert.equal(allowedFileReads, 2);
+    // Independent owner-local connection commits revocation; running gateway sees it on next request.
+    const ownerDb = new Database(dbPath);
+    try { assert.ok(deviceConsent(ownerDb, binding).revoke(durableId)); } finally { ownerDb.close(); }
+    assert.ok(view.status().grants.some(g => g.id === grantId && g.status === "approved"),
+      "stale UI must not allow access after durable local revocation");
     const requestsBefore = requestCount;
     await assert.rejects(sdk.callTool({ name: "read_sample", arguments: { folder: FOLDER } }), error => error instanceof StreamableHTTPError && error.code === 403);
     assert.ok(requestCount > requestsBefore, "same initialized client's request was checked by real HTTP gateway");
-    assert.equal(allowedFileReads, 1, "no file access happens after revoke");
+    assert.equal(allowedFileReads, 2, "no file access happens after revoke");
 
     await connector.disconnect();
     assert.equal(fakeChildStops, 1);
@@ -201,6 +233,7 @@ test("N31 mock invitation to a real scoped loopback MCP read and same-client den
         });
       }
     } finally {
+      if (db?.open) db.close();
       await rm(fixture, { recursive: true, force: true });
     }
   }
