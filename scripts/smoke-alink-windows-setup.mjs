@@ -122,17 +122,22 @@ try {
     assert.ok(typeof session === "string" && session.length >= 16, "Local WebUI session missing");
     assert.ok(!(await exchange()).ok, "One-time pairing grant was accepted twice");
 
-    const api = async (path, method = "GET", body) => {
+    const api = async (path, method = "GET", body, expected) => {
       const r = await fetchSafe(admin + "/api/" + path, {
         method, headers: { ...headers, Authorization: "Bearer " + session },
         body: body === undefined ? undefined : JSON.stringify(body),
       });
-      assert.ok(r.ok, "Local WebUI request failed: " + method + " " + path + " " + r.status);
+      if (expected === undefined) assert.ok(r.ok, "Local WebUI request failed: " + method + " " + path + " " + r.status);
+      else assert.equal(r.status, expected);
       return r.json();
     };
     const initial = await api("settings");
     assert.deepEqual(initial.active.roots, []);
-    const wizard = await api("setup", "POST", { revision: initial.revision });
+    const setup = { revision: initial.revision };
+    const review = await api("setup", "POST", setup, 409);
+    assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
+    assert.equal(review.review.oauthClients, true);
+    const wizard = await api("setup", "POST", { ...setup, accessReview: review.review.id });
     assert.equal(wizard.restartRequired, true);
     assert.ok(typeof wizard.sample?.text === "string" && wizard.sample.text.includes("Alink"));
     assert.ok(typeof wizard.sample?.path === "string" && wizard.sample.path.endsWith("welcome.txt"));

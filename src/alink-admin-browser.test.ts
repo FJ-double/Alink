@@ -96,9 +96,10 @@ test("Alink real browser pairs, tries a read-only sample, then edits advanced se
   assert.equal(await evaluate("document.cookie"), "");
   assert.equal(await evaluate("document.getElementById('owner').value"), "");
   assert.equal(await evaluate("document.getElementById('setupWizard').hidden"), false);
-  await evaluate("document.getElementById('setupSample').click()");
+  await evaluate("window.acknowledgedRootReviews=[];window.confirm=text=>{window.acknowledgedRootReviews.push(text);return true};document.getElementById('setupSample').click()");
   await waitFor("!document.getElementById('setupPreview').hidden");
   assert.match(await evaluate("document.getElementById('setupPreview').textContent"), /不包含任何个人数据/);
+  assert.match(await evaluate("window.acknowledgedRootReviews[0]"), /OAuth/);
   const readOnly = loadDevspaceFiles(env).config;
   assert.deepEqual(readOnly.tools.liteAllowedTools, ["list_roots", "list_directory", "read", "search"]);
   assert.equal(readOnly.workspaces.liteRootRules?.[0]?.shell, false);

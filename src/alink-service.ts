@@ -97,7 +97,8 @@ export class AlinkService {
   }
   private async requireIdleAgentForRootChange(config: ServerConfig) {
     const status = await createLocalAgentClient(config).status();
-    if (status.isOk() && status.value.activeTurns === 0) return;
+    if (status.isOk() && status.value.activeTurns === 0 &&
+      (!("activeAdmissions" in status.value) || (status.value.activeAdmissions ?? 0) === 0)) return;
     const { lockPath } = localAgentDaemonPaths(config.stateDir);
     if (status.isErr() && status.error.code === "DAEMON_UNAVAILABLE" && !existsSync(lockPath)) return;
     throw new AlinkServiceBusy("Wait for Agent work to finish before changing overlapping or existing folder permissions.");

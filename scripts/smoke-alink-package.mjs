@@ -65,16 +65,21 @@ try {
     await delay(100);
   }
   assert.equal((await fetchSafe(mcpBase+"/healthz")).status,200);
-  const api = async (path,method="GET",body) => {
+  const api = async (path,method="GET",body,expected) => {
     const r=await fetchSafe(adminBase+"/api/"+path,{method,headers:{Authorization:"Bearer "+owner,"Content-Type":"application/json"},body:body===undefined?undefined:JSON.stringify(body)});
     const reply=await r.json();
-    assert.ok(r.ok,JSON.stringify(reply));
+    if(expected===undefined) assert.ok(r.ok,JSON.stringify(reply)); else assert.equal(r.status,expected,JSON.stringify(reply));
     return reply;
   };
   const s=await api("settings");
   assert.deepEqual(s.active.roots,[]);
   assert.equal(s.service.state,"running");
-  await api("settings","PUT",{revision:s.revision,roots:[cwd],rootRules:[{path:cwd,read:true,write:true,delete:false,shell:true,agent:true}],allowedTools:["read","exec_command","write_stdin","list_roots","agent_task"],agentsEnabled:false,providers:s.providers.map(({envKeys,...p})=>p),staticTokensEnabled:true,publicBaseUrl:null,maxConcurrentAgents:1});
+  const settings={revision:s.revision,roots:[cwd],rootRules:[{path:cwd,read:true,write:true,delete:false,shell:true,agent:true}],allowedTools:["read","exec_command","write_stdin","list_roots","agent_task"],agentsEnabled:false,providers:s.providers.map(({envKeys,...p})=>p),staticTokensEnabled:true,publicBaseUrl:null,maxConcurrentAgents:1};
+  const review=await api("settings","PUT",settings,409);
+  assert.equal(review.code,"ROOT_ACCESS_REVIEW_REQUIRED");
+  assert.equal(review.review.oauthClients,true);
+  assert.deepEqual(review.review.tokenNames,[]);
+  await api("settings","PUT",{...settings,accessReview:review.review.id});
   await api("service","POST",{action:"restart"});
   const {token}=await api("tokens","POST",{name:"smoke",allowedTools:["read","exec_command","write_stdin","list_roots","agent_task"]});
   const call=async(name,args)=>{

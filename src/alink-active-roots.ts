@@ -57,6 +57,14 @@ const overlap = (a: string, b: string) => isPathInsideRoot(a, b) || isPathInside
 
 export function describeRootPolicyChange(previous: LiteRootsPolicy, next: LiteRootsPolicy) {
   const before = rules(previous), after = rules(next);
+  // A hand-written legacy rule may shadow a subtree even though it is not listed as
+  // an explicit root. Don't classify rewriting unknown geometry as an unreviewed restriction.
+  const legacy = previous.liteRootRules;
+  if (legacy && (legacy.length !== before.size || new Set(legacy.map(rule => canonicalPathIdentity(rule.path))).size !== before.size ||
+    legacy.some(rule => !before.has(canonicalPathIdentity(rule.path)))) &&
+    JSON.stringify(previous.liteRootRules) !== JSON.stringify(next.liteRootRules)) {
+    return { potentialExpansion: [...next.allowedRoots], disjointAdditions: false };
+  }
   const added = [...after].filter(([id]) => !before.has(id)).map(([, item]) => item.path);
   const removed = [...before].filter(([id]) => !after.has(id)).map(([, item]) => item.path);
   const enabled: string[] = [];

@@ -60,7 +60,7 @@ export function isRestrictedSetupDirectory(directory: string, platform = process
   return mounts.flatMap(aliases).some(root => target === root || pathApi.dirname(target) === root);
 }
 
-function selectedDirectory(path: string, config: ServerConfig): string {
+export function firstRunSelectedDirectory(path: string, config: ServerConfig): string {
   if (!isAbsolute(path) || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(path))) {
     throw new SetupDirectoryError("Use an absolute path to a dedicated local test folder.");
   }
@@ -85,7 +85,7 @@ function selectedDirectory(path: string, config: ServerConfig): string {
 export function saveFirstRun(config: ServerConfig, directory?: string) {
   let sample: string | undefined;
   try {
-    const root = directory !== undefined ? selectedDirectory(directory, config)
+    const root = directory !== undefined ? firstRunSelectedDirectory(directory, config)
       : sample = mkdtempSync(join(realpathSync(config.stateDir), "setup-sample-"));
     let preview: { path: string; text: string } | undefined;
     if (sample) {

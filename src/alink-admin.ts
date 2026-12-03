@@ -20,18 +20,19 @@ import type { AlinkService } from "./alink-service.js";
 import { AlinkServiceBusy } from "./alink-lifecycle-lock.js";
 import type { Request } from "express";
 import { directLocalUiOrigin, localUiPairing } from "./alink-local-ui.js";
-import { firstRunAvailable, saveFirstRun, SetupDirectoryError } from "./alink-first-run.js";
-import { describeRootPolicyChange } from "./alink-active-roots.js";
+import { firstRunAvailable, firstRunSelectedDirectory, saveFirstRun, SetupDirectoryError } from "./alink-first-run.js";
+import { describeRootPolicyChange, type LiteRootsPolicy } from "./alink-active-roots.js";
 
 class RootReviewRequired extends Error {
-  constructor(readonly review: { id: string; paths: string[]; tokenNames: string[] }) {
+  constructor(readonly review: { id: string; paths: string[]; tokenNames: string[]; oauthClients: true }) {
     super("Confirm the new folder access for existing clients before applying.");
   }
 }
 const scopedFolderTools = new Set<string>(ALINK_TOOLS.filter(tool => tool !== "system_processes"));
-const hotRootEdits = z.object({ revision: z.string(), activeRootsRevision: z.string(),
+const accessReviewSchema = z.string().regex(/^[a-f0-9]{64}$/).optional();
+const hotRootEdits = z.object({ revision: z.string(), activeRootsRevision: z.string().nullable(),
   rules: z.array(liteRootRuleSchema.extend({ path: z.string().trim().min(1).max(4096) })).max(100),
-  accessReview: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  accessReview: accessReviewSchema,
 }).strict();
 
 const hash = (value: string) => createHash("sha256").update(value).digest();
@@ -45,7 +46,7 @@ const providerEdit = z.object({
   envRemove: z.array(z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/)).max(100).optional(),
 }).strict();
 const edits = z.object({
-  revision: z.string(),
+  revision: z.string(), accessReview: accessReviewSchema,
   roots: z.array(z.string().min(1).max(4096)).max(100),
   rootRules: z.array(liteRootRuleSchema).max(100).optional(),
   allowedTools: z.array(z.enum(ALINK_TOOLS)),
@@ -77,6 +78,30 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
   const read = () => loadDevspaceFiles(env).config;
   const revision = (stored: ReturnType<typeof read>) => hash(JSON.stringify(stored)).toString("hex");
   const startupRevision = revision(read());
+  const durablePolicy = (stored: ReturnType<typeof read>): LiteRootsPolicy => ({
+    allowedRoots: stored.workspaces.allowedRoots, liteRootRules: stored.workspaces.liteRootRules,
+  });
+  const reviewFolderAccess = (approval: string | undefined, binding: unknown, paths: string[], synthetic = false) => {
+    if (!paths.length) return;
+    if (!synthetic) {
+      const privateHome = realpathSync(config.configDir);
+      if (paths.some(path => isPathInsideRoot(path, privateHome) || isPathInsideRoot(privateHome, path))) {
+        throw new SetupDirectoryError("Folder changes cannot grant access to Alink's private data directory.");
+      }
+    }
+    // Cover all currently issued file-tool tokens, even if the token feature/tool is
+    // staged or disabled for now. OAuth clients are covered as a category, not enumerated.
+    const tokens = store.list().filter(token => !token.revokedAt && token.allowedTools.some(tool => scopedFolderTools.has(tool)));
+    const id = hash(JSON.stringify({ binding, paths, tokens })).toString("hex");
+    if (approval !== id) throw new RootReviewRequired({ id, paths, tokenNames: tokens.map(token => token.name), oauthClients: true });
+  };
+  const folderError = (error: unknown, res: express.Response) => {
+    if (error instanceof RootReviewRequired) { res.status(409).json({ code: "ROOT_ACCESS_REVIEW_REQUIRED", error: error.message, review: error.review }); return true; }
+    if (error instanceof SetupDirectoryError || error instanceof AlinkServiceBusy) {
+      res.status(error instanceof AlinkServiceBusy ? 409 : 400).json({ error: error.message }); return true;
+    }
+    return false;
+  };
   const visibleProviders = (stored: ReturnType<typeof read>) => LOCAL_AGENT_PROVIDERS.map(id => {
     const p = stored.subagents.providers.find(p => p.id === id);
     return { id, enabled: p?.enabled ?? false, model: p?.model, effort: p?.effort,
@@ -183,58 +208,57 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
       const rules = input.rules.map(rule => ({ ...rule, path: canonicalize(rule.path) }));
       const roots = rules.map(rule => rule.path), identities = roots.map(canonicalPathIdentity);
       if (new Set(identities).size !== roots.length) throw new SetupDirectoryError("Each authorized folder must be unique, including aliases.");
-      const result = await service.applyRootPolicy({ allowedRoots: roots, liteRootRules: rules }, input.activeRootsRevision, (active, next) => {
+      const policy = { allowedRoots: roots, liteRootRules: rules };
+      const checked = () => {
         const stored = read();
         if (stored.tools.mode !== "lite" || revision(stored) !== input.revision) throw new AlinkServiceBusy("Settings changed; reload first.");
         if (input.rules.some((rule, i) => canonicalPathIdentity(canonicalize(rule.path)) !== identities[i])) {
           throw new AlinkServiceBusy("Folder identity changed; reload and review the selection.");
         }
-        const { potentialExpansion } = describeRootPolicyChange(active, next);
-        if (potentialExpansion.length) {
-          const privateHome = canonicalize(config.configDir);
-          if (potentialExpansion.some(path => isPathInsideRoot(path, privateHome) || isPathInsideRoot(privateHome, path))) {
-            throw new SetupDirectoryError("Folder changes cannot grant access to Alink's private data directory.");
-          }
-          const activeRuntime = service.status().config;
-          const allowed = activeRuntime?.liteAllowedTools ?? ALINK_TOOLS;
-          const tokens = activeRuntime?.staticTokens?.enabled ? store.list().filter(token => !token.revokedAt &&
-            token.allowedTools.some(tool => scopedFolderTools.has(tool) && allowed.includes(tool as typeof ALINK_TOOLS[number]))) : [];
-          const id = hash(JSON.stringify({ prior: active.revision, next: next.revision, tokens })).toString("hex");
-          if (input.accessReview !== id) throw new RootReviewRequired({ id, paths: potentialExpansion, tokenNames: tokens.map(token => token.name) });
-        }
-        return () => {
-          setDevspaceConfigValues([{ path: ["workspaces", "allowedRoots"], value: roots },
-            { path: ["workspaces", "liteRootRules"], value: rules }], env);
-          return read();
-        };
+        return stored;
+      };
+      const persist = () => {
+        setDevspaceConfigValues([{ path: ["workspaces", "allowedRoots"], value: roots },
+          { path: ["workspaces", "liteRootRules"], value: rules }], env);
+        return read();
+      };
+      if (input.activeRootsRevision === null) {
+        if (service.status().state !== "stopped") throw new AlinkServiceBusy("The local service changed; reload first.");
+        const staged = service.stageSettings(() => {
+          const stored = checked();
+          reviewFolderAccess(input.accessReview, { route: "stopped-folders", settings: input.revision, policy },
+            describeRootPolicyChange(durablePolicy(stored), policy).potentialExpansion);
+          return persist();
+        });
+        res.json({ applied: false, activeRootsRevision: null, revision: revision(staged), restartRequired: true, roots, rules });
+        return;
+      }
+      const result = await service.applyRootPolicy(policy, input.activeRootsRevision, (active, next) => {
+        checked();
+        reviewFolderAccess(input.accessReview, { route: "live-folders", settings: input.revision, active: active.revision, next: next.revision },
+          describeRootPolicyChange(active, next).potentialExpansion);
+        return persist;
       });
       res.json({ ...result, roots, rules });
-    } catch (error) {
-      if (error instanceof RootReviewRequired) { res.status(409).json({ code: "ROOT_ACCESS_REVIEW_REQUIRED", error: error.message, review: error.review }); return; }
-      if (error instanceof SetupDirectoryError || error instanceof AlinkServiceBusy) {
-        res.status(error instanceof AlinkServiceBusy ? 409 : 400).json({ error: error.message }); return;
-      }
-      throw error;
-    }
+    } catch (error) { if (!folderError(error, res)) throw error; }
   });
   app.post("/api/setup", (req, res) => {
     if (!service || !directLocalUiOrigin(req)) { res.status(403).json({ error: "Local application setup is unavailable." }); return; }
-    const input = z.object({ revision: z.string(), directory: z.string().trim().min(1).max(4096).optional() }).strict().parse(req.body);
+    const input = z.object({ revision: z.string(), directory: z.string().trim().min(1).max(4096).optional(), accessReview: accessReviewSchema }).strict().parse(req.body);
     try {
       const setup = service.stageSettings(() => {
         const current = read();
         if (revision(current) !== input.revision || !firstRunAvailable(config, current)) {
           throw new AlinkServiceBusy("Setup is no longer available; reload settings without overwriting the current configuration.");
         }
-        return saveFirstRun(config, input.directory);
+        const directory = input.directory === undefined ? undefined : firstRunSelectedDirectory(input.directory, config);
+        reviewFolderAccess(input.accessReview, { route: "first-run", settings: input.revision,
+          active: service.status().rootPolicy?.revision, directory: directory ?? null },
+          [directory ?? "Alink-generated read-only sample folder (no personal data)"], directory === undefined);
+        return saveFirstRun(config, directory);
       });
       res.json({ ...setup, restartRequired: true });
-    } catch (error) {
-      if (error instanceof AlinkServiceBusy || error instanceof SetupDirectoryError) {
-        res.status(error instanceof AlinkServiceBusy ? 409 : 400).json({ error: error.message }); return;
-      }
-      throw error;
-    }
+    } catch (error) { if (!folderError(error, res)) throw error; }
   });
   app.post("/api/service", async (req, res) => {
     if (!service) { res.status(409).json({ error: "Service control is unavailable." }); return; }
@@ -311,20 +335,24 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
       return next;
     });
     if (revision(read()) !== input.revision) { res.status(409).json({ error: "Settings changed; reload first." }); return; }
-    const save = () => setDevspaceConfigValues([
+    const save = () => {
+      const current = read();
+      if (revision(current) !== input.revision) throw new AlinkServiceBusy("Settings changed; reload first.");
+      const policy = { allowedRoots: roots, liteRootRules: rootRules };
+      reviewFolderAccess(input.accessReview, { route: "staged-settings", settings: input.revision, policy },
+        describeRootPolicyChange(durablePolicy(current), policy).potentialExpansion);
+      return setDevspaceConfigValues([
       { path: ["workspaces", "allowedRoots"], value: roots },
       ...(rootRules ? [{ path: ["workspaces", "liteRootRules"], value: rootRules }] : []),
       { path: ["tools", "liteAllowedTools"], value: [...new Set(input.allowedTools)] },
       { path: ["subagents"], value: { ...stored.subagents, enabled: input.agentsEnabled, providers, maxConcurrentAgents: input.maxConcurrentAgents } },
       { path: ["staticTokens", "enabled"], value: input.staticTokensEnabled },
       { path: ["server", "publicBaseUrl"], value: input.publicBaseUrl },
-    ], env);
+      ], env);
+    };
     try {
       if (service) service.stageSettings(save); else save();
-    } catch (error) {
-      if (error instanceof AlinkServiceBusy) { res.status(409).json({ error: error.message }); return; }
-      throw error;
-    }
+    } catch (error) { if (folderError(error, res)) return; throw error; }
     res.json({ saved: true, restartRequired: true, revision: revision(read()) });
   });
   app.get("/api/runtime", (req, res) => {
