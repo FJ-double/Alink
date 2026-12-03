@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -58,6 +58,9 @@ jobs:
         env:
           ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
         run: node --import tsx --test src/alink-public-connector.test.ts experiments/n31-cloud-broker-prototype/mock-broker.test.mjs experiments/n31-cloud-link-prototype/model.test.mjs experiments/n31-cloud-link-prototype/browser.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
+      - name: Test isolated N32 local consent and MCP revocation
+        if: github.ref == 'refs/heads/fix/alink-n32-integration'
+        run: node --import tsx --test experiments/n32-device-consent/store.test.mjs experiments/n31-wired-fixture/loopback-mcp.test.mjs
       - run: pnpm audit --prod
       - name: Build the Windows offline ZIP (also builds the Node-required ZIP)
         if: runner.os == 'Windows'
