@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { testPackagedRecovery } from "./test-alink-packaged-recovery.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, access, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -40,7 +40,8 @@ try {
   assert.equal(receipt.product,"Alink");
   const manifest=JSON.parse(await readFile(join(dest,"app","package.json"),"utf8"));
   assert.equal(receipt.version,manifest.version);
-  assert.equal(receipt.dataDirectory,home);
+  // RUNNER_TEMP can use the 8.3 alias while PowerShell records the long path.
+  assert.equal(await realpath(receipt.dataDirectory),await realpath(home));
   assert.ok(await exists(receipt.startupShortcut));
   assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
