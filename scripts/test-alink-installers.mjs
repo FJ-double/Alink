@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import { once } from "node:events";
 import { cp, copyFile, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -17,6 +18,12 @@ const fixtureCli = [
   'const fs = require("node:fs"), path = require("node:path");',
   'const home = process.env.ALINK_HOME;',
   'if (process.env.ALINK_TEST_FAIL_INSTALL === "1") process.exit(65);',
+  'if (process.env.ALINK_TEST_STAGE_READY) {',
+  '  const until = Date.now() + 10000;',
+  '  const wait = new Int32Array(new SharedArrayBuffer(4));',
+  '  while (!fs.existsSync(process.env.ALINK_TEST_STAGE_READY) && Date.now() < until) Atomics.wait(wait,0,0,20);',
+  '  if (!fs.existsSync(process.env.ALINK_TEST_STAGE_READY)) process.exit(67);',
+  '}',
   'if (process.env.ALINK_TEST_INSTALL_COLLISION) {',
   '  const dest = process.env.ALINK_TEST_INSTALL_COLLISION;',
   '  fs.mkdirSync(dest); fs.writeFileSync(path.join(dest, "keep.txt"), "concurrent directory");',
@@ -33,6 +40,7 @@ const keepData = join(data, "keep.txt");
 const env = { ...process.env };
 delete env.ALINK_TEST_FAIL_INSTALL;
 delete env.ALINK_TEST_INSTALL_COLLISION;
+delete env.ALINK_TEST_STAGE_READY;
 const exists = path => stat(path).then(() => true, e => { if (e.code === "ENOENT") return false; throw e; });
 const verifyNoStage = async () => assert.deepEqual((await readdir(root)).filter(name => name.startsWith(".alink-install-")), []);
 
@@ -84,7 +92,13 @@ try {
     await mkdir(runtime);
     await copyFile(process.execPath, join(runtime, "node.exe"));
     await writeFile(join(app, "dist", "alink-cli.js"), fixtureCli);
-    for (const name of ["alink-install-windows.ps1", "alink-uninstall-windows.ps1"]) {
+    // Leave lifecycle/legacy-port fault injection to the real offline-package smoke.
+    await writeFile(join(app, "dist", "alink-home.js"), 'exports.loadAlinkConfig=()=>({stateDir:"fixture",liteAdminPort:0});');
+    await writeFile(join(app, "dist", "alink-maintenance.js"), "exports.withAlinkIdleState=async (_dir,cb)=>cb();");
+    await writeFile(join(app, "dist", "alink-installation-journal.js"),
+      'exports.assertAlinkInstallationSettled=async()=>{};exports.inspect=async p=>require("node:fs").existsSync(p);');
+    for (const name of ["alink-install-windows.ps1", "alink-uninstall-windows.ps1",
+      "alink-windows-path.ps1", "alink-windows-uninstall-guard.mjs"]) {
       await cp(join(scripts, name), join(source, name));
     }
     await cp(join(scripts, "alink-installed-cli.ps1"), join(source, "alink.ps1"));
@@ -107,8 +121,36 @@ try {
   await rm(dest, { recursive: true });
   console.log("PASS: publication cannot replace a destination that appeared mid-install");
 
-  const success = install();
+  const ready = join(root, "held-stage.txt");
+  let holderExit;
+  if (windows) {
+    const holder = join(root, "hold-stage.ps1");
+    await writeFile(holder, [
+      "param([string]$RootPath,[string]$ReadyPath)",
+      "$ErrorActionPreference='Stop'",
+      "$stream=$null",
+      "$deadline=(Get-Date).AddSeconds(10)",
+      "while (-not $stream -and (Get-Date) -lt $deadline) {",
+      "  $stage=Get-ChildItem -LiteralPath $RootPath -Directory -Filter '.alink-install-*' | Select-Object -First 1",
+      "  if ($stage) {",
+      "    try { $stream=[IO.File]::Open((Join-Path $stage.FullName 'runtime\\node.exe'),'Open','Read','ReadWrite') }",
+      "    catch [IO.IOException] {}",
+      "  }",
+      "  if (-not $stream) { Start-Sleep -Milliseconds 30 }",
+      "}",
+      "if (-not $stream) { throw 'Installer staging executable did not appear' }",
+      "try { [IO.File]::WriteAllText($ReadyPath,'held without delete sharing'); Start-Sleep -Milliseconds 1200 }",
+      "finally { $stream.Dispose() }",
+    ].join("\r\n"));
+    const process = spawn("powershell.exe", ["-NoProfile","-ExecutionPolicy","Bypass","-File",holder,root,ready],
+      { stdio: "inherit", windowsHide: true });
+    holderExit = once(process, "exit");
+    void holderExit.catch(() => undefined);
+  }
+  const success = install(windows ? { ALINK_TEST_STAGE_READY: ready } : {});
+  if (holderExit) assert.equal((await holderExit)[0], 0);
   assert.equal(success.status, 0, success.output);
+  if (windows) assert.equal(await readFile(ready, "utf8"), "held without delete sharing", success.output);
   const receipt = JSON.parse((await readFile(receiptFile, "utf8")).replace(/^\uFEFF/, ""));
   assert.equal(receipt.destination, dest);
   assert.equal(receipt[mac ? "home" : "dataDirectory"], data);
@@ -120,13 +162,23 @@ try {
     : ps(join(dest, "alink.ps1"), ["owner-token"]);
   assert.equal(owner.status, 0, owner.output);
   assert.match(owner.output, /initialized isolated data/);
+  const restrictedUninstaller = join(root, "uninstall-no-filehash.ps1");
+  if (windows) {
+    await writeFile(restrictedUninstaller, [
+      "param([string]$Uninstaller)",
+      "$ErrorActionPreference='Stop'",
+      "function Get-FileHash { throw 'Get-FileHash is not available in this fixture' }",
+      "& $Uninstaller",
+    ].join("\r\n"));
+  }
   const uninstalled = mac
     ? run(process.execPath, [join(dest, "install-macos.mjs"), "uninstall"], root)
-    : ps(join(dest, "alink-uninstall-windows.ps1"));
+    : ps(restrictedUninstaller, [join(dest, "alink-uninstall-windows.ps1")]);
   assert.equal(uninstalled.status, 0, uninstalled.output);
   assert.equal(await exists(dest), false);
   assert.equal(await readFile(keepData, "utf8"), "initialized isolated data");
-  console.log("PASS: same destination retries successfully; owner command and uninstall preserve data");
+  console.log("PASS: same destination retries successfully; owner command and uninstall preserve data" +
+    (windows ? " despite a short staging lock and unavailable Get-FileHash" : ""));
 } finally {
   await rm(root, { recursive: true, force: true });
 }

@@ -7,13 +7,15 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Alink requires Windows x64 and 64-bit PowerShell.' }
-$Source = [IO.Path]::GetFullPath($PSScriptRoot)
-$Destination = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
-$DataDirectory = [IO.Path]::GetFullPath($DataDirectory).TrimEnd('\')
-if ($Destination -eq $DataDirectory -or $DataDirectory.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase) -or $Destination.StartsWith($DataDirectory+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Installation and data directories must be separate.' }
-if ($Destination -eq $Source -or $Destination.StartsWith($Source+'\',[StringComparison]::OrdinalIgnoreCase) -or $Source.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Use a new installation directory separate from the extracted package.' }
+. (Join-Path $PSScriptRoot 'alink-windows-path.ps1')
+$packageNode = Join-Path $PSScriptRoot 'runtime\node.exe'
+if (-not (Test-Path -LiteralPath $packageNode -PathType Leaf)) { throw 'Offline runtime missing.' }
+$Source = Get-AlinkPhysicalPath $packageNode $PSScriptRoot
+$Destination = Get-AlinkPhysicalPath $packageNode ([IO.Path]::GetFullPath($Destination))
+$DataDirectory = Get-AlinkPhysicalPath $packageNode ([IO.Path]::GetFullPath($DataDirectory))
+if ((Test-AlinkPathContains $Destination $DataDirectory) -or (Test-AlinkPathContains $DataDirectory $Destination)) { throw 'Installation and data directories must be separate.' }
+if ((Test-AlinkPathContains $Source $Destination) -or (Test-AlinkPathContains $Destination $Source)) { throw 'Use a new installation directory separate from the extracted package.' }
 if (Test-Path -LiteralPath $Destination) { throw "Destination already exists: $Destination" }
-if (-not (Test-Path -LiteralPath (Join-Path $Source 'runtime\node.exe'))) { throw 'Offline runtime missing.' }
 $manifest = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\package.json') | ConvertFrom-Json
 $build = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\build-info.json') | ConvertFrom-Json
 if ($manifest.name -cne 'alink-local' -or $manifest.version -isnot [string] -or -not $manifest.version -or
@@ -31,21 +33,58 @@ $sha = [Security.Cryptography.SHA256]::Create()
 try { $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Destination.ToLowerInvariant())))).Replace('-','').Substring(0,12) } finally { $sha.Dispose() }
 $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) "Alink-$id.lnk"
 if ($AutoStart -and (Test-Path -LiteralPath $shortcut)) { throw "Autostart entry already exists: $shortcut" }
+# Windows scanners may briefly open staged files without delete sharing.
+# Retry only the same directory created by this installer, never a foreign path.
+function Get-AlinkStageIdentity([string]$StagePath) {
+  $js = @'
+const s=require('node:fs').lstatSync(process.argv[1],{bigint:true});
+if (!s.isDirectory() || s.isSymbolicLink() || s.ino===0n) process.exit(1);
+console.log(s.dev+':'+s.ino);
+'@
+  $identity = & $packageNode -e $js -- $StagePath
+  if ($LASTEXITCODE -ne 0 -or $identity -notmatch '^\d+:[1-9]\d*$') {
+    throw 'Cannot verify the installer staging directory identity.'
+  }
+  return $identity
+}
+function Test-AlinkTransientFileError($ErrorRecord) {
+  $exception = $ErrorRecord.Exception
+  while ($exception.InnerException) { $exception = $exception.InnerException }
+  return $exception -is [IO.IOException] -and (5,32,33 -contains ($exception.HResult -band 65535))
+}
+function Invoke-AlinkStageFileOperation([scriptblock]$Operation,[switch]$Publishing) {
+  $waits = @(100,200,400,800,1000,1000)
+  for ($attempt=0; ; $attempt++) {
+    if ((Get-AlinkStageIdentity $stage) -ne $stageIdentity) {
+      throw 'The installer staging directory changed; refusing further file operations.'
+    }
+    try { & $Operation; return }
+    catch {
+      if ($attempt -ge $waits.Count -or -not (Test-AlinkTransientFileError $_) -or
+          ($Publishing -and (Test-Path -LiteralPath $Destination))) { throw }
+      Start-Sleep -Milliseconds $waits[$attempt]
+    }
+  }
+}
 $oldHome = $env:ALINK_HOME
 $parent = [IO.Path]::GetDirectoryName($Destination)
 [IO.Directory]::CreateDirectory($parent) | Out-Null
 $stage = Join-Path $parent ('.alink-install-' + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $stage | Out-Null
 $published = $false
+$stageIdentity = $null
 try {
-  foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1')) {
+  $stageIdentity = Get-AlinkStageIdentity $stage
+  foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1','alink-windows-path.ps1','alink-windows-uninstall-guard.mjs')) {
     Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $stage -Recurse
   }
   $node = Join-Path $Destination 'runtime\node.exe'
   $cli = Join-Path $Destination 'app\dist\alink-cli.js'
   $env:ALINK_HOME = $DataDirectory
   $initArgs = if ($Runtime -eq 'go') { @('--runtime','go') } else { @() }
-  & (Join-Path $stage 'runtime\node.exe') (Join-Path $stage 'app\dist\alink-cli.js') init @initArgs
+  # Execute the same bundled Node from the extracted directory,
+  # not the copy that Windows must be able to move and clean.
+  & $packageNode (Join-Path $stage 'app\dist\alink-cli.js') init @initArgs
   if ($LASTEXITCODE -ne 0) { throw 'Alink initialization failed. Inspect the dedicated data directory before retrying.' }
   $receipt = @{ product='Alink'; schema=1; version=$manifest.version; destination=$Destination; dataDirectory=$DataDirectory; startupShortcut= $(if ($AutoStart) {$shortcut} else {$null}) }
   if ($Runtime -eq 'go') { $receipt.runtime = 'go' }
@@ -68,7 +107,7 @@ shell.Run $quotedServe, 0, False
     $link.Save()
   }
   # Same-parent directory move publishes atomically and refuses to replace a destination.
-  [IO.Directory]::Move($stage, $Destination)
+  Invoke-AlinkStageFileOperation { [IO.Directory]::Move($stage, $Destination) } -Publishing
   $published = $true
   if ($AutoStart) {
     # Registration is post-install; trouble here must not invalidate the installed app.
@@ -85,7 +124,11 @@ shell.Run $quotedServe, 0, False
   Write-Output 'Use alink.ps1 owner-token to obtain the local administrator token.'
 } finally {
   $env:ALINK_HOME = $oldHome
-  if (-not $published -and (Test-Path -LiteralPath $stage)) {
-    Remove-Item -LiteralPath $stage -Recurse -Force
+  if (-not $published -and $stageIdentity) {
+    try {
+      if (Test-Path -LiteralPath $stage) {
+        Invoke-AlinkStageFileOperation { Remove-Item -LiteralPath $stage -Recurse -Force }
+      }
+    } catch { Write-Warning "Installer staging cleanup failed at $($stage): $_" }
   }
 }

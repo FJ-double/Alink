@@ -3,8 +3,9 @@ import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
 import { testPackagedRecovery } from "./test-alink-packaged-recovery.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, rm, access, realpath } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, access, realpath, symlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { once } from "node:events";
@@ -12,7 +13,9 @@ import { setTimeout as delay } from "node:timers/promises";
 const zip=resolve(import.meta.dirname,"../releases/alink-windows-x64-offline.zip");
 // Derive all fixture paths from the same canonical root as the real installed launcher.
 const root=await realpath(await mkdtemp(join(tmpdir(),"alink-offline-test-")));
-const dest=join(root,"installed"), home=join(root,"data"), fixture=join(root,"taskquay"), allowed=join(root,"allowed");
+const physical=join(root,"physical"), alias=join(root,"junction");
+const dest=join(physical,"installed"), home=join(physical,"data"), fixture=join(root,"taskquay"), allowed=join(root,"allowed");
+const aliasDestination=join(alias,"installed"), aliasHome=join(alias,"data");
 const env={...process.env,DEVSPACE_CONFIG_DIR:fixture,DEVSPACE_OAUTH_OWNER_TOKEN:"unrelated-test-secret"};
 const ps=(file,args=[])=>spawnSync("powershell.exe",["-NoProfile","-ExecutionPolicy","Bypass","-File",file,...args],{env,cwd:root,encoding:"utf8",windowsHide:true,timeout:120000});
 const checked=r=>{assert.equal(r.status,0,r.error?.message??r.stdout+"\n"+r.stderr);return r.stdout};
@@ -20,7 +23,7 @@ const exists=path=>access(path).then(()=>true,()=>false);
 const reserve=async()=>{const s=createServer().listen(0,"127.0.0.1");await once(s,"listening");return s};
 let child, receipt;
 try {
-  await mkdir(fixture);await mkdir(allowed);
+  await mkdir(fixture);await mkdir(allowed);await mkdir(physical);await symlink(physical,alias,"junction");
   await writeFile(join(fixture,"config.jsonc"),"UNCHANGED_TASKQUAY_FIXTURE");
   const sidecar=JSON.parse(await readFile(zip+".json","utf8"));
   const hash=createHash("sha256");let bytes=0;
@@ -36,20 +39,22 @@ try {
   assert.equal(build.platform,"win32");assert.equal(build.arch,"x64");
   testPackagedRecovery(source);
   const installer=join(source,"alink-install-windows.ps1"), uninstaller=join(dest,"alink-uninstall-windows.ps1");
-  checked(ps(installer,["-Destination",dest,"-DataDirectory",home,"-AutoStart"]));
+  checked(ps(installer,["-Destination",aliasDestination,"-DataDirectory",aliasHome,"-AutoStart"]));
   receipt=JSON.parse((await readFile(join(dest,"alink-install.json"),"utf8")).replace(/^\uFEFF/,""));
   assert.equal(receipt.product,"Alink");
   const manifest=JSON.parse(await readFile(join(dest,"app","package.json"),"utf8"));
   assert.equal(receipt.version,manifest.version);
   // RUNNER_TEMP can use the 8.3 alias while PowerShell records the long path.
-  assert.equal(await realpath(receipt.dataDirectory),await realpath(home));
+  assert.equal(receipt.destination,await realpath(dest));
+  assert.equal(receipt.dataDirectory,await realpath(home));
   assert.ok(await exists(receipt.startupShortcut));
-  assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
+  assert.notEqual(ps(installer,["-Destination",aliasDestination,"-DataDirectory",aliasHome]).status,0);
+  assert.notEqual(ps(installer,["-Destination",join(alias,"must-not-install"),"-DataDirectory",join(physical,"must-not-install","inside")]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
   const childEnv={...env,ALINK_HOME:receipt.dataDirectory};
   assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
   assert.equal(execFileSync(node,[cli,"version"],{encoding:"utf8",env:childEnv}).trim(),manifest.version);
-  const owner=checked(ps(join(dest,"alink.ps1"),["owner-token"])).trim();
+  const owner=checked(ps(join(aliasDestination,"alink.ps1"),["owner-token"])).trim();
   assert.ok(owner.length>=32);
   const [a,b]=await Promise.all([reserve(),reserve()]);
   const mcpPort=a.address().port,adminPort=b.address().port;
@@ -62,6 +67,33 @@ try {
   config.server.port=mcpPort;config.ui.liteAdminPort=adminPort;config.logging.level="silent";
   config.workspaces.allowedRoots=[allowed];config.workspaces.liteRootRules=[{path:allowed,read:true,write:true,delete:false,shell:true,agent:false}];
   await writeFile(configPath,JSON.stringify(config));
+  const retained=async()=>{
+    assert.ok(await exists(dest));
+    assert.ok(await exists(receipt.startupShortcut));
+    assert.ok(await exists(join(home,".alink-home")));
+  };
+  // Acquire the actual cross-runtime lease without loading a native addon
+  // from the installed app or extracted fixture (Windows maps it until exit).
+  console.log("ALINK_OFFLINE_INSTALL: junction install and owner CLI verified");
+  await mkdir(join(home,"state"),{recursive:true});
+  const lease=new DatabaseSync(join(home,"state","alink-lifecycle.sqlite"));
+  lease.exec("BEGIN IMMEDIATE");
+  try {
+    const blocked=ps(uninstaller);
+    assert.notEqual(blocked.status,0,blocked.stdout);
+    assert.match(blocked.stdout+blocked.stderr,/Another Alink host or maintenance operation/);
+    await retained();
+  } finally {lease.close();}
+  console.log("ALINK_OFFLINE_INSTALL: external lifecycle lease blocked uninstall");
+  const legacyPort=createServer().listen({host:"127.0.0.1",port:adminPort});
+  await once(legacyPort,"listening");
+  try {
+    const blocked=ps(uninstaller);
+    assert.notEqual(blocked.status,0,blocked.stdout);
+    assert.match(blocked.stdout+blocked.stderr,/Cannot reserve the Alink management port/);
+    await retained();
+  } finally {await new Promise((yes,no)=>legacyPort.close(e=>e?no(e):yes()));}
+  console.log("ALINK_OFFLINE_INSTALL: occupied legacy management port blocked uninstall");
   child=spawn(node,[cli,"serve"],{env:childEnv,cwd:dest,stdio:["ignore","pipe","pipe"],windowsHide:true});
   let output="";
   child.stdout.on("data",x=>output+=x);child.stderr.on("data",x=>output+=x);
@@ -93,6 +125,7 @@ try {
   }
   assert.equal(run.exit_code,0);
   assert.match(commandOutput,/OFFLINE_OK/);
+  console.log("ALINK_OFFLINE_INSTALL: active command finished; verifying idle uninstall");
   checked(ps(uninstaller));
   for(let i=0;child.exitCode===null&&i<20;i++) await delay(100);
   assert.equal(child.exitCode,0,"Installed host must exit gracefully before uninstall completes");
@@ -103,7 +136,7 @@ try {
   assert.equal(await exists(configPath),true);
   await assert.rejects(fetchSafe(mcpBase+"/healthz"));
   await assert.rejects(fetchSafe(adminBase+"/"));
-  console.log("ALINK_OFFLINE_INSTALL_OK: ZIP extraction, bundled Node/native dependencies, install, unique logon shortcut, duplicate-install refusal, real MCP command, busy-uninstall refusal, safe idle uninstall, data retained");
+  console.log("ALINK_OFFLINE_INSTALL_OK: ZIP extraction, bundled Node/native dependencies, install, unique logon shortcut, duplicate-install refusal, real MCP command, busy/leased/legacy-port uninstall refused, junction-safe install, idle uninstall, data retained");
 } finally {
   if(child&&child.exitCode===null){child.kill();await Promise.race([once(child,"exit"),delay(3000)]);}
   if(receipt?.startupShortcut&&await exists(receipt.startupShortcut))await rm(receipt.startupShortcut,{force:true});

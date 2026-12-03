@@ -89,6 +89,16 @@ async function installedPath(path: string): Promise<string> {
   return join(await realpath(dirname(clean)), basename(clean));
 }
 
+// Older Windows installers recorded the user's lexical path, including parent
+// junctions. Accept that receipt only if it still names this same directory.
+async function sameRecordedInstallationPath(recorded: string, expected: string): Promise<boolean> {
+  if (!isAbsolute(recorded)) return false;
+  if (samePath(recorded, expected)) return true;
+  if (process.platform !== "win32") return false;
+  const actual = await realpath(recorded).catch(() => undefined);
+  return actual !== undefined && samePath(actual, expected);
+}
+
 async function readAlinkPackage(directory: string) {
   if (!(await inspect(directory))?.isDirectory()) throw new Error("Alink installation must be a real directory.");
   const app = process.platform === "win32" ? join(directory, "app") : directory;
@@ -128,8 +138,8 @@ async function readInstallation(directory: string, destination: string, dataHome
   const home = windows ? receipt.dataDirectory : receipt.home;
   // The first public installers did not include the version in the receipt.
   const legacyWithoutVersion = receipt.version === undefined && version === "0.1.0-dev.1";
-  if (!isAbsolute(receipt.destination) || !samePath(receipt.destination, destination) ||
-    !home || !isAbsolute(home) || !samePath(home, dataHome) || (!legacyWithoutVersion && receipt.version !== version) ||
+  if (!await sameRecordedInstallationPath(receipt.destination, destination) ||
+    !home || !await sameRecordedInstallationPath(home, dataHome) || (!legacyWithoutVersion && receipt.version !== version) ||
     (windows ? receipt.startupShortcut === undefined || (receipt.startupShortcut !== null && !isAbsolute(receipt.startupShortcut))
       : !receipt.label || !receipt.node || !isAbsolute(receipt.node) || !receipt.path)) {
     throw new Error("Alink installation receipt, version or platform does not match the target.");
@@ -341,7 +351,10 @@ async function reconcileUpdateDatabase(stateDir: string, record: z.infer<typeof 
 }
 
 async function restorePrevious(stateDir: string, destination: string, record: ActivationJournal, db: Database.Database | undefined): Promise<void> {
-  if (!samePath(record.destination, destination)) throw new Error("Pending Alink installation targets another directory.");
+  const recorded = process.platform === "win32"
+    ? await installedPath(record.destination).catch(() => undefined)
+    : record.destination;
+  if (!recorded || !samePath(recorded, destination)) throw new Error("Pending Alink installation targets another directory.");
   const { directory, candidate, previous } = locations(destination, record.workspace);
   if (!(await inspect(directory))?.isDirectory()) throw new Error("Pending Alink installation workspace is missing.");
   await assertExternalInstallationRuntime(destination, candidate, previous);

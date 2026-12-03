@@ -499,7 +499,7 @@ test("Document workers return edited PDF and DOCX bytes and exact source backups
   assert.equal((await PDFDocument.load(await readFile(pdfPath))).getPageCount(), 2);
 
   const zip = new PizZip();
-  const wordXml = '<w:document><w:t xml:space="preserve"> before🙂 &amp; </w:t><w:t>split</w:t><w:t>run</w:t></w:document>';
+  const wordXml = '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:t xml:space="preserve"> before🙂 &amp; </w:t><w:t>split</w:t><w:t>run</w:t></w:document>';
   zip.file("word/document.xml", wordXml);
   const docxPath = join(root, "fixture.docx"), docxBytes = zip.generate({ type: "nodebuffer" });
   await writeFile(docxPath, docxBytes);
@@ -513,6 +513,78 @@ test("Document workers return edited PDF and DOCX bytes and exact source backups
   assert.equal(new PizZip(await readFile(docxPath)).file("word/document.xml")?.asText(),
     wordXml.replace("before🙂", "after🙂"));
   assert.equal(await inspectDocx(), " after🙂 & splitrun");
+});
+
+test("DOCX edits reject illegal XML and preserve exact bytes of untouched parts", async t => {
+  const root = await mkdtemp(join(tmpdir(), "alink-docx-integrity-"));
+  const executor = new NativeDocumentExecutor();
+  t.after(async () => { await executor.close(); await rm(root, { recursive: true, force: true, maxRetries: 5 }); });
+  const { default: PizZip } = await import("pizzip");
+  const doc = "word/document.xml", header = "word/header1.xml";
+  const ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const decl = '<?xml version="1.0" encoding="UTF-8"?>';
+  const word = decl + `<w:document xmlns:w="${ns}"><w:body><w:p><w:r><w:t xml:space="preserve">Before &amp; marker 🙂 �</w:t></w:r></w:p></w:body></w:document>`;
+  const headerXml = decl + `<w:hdr xmlns:w="${ns}"><w:p><w:r><w:t>Header note</w:t></w:r></w:p></w:hdr>`;
+  const badBytes = (text: string, mark: string) => {
+    const bytes = Buffer.from(text, "utf8");
+    const index = bytes.indexOf(mark);
+    assert.ok(index >= 0);
+    bytes[index] = 0xc3;
+    return bytes;
+  };
+  const make = (body: Buffer | string, headerContent?: Buffer): Buffer => {
+    const zip = new PizZip();
+    zip.file(doc, body);
+    if (headerContent) zip.file(header, headerContent);
+    return zip.generate({ type: "nodebuffer" });
+  };
+  const bad = [
+    { bytes: make(word), replacement: "Page" + String.fromCharCode(12) + "Two", error: /not permitted in XML 1.0/ },
+    { bytes: make(word), replacement: "Lone" + String.fromCharCode(0xd800), error: /not permitted in XML 1.0/ },
+    { bytes: make(badBytes(word, "Before")), replacement: "after", error: /Invalid DOCX XML encoding in word\/document\.xml/ },
+    { bytes: make(word.replace("</w:p>", "")), replacement: "after", error: /Invalid DOCX XML in word\/document\.xml/ },
+    { bytes: make(word, Buffer.from(headerXml.replace("Header note", "Header marker &#x110000;"))),
+      replacement: "after", error: /Invalid DOCX XML in word\/header1\.xml/ },
+    { bytes: make(word, badBytes(headerXml.replace("Header note", "Header marker"), "Header")),
+      replacement: "after", error: /Invalid DOCX XML encoding in word\/header1\.xml/ },
+  ];
+  for (const [i, { bytes, replacement, error }] of bad.entries()) {
+    const path = join(root, "rejected-" + i + ".docx");
+    await writeFile(path, bytes);
+    const names = (await readdir(root)).sort();
+    await assert.rejects(executor.execute(path, { action: "text_replace", path, find: "marker", replacement }), error);
+    assert.deepEqual(await readFile(path), bytes);
+    assert.deepEqual((await readdir(root)).sort(), names, "A rejected edit must not create a backup or temp file");
+  }
+
+  // The malformed header is not selected for replacement. It must not prevent
+  // the valid body edit or be silently transcoded during the save.
+  const untouchedHeader = badBytes(headerXml.replace("Header note", "Header note &#x110000;"), "Header");
+  const valid = [
+    { bytes: Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(word)]), encoding: "utf-8" },
+    { bytes: Buffer.from("\uFEFF" + word.replace("UTF-8", "UTF-16"), "utf16le"), encoding: "utf-16le" },
+    { bytes: Buffer.from("\uFEFF" + word.replace("UTF-8", "UTF-16"), "utf16le").swap16(), encoding: "utf-16be" },
+  ];
+  for (const [i, { bytes, encoding }] of valid.entries()) {
+    const original = make(bytes, untouchedHeader), path = join(root, "valid-" + i + ".docx");
+    await writeFile(path, original);
+    const before = JSON.parse(await executor.execute(path, { action: "inspect", path }));
+    assert.ok(before.text.startsWith("Before & marker 🙂 �"));
+    const replacement = "中文 & <🙂> � $& $$\t\n\r";
+    const receipt = JSON.parse(await executor.execute(path, { action: "text_replace", path, find: "marker", replacement }));
+    assert.equal(receipt.replacements, 1);
+    assert.deepEqual(await readFile(receipt.backup), original);
+    const changed = new PizZip(await readFile(path));
+    const decode = new TextDecoder(encoding, { fatal: true, ignoreBOM: true });
+    const expected = "中文 &amp; &lt;🙂&gt; � $&amp; $$\t\n&#13;";
+    assert.equal(decode.decode(changed.file(doc)!.asNodeBuffer()), decode.decode(bytes).replace("marker", () => expected));
+    assert.deepEqual(changed.file(header)!.asNodeBuffer(), untouchedHeader);
+    const inspection = JSON.parse(await executor.execute(path, { action: "inspect", path }));
+    assert.ok(inspection.text.startsWith(`Before & ${replacement} 🙂 �`));
+    assert.ok(inspection.text.includes("&#x110000;"));
+    const search = JSON.parse(await executor.execute(path, { action: "search", path, find: replacement }));
+    assert.deepEqual(search.parts, [doc]);
+  }
 });
 
 test("Document replacement preserves external same-size edits, truncation, and growth", async t => {
