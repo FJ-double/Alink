@@ -1,4 +1,4 @@
-// N33 disposable Windows x64 process-ownership fixture. Not a production adapter.
+// N33/N34 disposable Windows x64 process-ownership fixture. Not a production adapter.
 using System;
 using System.ComponentModel;
 using System.Collections.Generic;
@@ -64,6 +64,11 @@ internal static class OwnedJobFixture
     private static extern IntPtr GetCurrentProcess();
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern IntPtr OpenProcess(uint desired, bool inherit, uint pid);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern bool DuplicateHandle(IntPtr fromProcess, IntPtr fromHandle,
+        IntPtr toProcess, out IntPtr toHandle, uint access, bool inherit, uint options);
+    [DllImport("kernel32.dll", SetLastError=true)]
+    private static extern uint GetProcessId(IntPtr process);
     [DllImport("kernel32.dll", SetLastError=true)]
     private static extern bool GetProcessTimes(IntPtr process, out FileTime created, out FileTime exited,
         out FileTime kernel, out FileTime user);
@@ -138,10 +143,10 @@ internal static class OwnedJobFixture
         private readonly string dir, nonce;
         private bool stopAccepted;
 
-        internal Owned(string dir)
+        internal Owned(string dir, bool pauseBeforeResume = false, bool crashWitnessRun = false)
         {
             this.dir=dir;
-            nonce=Guid.NewGuid().ToString("N");
+            nonce=(crashWitnessRun?"n34-":"")+Guid.NewGuid().ToString("N");
             job=CreateJobObjectW(IntPtr.Zero, null); // Unnamed; no inheritable handle, never reopened.
             Need(job!=IntPtr.Zero,"CreateJobObjectW");
             try
@@ -175,7 +180,7 @@ internal static class OwnedJobFixture
                 }
                 Check(Member(root.Process,job),"owned root not in expected Job before resume");
                 Check(Active()==1,"unverified owned root accounting before resume");
-                Need(ResumeThread(root.Thread)!=0xffffffff,"resume pre-contained child");
+                if(!pauseBeforeResume)Need(ResumeThread(root.Thread)!=0xffffffff,"resume pre-contained child");
             }
             catch
             {
@@ -195,8 +200,6 @@ internal static class OwnedJobFixture
         internal IntPtr Grand { get { return grand; } }
         internal bool Contains(IntPtr process) { return Member(process,job); }
 
-        [DllImport("kernel32.dll", SetLastError=true)]
-        private static extern uint GetProcessId(IntPtr process);
         [DllImport("kernel32.dll", SetLastError=true, ExactSpelling=true, CharSet=CharSet.Unicode)]
         private static extern bool QueryFullProcessImageNameW(IntPtr process, uint flags, StringBuilder name, ref uint size);
 
@@ -240,6 +243,51 @@ internal static class OwnedJobFixture
                     "Unexpected local Job companion: "+image);
             }
             return String.Join(",",result);
+        }
+
+        // A Job handle is never shared. Export only the already validated member handles, which
+        // the exact launcher may duplicate with restricted query/wait access before forcing a crash.
+        internal void PublishCrashWitnesses(bool paused)
+        {
+            var ids=LiveMemberIds();uint r=GetProcessId(Root),g=paused?0:GetProcessId(Grand);
+            Check(!Contains(GetCurrentProcess())&&ids.Contains(r)&&
+                (paused?ids.Length==1:ids.Contains(g))&&Active()==ids.Length,
+                "private Job members not stable at handoff");
+            var borrowed=new List<IntPtr>();
+            var records=new List<string>();
+            try
+            {
+                foreach(uint id in ids)
+                {
+                    IntPtr p;
+                    string role;
+                    if(id==r){p=Root;role="root";}
+                    else if(id==g){p=Grand;role="grandchild";}
+                    else
+                    {
+                        p=OpenProcess(SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,false,id);
+                        Need(p!=IntPtr.Zero,"open enumerated private Job member for wait only");
+                        borrowed.Add(p);
+                        Check(Contains(p),"enumerated companion no longer in the exact private Job");
+                        uint size=512;
+                        var image=new StringBuilder((int)size);
+                        Need(QueryFullProcessImageNameW(p,0,image,ref size),"classify exact private Job companion");
+                        role=Path.GetFileName(image.ToString()).ToLowerInvariant();
+                        Check(role=="conhost.exe","unexpected private Job companion");
+                    }
+                    Check(GetProcessId(p)==id&&Contains(p)&&!Exited(p),"member identity not valid at handoff");
+                    records.Add(role+":"+p.ToInt64()+":"+id+":"+Created(p));
+                }
+                Check(new HashSet<uint>(ids).SetEquals(LiveMemberIds())&&Active()==ids.Length,
+                    "private Job changed while recording members");
+                // Deliberately distinguish containment before resume from started/ready.
+                Console.WriteLine((paused?"BOUND":"READY")+"|"+String.Join("|",records));
+                Console.Out.Flush();
+                // Keep the known disposable supervisor bounded if the test launcher disappears.
+                Thread.Sleep(25000);
+                throw new TimeoutException("crash was not invoked before the fixture supervisor deadline");
+            }
+            finally { foreach(var h in borrowed)CloseHandle(h); }
         }
 
         internal int Active()
@@ -326,7 +374,7 @@ internal static class OwnedJobFixture
             var pending=Path.Combine(dir,"grand."+nonce+".pending");
             File.WriteAllText(pending,pi.Pid.ToString()+":"+Created(pi.Process).ToString());
             File.Move(pending,Path.Combine(dir,"grand."+nonce+".txt"));
-            for(int i=0;i<400;i++)
+            for(int i=0;i<(nonce.StartsWith("n34-",StringComparison.Ordinal)?1200:400);i++)
             {
                 if(File.Exists(Path.Combine(dir,"root-exit."+nonce)))return 17;
                 Thread.Sleep(25);
@@ -336,16 +384,170 @@ internal static class OwnedJobFixture
         finally { CloseHandle(pi.Thread);CloseHandle(pi.Process); }
     }
 
+    private sealed class WaitWitness : IDisposable
+    {
+        internal IntPtr Handle;
+        internal string Role;
+        internal uint Pid;
+        internal ulong Birth;
+        internal string Identity { get { return Role+":"+Pid+"@"+Birth; } }
+        public void Dispose() { if(Handle!=IntPtr.Zero){CloseHandle(Handle);Handle=IntPtr.Zero;} }
+    }
+
+    private sealed class CrashSupervisor : IDisposable
+    {
+        private const uint TestCrashExit=91;
+        private Process supervisor;
+        private IntPtr control;
+        private readonly List<WaitWitness> observed=new List<WaitWitness>();
+
+        internal CrashSupervisor(string dir,bool paused)
+        {
+            try
+            {
+                Check(!Directory.Exists(dir),"use a fresh disposable fixture folder");
+                Directory.CreateDirectory(dir);
+                var si=new ProcessStartInfo(Exe,"--fixture-supervisor "+Quote(dir)+" "+(paused?"bound":"running"));
+                si.UseShellExecute=false;si.RedirectStandardOutput=true;si.CreateNoWindow=true;si.WorkingDirectory=dir;
+                string sys=Environment.GetEnvironmentVariable("SystemRoot");
+                Check(!String.IsNullOrEmpty(sys),"Windows system root not available");
+                si.EnvironmentVariables.Clear();
+                si.EnvironmentVariables["PATH"]=Path.Combine(sys,"System32");
+                si.EnvironmentVariables["SystemRoot"]=sys;si.EnvironmentVariables["WINDIR"]=sys;
+                si.EnvironmentVariables["TEMP"]=dir;si.EnvironmentVariables["TMP"]=dir;
+                supervisor=Process.Start(si);
+                Check(supervisor!=null,"no handle for exact owned supervisor");
+                control=supervisor.Handle; // Kept from our own Process.Start, never reopened by PID.
+                Check(GetProcessId(control)==(uint)supervisor.Id&&!Exited(control),"supervisor identity not live");
+                var line=supervisor.StandardOutput.ReadLineAsync();
+                Check(line.Wait(10000)&&line.Result!=null,"own supervisor did not publish proof within deadline");
+                var records=line.Result.Split('|');
+                Check(records.Length>=2&&records[0]==(paused?"BOUND":"READY"),"wrong startup proof state");
+                foreach(var record in records.Skip(1))
+                {
+                    var f=record.Split(':');
+                    Check(f.Length==4,"unexpected supervisor member record");
+                    var witness=new WaitWitness {Role=f[0],Pid=UInt32.Parse(f[2]),Birth=UInt64.Parse(f[3])};
+                    Need(DuplicateHandle(control,new IntPtr(Int64.Parse(f[1])),GetCurrentProcess(),out witness.Handle,
+                        SYNCHRONIZE|PROCESS_QUERY_LIMITED_INFORMATION,false,0),"duplicate only a member's query/wait handle");
+                    observed.Add(witness);
+                    Check(GetProcessId(witness.Handle)==witness.Pid&&Created(witness.Handle)==witness.Birth&&
+                        !Exited(witness.Handle),"duplicated member wait handle disagrees with its live proof");
+                }
+                Check(observed.Count(x=>x.Role=="root")==1&&
+                    observed.Count(x=>x.Role=="grandchild")== (paused?0:1)&&
+                    observed.Select(x=>x.Pid).Distinct().Count()==observed.Count&&
+                    observed.All(x=>x.Role=="root"||x.Role=="grandchild"||x.Role=="conhost.exe")&&
+                    (!paused||observed.Count==1)&&!observed.Any(x=>x.Pid==GetProcessId(control)),
+                    "supervisor witness set not suitable for crash proof");
+                Console.WriteLine("Startup="+records[0]+"; Supervisor="+GetProcessId(control)+"@"+Created(control)+
+                    "; OwnedMembers="+String.Join(",",observed.Select(x=>x.Identity)));
+            }
+            catch { Dispose();throw; }
+        }
+
+        internal bool Disjoint(CrashSupervisor other)
+        {
+            return control!=other.control&&!observed.Select(x=>x.Pid).Intersect(other.observed.Select(x=>x.Pid)).Any()&&
+                !observed.Any(x=>x.Pid==GetProcessId(other.control))&&!other.observed.Any(x=>x.Pid==GetProcessId(control));
+        }
+
+        internal void CheckAlive()
+        {
+            Check(!Exited(control)&&observed.All(x=>!Exited(x.Handle)),"supervisor or an observed peer exited");
+        }
+
+        internal void CrashAndConfirm(string label)
+        {
+            CheckAlive();
+            var elapsed=Stopwatch.StartNew();
+            // Crash only the exact disposable supervisor. No explicit Stop(), TerminateJobObject,
+            // signal to a member, or Job handle in this launcher. The OS must perform last-close cleanup.
+            Need(TerminateProcess(control,TestCrashExit),"terminate exact owned disposable supervisor");
+            Check(Exited(control,5000)&&ExitCode(control)==TestCrashExit,"forced supervisor termination not proven");
+            foreach(var witness in observed)
+            {
+                var remaining=5000-elapsed.ElapsedMilliseconds;
+                Check(remaining>=0&&Exited(witness.Handle,(uint)remaining),"owned wait handle not signaled: "+witness.Identity);
+                uint code=ExitCode(witness.Handle);
+                Check(code!=29&&code!=31,"fixture reached natural timeout instead of crash cleanup: "+witness.Identity);
+            }
+            Console.WriteLine(label+"; SupervisorExit="+ExitCode(control)+"; ClosedAfterMs="+elapsed.ElapsedMilliseconds+
+                "; ObservedExits="+String.Join(",",observed.Select(x=>x.Identity+"="+ExitCode(x.Handle))));
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if(control!=IntPtr.Zero&&!Exited(control))
+                {
+                    if(!TerminateProcess(control,TestCrashExit))
+                        Check(Exited(control),"could not close the exact fixture supervisor");
+                    Check(Exited(control,5000),"fixture supervisor still running on dispose");
+                }
+                foreach(var witness in observed)
+                    Check(Exited(witness.Handle,5000),"unconfirmed fixture cleanup: "+witness.Identity);
+            }
+            finally
+            {
+                foreach(var witness in observed)witness.Dispose();
+                if(supervisor!=null)supervisor.Dispose();
+            }
+        }
+    }
+
+    private static int Supervisor(string dir,string state)
+    {
+        bool paused=state=="bound";
+        string basename=Path.GetFileName(dir);
+        Check((paused&&basename=="crash-startup"||state=="running"&&(basename=="crash-a"||basename=="crash-peer"))&&
+            String.Equals(Path.GetDirectoryName(Path.GetFullPath(dir)),Path.GetDirectoryName(Exe),StringComparison.OrdinalIgnoreCase),
+            "supervisor only accepts exact disposable subdirectories beside this fixture");
+        using(var owned=new Owned(dir,paused,true))
+        {
+            if(!paused)owned.WaitForGrand();
+            owned.PublishCrashWitnesses(paused);
+        }
+        return 1;
+    }
+
+    private static int CrashFixture(string dir)
+    {
+        Console.WriteLine("HostInheritedJob="+Member(GetCurrentProcess(),IntPtr.Zero));
+        var startup=Path.Combine(dir,"crash-startup");
+        using(var preResume=new CrashSupervisor(startup,true))
+        {
+            preResume.CrashAndConfirm("BeforeResumeCrash");
+            Check(Directory.GetFiles(startup).Length==0,"suspended fixture ran its child/grandchild code");
+        }
+        using(var peer=new CrashSupervisor(Path.Combine(dir,"crash-peer"),false))
+        using(var target=new CrashSupervisor(Path.Combine(dir,"crash-a"),false))
+        {
+            Check(target.Disjoint(peer),"private Job witness sets overlap");
+            peer.CheckAlive();
+            target.CrashAndConfirm("RunningTargetCrash");
+            peer.CheckAlive();
+            Console.WriteLine("DisjointPeerUnaffected=true");
+            peer.CrashAndConfirm("PeerCleanup");
+        }
+        return 0;
+    }
+
     private static int Main(string[] args)
     {
         if(args.Length==3&&args[0]=="--fixture-child")return Child(args[1],args[2]);
-        if(args.Length==3&&args[0]=="--fixture-grandchild"){Thread.Sleep(15000);return 31;}
+        if(args.Length==3&&args[0]=="--fixture-grandchild")
+        {Thread.Sleep(args[2].StartsWith("n34-",StringComparison.Ordinal)?35000:15000);return 31;}
         try
         {
-            Check(args.Length==0&&IntPtr.Size==8&&Marshal.SizeOf(typeof(StartupInfo))==104&&
+            Check(IntPtr.Size==8&&Marshal.SizeOf(typeof(StartupInfo))==104&&
                 Marshal.SizeOf(typeof(StartupInfoEx))==112&&Marshal.SizeOf(typeof(ProcessInfo))==24,
                 "run the standalone Windows x64 fixture only");
+            if(args.Length==3&&args[0]=="--fixture-supervisor")return Supervisor(args[1],args[2]);
             string dir=Path.GetDirectoryName(Exe);
+            if(args.Length==1&&args[0]=="--crash-test")return CrashFixture(dir);
+            Check(args.Length==0,"run using --crash-test or no arguments");
             string a=Path.Combine(dir,"tree-a"), b=Path.Combine(dir,"tree-b");
             Check(!Directory.Exists(a)&&!Directory.Exists(b),"use a fresh disposable fixture folder");
             Directory.CreateDirectory(a);Directory.CreateDirectory(b);

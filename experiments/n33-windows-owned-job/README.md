@@ -1,4 +1,4 @@
-# N33 Windows owned-Job proof (experimental, not wired)
+# N33/N34 Windows owned-Job proof (experimental, not wired)
 
 Audited Alink baseline `8c0a77cb108d90357dcaf429cba3d0c188b419aa`. The production connector declares an injected `startOwned` and the resolution contract for `closed`; this experiment is not imported by the controller or any installer. The older general Windows Job wrapper's post-launch PID assignment is not used to launch this fixture.
 
@@ -26,8 +26,34 @@ if ($LASTEXITCODE -ne 0) { throw 'Fixture proof failed' }
 
 Windows 10 build 19045 AMD64, supervisor already in an enclosing Job. Each of the two private Jobs had one fixture root, one fixture grandchild and two owned console helpers. Root A exited with its explicit normal fixture code first; A still had active count 2 and closure was properly denied. Stopping A then returned active count 0 and grandchild exit code 73 while B's complete four-member identity set remained unchanged. Stopping B returned count 0 and both its root and grandchild exit codes 73.
 
-`owned-job-fixture.cs` SHA-256: `d8966d489c5f5d514ee498a3c69b4d9c5fb894d03a439f2ba878be16e84e577e`.
+The original N33-only `owned-job-fixture.cs` SHA-256 was `d8966d489c5f5d514ee498a3c69b4d9c5fb894d03a439f2ba878be16e84e577e`.
 
-Not proven by this fixture: arbitrary Windows architectures, Job policies that reject nesting, handling an abruptly dead supervisor outside this test, or an actual cloudflared tunnel/process behavior. The optional hash-pinned cloudflared version-only probe is separate from any process-tree evidence. No production integration, release, public hostname, DNS, account access or credentials.
+Not proven by this fixture: arbitrary Windows architectures, Job policies that reject nesting, arbitrary supervisor lifecycles beyond the N34 crash fixture below, or an actual cloudflared tunnel/process behavior. The optional hash-pinned cloudflared version-only probe is separate from any process-tree evidence. No production integration, release, public hostname, DNS, account access or credentials.
 
 Microsoft: [process creation job-list attribute](https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute), [nested Job accounting](https://learn.microsoft.com/windows/win32/procthread/nested-jobs), [Job lifetime and breakaway](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects).
+
+## N34: unexpected supervisor termination
+
+Follow-up baseline: 61872228e87ca99cdd5343b9b39e761b4abb28e1. The new fixture entry point does not call the ordinary stop routine.
+
+1. Force termination of a disposable supervisor after private Job membership is verified, but while its exact fixture root is still suspended. The report is BOUND, never READY. Confirm the root wait handle signals and no child code wrote any marker.
+2. Start two independent supervisors, each with a private Job. A supervisor publishes READY only after the root and synthetic grandchild are running, and after taking a stable snapshot of the private Job's complete member count and identities.
+3. From the directly launched supervisor handle, the observer duplicates only restricted query/synchronize **process** handles, with no inherited handle and no Job handle. Recheck each handle's kernel PID and creation time, and reject overlaps. Force termination of only the exact target supervisor process, then require its deliberate fixture exit code and all target member handles to signal inside one five-second budget.
+4. Verify that the peer supervisor and every previously observed member are still alive. Then terminate only that known peer supervisor and prove its members also closed.
+
+The crash process never explicitly stops the Job. Windows closes the last Job handle during supervisor termination; the still-open individual process handles let the observer wait without keeping the Job open. No member is terminated individually in this case.
+
+Run this from the same fresh disposable lab built above (original smoke and crash mode use different subdirectories):
+
+```powershell
+& $exe --crash-test
+if ($LASTEXITCODE -ne 0) { throw 'Supervisor crash proof failed' }
+# Only after both fixture runs have exited, remove this exact unique disposable lab.
+Remove-Item -LiteralPath $lab -Recurse -Force
+```
+
+**HP Windows 10 19045 AMD64:** Built with the built-in x64 C# compiler, using the exact SHA-256 27aa5d3217536bca199212069c9e3e4134a1c1b5faf1fa019887993d533e7b3f. The fixture inherited an outer Job. On this run the pre-resume root closed in 3 ms; all four running target members (root, grandchild, two console helpers) closed in 5 ms. All four peer members and their supervisor remained alive, then closed during that supervisor's own crash test in 6 ms. The N33 ordinary-stop fixture also passed. The outer native command exited 0 and removed the complete lab. Timing and descendant exit status are observations, not portable guarantees.
+
+This establishes Windows behavior for the observed owned, non-breakaway synthetic tree on that host only. This is not an Alink runtime adapter, doesn't test the termination of Alink's actual parent while the supervisor stays alive, doesn't cover externally brokered Windows processes or Job configurations incompatible with nesting, and doesn't run cloudflared. A future adapter should fail closed on rejected attachment/verification, keep the Job handle single-owner and non-inheritable, and not interpret supervisor exit by itself as confirmed connector cleanup.
+
+See Microsoft's [Job lifetime / inheritance](https://learn.microsoft.com/en-us/windows/win32/procthread/job-objects) and [restricted handle duplication](https://learn.microsoft.com/en-us/windows/win32/api/handleapi/nf-handleapi-duplicatehandle) contracts.
