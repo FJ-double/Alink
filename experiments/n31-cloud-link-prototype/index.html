@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+<title>Alink · 连接云端客户端（隔离演示）</title><link rel="stylesheet" href="styles.css">
+</head><body>
+<header><div class="brand">Alink <span>连接管理</span></div><div class="badge">N31 · 隔离演示</div></header>
+<main>
+  <section class="intro" aria-labelledby="title">
+    <div class="eyebrow">外部 MCP 接入</div><h1 id="title">连接云端客户端</h1>
+    <p>让云端客户端只访问你明确批准的本机文件夹。云端发起请求后，在 Alink 本机界面核对配对码并选择权限，不需要把 Owner Token 填到云端。</p>
+    <p class="notice">这是离线原型。地址不可用，只操作合成目录和模拟客户端。没有配置公网，也未接入 ChatGPT 或 Gemini。</p>
+  </section>
+  <div class="columns">
+    <section aria-labelledby="endpoint-title">
+      <div class="eyebrow">步骤 01</div><h2 id="endpoint-title">准备公开入口</h2>
+      <p>入口必须通过设备连接与端点验证两个检查。只启动连接器不代表公网可用。</p>
+      <dl><div><dt>连接器</dt><dd id="connector-status">未启动</dd></div><div><dt>端点</dt><dd id="endpoint-status">未配置</dd></div></dl>
+      <label for="endpoint-url">演示 MCP 地址</label><div class="row"><input id="endpoint-url" readonly placeholder="完成两项检查后显示"><button id="copy-url" disabled>复制演示地址</button></div>
+      <div class="row controls"><button id="allocate">模拟分配地址</button><button id="connector" disabled>模拟启动连接器</button><button id="probe" disabled>模拟端点检查通过</button><button id="offline" disabled>模拟连接器离线</button></div>
+    </section>
+    <section aria-labelledby="remote-title">
+      <div class="eyebrow">步骤 02 · 模拟远端</div><h2 id="remote-title">发起配对请求</h2>
+      <p>真实流程中，应在支持的云端 MCP 客户端发起。此卡片只演示请求方所见；客户端兼容性须分别验证。</p>
+      <button id="request" disabled>模拟客户端请求</button>
+      <div id="remote-detail" hidden><label for="remote-code">远端显示的短期配对码</label><output id="remote-code"></output><p>回到本机授权卡核对。配对码 2 分钟有效，只能用一次。</p></div>
+    </section>
+  </div>
+  <section aria-labelledby="approval-title">
+    <div class="eyebrow">步骤 03 · 仅在本机确认</div><h2 id="approval-title">批准访问范围</h2>
+    <div id="waiting">没有待确认的请求。</div>
+    <div id="request-panel" hidden>
+      <div class="row owner"><div><strong id="client-name"></strong><p id="requested"></p></div><div><label for="verification">输入远端显示的配对码</label><input id="verification" autocomplete="off" inputmode="text" spellcheck="false" maxlength="8"></div></div>
+      <p>每个文件夹独立选权限。默认不开放任何目录、写入、删除、终端或 Agent。</p>
+      <div id="scopes" class="scope-grid"></div>
+      <div class="row controls"><button class="primary" id="approve">批准选中的权限</button><button id="deny">拒绝请求</button></div>
+    </div>
+  </section>
+  <section aria-labelledby="grant-title"><div class="eyebrow">连接权限</div><h2 id="grant-title">管理已批准的范围</h2><p>批准权限不等于客户端已连接。这里只能模拟调用和撤销，不能访问真实数据。</p><div id="grants"></div></section>
+  <p class="foot">本机自检是独立的诊断流程，不能证明公网云端客户端可用。</p><p id="feedback" role="status" aria-live="polite"></p>
+</main><script type="module" src="app.mjs"></script></body></html>
