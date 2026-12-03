@@ -34,7 +34,7 @@ require("koffi");
 await mkdir(join(bundle,"runtime"));
 await cp(process.execPath,join(bundle,"runtime","node.exe"));
 await cp(join(root,"scripts","node-licenses","node-v"+process.versions.node+"-LICENSE"),join(bundle,"runtime","LICENSE"));
-for(const name of ["alink-install-windows.ps1","alink-uninstall-windows.ps1"]) await cp(join(root,"scripts",name),join(bundle,name));
+for(const name of ["alink-install-windows.ps1","alink-uninstall-windows.ps1","alink-windows-path.ps1","alink-windows-uninstall-guard.mjs"]) await cp(join(root,"scripts",name),join(bundle,name));
 await cp(join(root,"scripts","alink-installed-cli.ps1"),join(bundle,"alink.ps1"));
 await cp(join(root,"docs","ALINK-WINDOWS.md"),join(bundle,"INSTALL.md"));
 const zip=join(output,"alink-windows-x64-offline.zip");
