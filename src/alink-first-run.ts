@@ -1,6 +1,6 @@
 import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, parse, resolve } from "node:path";
+import { isAbsolute, join, posix, resolve, win32 } from "node:path";
 import type { ServerConfig } from "./config.js";
 import type { DevspaceConfig } from "./config-schema.js";
 import { canonicalPathIdentity, isPathInsideRoot } from "./roots.js";
@@ -22,6 +22,44 @@ export function firstRunAvailable(config: ServerConfig, stored: DevspaceConfig):
 }
 
 export class SetupDirectoryError extends Error {}
+
+export function isRestrictedSetupDirectory(directory: string, platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env, physical: (path: string) => string = realpathSync): boolean {
+  const pathApi = platform === "win32" ? win32 : posix;
+  const identity = (path: string) => {
+    const normalized = pathApi.resolve(path);
+    return platform === "win32" || platform === "darwin" ? normalized.toLowerCase() : normalized;
+  };
+  const contained = (path: string, base: string) => {
+    const relative = pathApi.relative(base, path);
+    return relative === "" || (!pathApi.isAbsolute(relative) && relative !== ".." && !relative.startsWith(".." + pathApi.sep));
+  };
+  // Compare logical and physical identities where a compatibility alias exists. The lexical
+  // identity still matters if a protected path does not exist or can't be resolved.
+  const aliases = (path: string | undefined): string[] => {
+    if (!path || !pathApi.isAbsolute(path)) return [];
+    const lexical = identity(path);
+    try { return [...new Set([lexical, identity(physical(path))])]; } catch { return [lexical]; }
+  };
+  const target = identity(directory);
+  const windowsRoot = (env.SystemDrive && /^[A-Za-z]:$/.test(env.SystemDrive) ? env.SystemDrive : "C:") + "\\";
+  const system = platform === "win32"
+    ? [env.SystemRoot, env.WINDIR, env.ProgramFiles, env["ProgramFiles(x86)"], env.ProgramData, env.LOCALAPPDATA, env.APPDATA,
+      ...["Windows", "Program Files", "Program Files (x86)", "ProgramData"].map(name => win32.join(windowsRoot, name))]
+    : ["/System", "/Library", "/etc", "/private/etc", "/usr", "/bin", "/sbin", "/dev", "/proc", "/sys", "/boot", "/run",
+      ...(platform === "darwin" ? ["/private/var/root", "/private/var/db", "/private/var/log"] : [])];
+  // Selecting an ancestor would otherwise grant the protected subtree through the read tool.
+  if (target === pathApi.parse(target).root || system.flatMap(aliases)
+    .some(root => contained(target, root) || contained(root, target))) return true;
+  const aggregates = platform === "darwin" ? ["/private", "/private/var", "/private/var/folders", "/tmp", "/private/tmp", "/Users", "/Users/Shared", "/Network"]
+    : platform === "win32" ? ["Users", "Documents and Settings"].map(name => win32.join(windowsRoot, name)) : ["/tmp", "/var/tmp", "/home"];
+  if (aggregates.flatMap(aliases).includes(target)) return true;
+  // Keep dedicated subdirectories on mounted volumes usable without authorizing the
+  // mount aggregator or an entire mounted filesystem.
+  const mounts = platform === "darwin" ? ["/Volumes"] : platform === "win32" ? [] : ["/mnt", "/media"];
+  return mounts.flatMap(aliases).some(root => target === root || pathApi.dirname(target) === root);
+}
+
 function selectedDirectory(path: string, config: ServerConfig): string {
   if (!isAbsolute(path) || (process.platform === "win32" && !/^[A-Za-z]:[\\/]/.test(path))) {
     throw new SetupDirectoryError("Use an absolute path to a dedicated local test folder.");
@@ -36,14 +74,9 @@ function selectedDirectory(path: string, config: ServerConfig): string {
   }
   const configDir = realpathSync(config.configDir);
   const home = realpathSync(homedir());
-  const restricted = process.platform === "win32"
-    ? [process.env.SystemRoot, process.env.ProgramFiles, process.env["ProgramFiles(x86)"],
-      process.env.ProgramData, process.env.LOCALAPPDATA, process.env.APPDATA]
-    : ["/System", "/Library", "/etc", "/private/etc", "/usr", "/bin", "/sbin", "/dev", "/proc", "/sys", "/boot", "/run"];
-  if (directory === parse(directory).root || isPathInsideRoot(home, directory) ||
-    isPathInsideRoot(configDir, directory) || isPathInsideRoot(directory, configDir) ||
-    restricted.some(root => root && isPathInsideRoot(directory, root))) {
-    throw new SetupDirectoryError("Choose a small test folder, not a drive root, home, Alink data or system folder.");
+  if (isPathInsideRoot(home, directory) || isPathInsideRoot(configDir, directory) || isPathInsideRoot(directory, configDir) ||
+    isRestrictedSetupDirectory(directory)) {
+    throw new SetupDirectoryError("Choose a small test folder, not a drive or mount root, home, Alink data or system folder.");
   }
   return directory;
 }
