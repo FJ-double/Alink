@@ -52,7 +52,8 @@ try {
   assert.notEqual(ps(installer,["-Destination",join(alias,"must-not-install"),"-DataDirectory",join(physical,"must-not-install","inside")]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
   const childEnv={...env,ALINK_HOME:receipt.dataDirectory};
-  assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
+  assert.equal(sidecar.node,process.versions.node,"Test must use the same pinned Node release as the built archive");
+  assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v"+sidecar.node);
   assert.equal(execFileSync(node,[cli,"version"],{encoding:"utf8",env:childEnv}).trim(),manifest.version);
   const owner=checked(ps(join(aliasDestination,"alink.ps1"),["owner-token"])).trim();
   assert.ok(owner.length>=32);
@@ -65,6 +66,8 @@ try {
   const {parse}=require("jsonc-parser");
   const config=parse(await readFile(configPath,"utf8"));
   config.server.port=mcpPort;config.ui.liteAdminPort=adminPort;config.logging.level="silent";
+  // This fixture intentionally tests Windows commands; fresh N29 users stay read-only.
+  config.tools.liteAllowedTools=["exec_command","write_stdin"];
   config.workspaces.allowedRoots=[allowed];config.workspaces.liteRootRules=[{path:allowed,read:true,write:true,delete:false,shell:true,agent:false}];
   await writeFile(configPath,JSON.stringify(config));
   const retained=async()=>{
