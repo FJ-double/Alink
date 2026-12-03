@@ -32,6 +32,7 @@ import {
   type LocalAgentDaemonStatus,
   LocalAgentDaemonProtocolError,
 } from "./local-agent-daemon-protocol.js";
+import { activeRootsUnavailable, type LocalAgentActiveRoots } from "./local-agent-active-roots.js";
 import type { Result } from "better-result";
 import type {
   AgentContinueError,
@@ -79,6 +80,7 @@ export interface LocalAgentDaemonOptions {
   stateDir: string;
   manager: LocalAgentDaemonManager;
   configRevision: string;
+  activeRoots?: LocalAgentActiveRoots;
   idleShutdownMs?: number;
   idleCheckIntervalMs?: number;
   requestReadTimeoutMs?: number;
@@ -94,6 +96,7 @@ export class LocalAgentDaemon {
   readonly paths: LocalAgentDaemonPaths;
   private readonly manager: LocalAgentDaemonManager;
   private readonly configRevision: string;
+  private readonly activeRoots?: LocalAgentActiveRoots;
   private readonly lock: LocalAgentDaemonLock;
   private readonly idleShutdownMs: number;
   private readonly idleCheckIntervalMs: number;
@@ -118,6 +121,7 @@ export class LocalAgentDaemon {
     this.paths = options.paths ?? localAgentDaemonPaths(options.stateDir);
     this.manager = options.manager;
     this.configRevision = options.configRevision;
+    this.activeRoots = options.activeRoots;
     this.lock = new LocalAgentDaemonLock(this.paths, options.useKernelLease);
     this.idleShutdownMs = options.idleShutdownMs ?? DEFAULT_DAEMON_IDLE_SHUTDOWN_MS;
     this.idleCheckIntervalMs = options.idleCheckIntervalMs ?? DEFAULT_IDLE_CHECK_INTERVAL_MS;
@@ -326,11 +330,21 @@ export class LocalAgentDaemon {
       });
     }
 
+    if (request.method.startsWith("agent.")) {
+      if (this.activeRoots) return this.activeRoots.withSnapshot(request.rootPolicyRevision, request.method,
+        () => this.dispatchRequest(request, signal));
+      if (request.rootPolicyRevision !== undefined) throw activeRootsUnavailable(request.method);
+    }
+    return this.dispatchRequest(request, signal);
+  }
+
+  private async dispatchRequest(request: LocalAgentDaemonRequest, signal: AbortSignal): Promise<unknown> {
     switch (request.method) {
       case "hello":
         return {
           status: this.status(),
           configMatches: request.configRevision === this.configRevision,
+          ...(this.activeRoots ? { activeRoots: true } : {}),
         };
       case "agent.start":
         return this.runTurnRequest(() => this.manager.start(request.params));

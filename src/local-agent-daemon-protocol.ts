@@ -39,6 +39,8 @@ interface AgentDaemonRequestBase<M extends string, P> {
   requestId: string;
   protocolVersion: number;
   authToken: string;
+  /** Exact hot policy revision observed at the MCP entry point. */
+  rootPolicyRevision?: string;
   method: M;
   params: P;
 }
@@ -57,6 +59,7 @@ export interface LocalAgentDaemonStatus {
 export interface LocalAgentDaemonHello {
   status: LocalAgentDaemonStatus;
   configMatches: boolean;
+  activeRoots?: boolean;
 }
 
 export interface LocalAgentDaemonErrorPayload {
@@ -109,7 +112,12 @@ export function encodeLocalAgentDaemonResponse(response: LocalAgentDaemonRespons
 
 export function decodeLocalAgentDaemonRequest(value: unknown): LocalAgentDaemonRequest {
   const record = asRecord(value);
+  const revision = record?.rootPolicyRevision;
+  if (revision !== undefined && (typeof revision !== "string" || !/^[a-f0-9]{64}$/.test(revision))) {
+    throw new LocalAgentDaemonProtocolError("INVALID_PARAMS", "Invalid Agent directory policy revision.");
+  }
   const header = {
+    ...(revision === undefined ? {} : { rootPolicyRevision: revision }),
     requestId: requiredString(record?.requestId, "requestId"),
     protocolVersion: requiredInteger(record?.protocolVersion, "protocolVersion"),
     authToken: requiredString(record?.authToken, "authToken"),
@@ -303,6 +311,7 @@ export function decodeDaemonHello(value: unknown): LocalAgentDaemonHello {
   return {
     status: decodeDaemonStatus(record?.status),
     configMatches: requiredBoolean(record?.configMatches, "configMatches"),
+    ...(record?.activeRoots === true ? { activeRoots: true } : {}),
   };
 }
 

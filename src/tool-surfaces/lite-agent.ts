@@ -7,6 +7,7 @@ import type { LocalAgentRecord, LocalAgentStatus, LocalAgentWorkspaceScope } fro
 import { WorkLedger } from "../work-ledger.js";
 import { jsonReply, textPage } from "../bounded-reply.js";
 import { liteScope } from "./lite-scope.js";
+import { currentLiteRootPolicy } from "../alink-root-policy.js";
 import type { ToolRegistrationContext } from "./types.js";
 
 type Client = Pick<LocalAgentClient, "start" | "continue" | "get" | "list" | "control" | "cancelQueued" | "wait">;
@@ -33,7 +34,11 @@ function presentAgentStatus(status: LocalAgentStatus): AgentCommandStatus {
 }
 
 export function registerLiteAgentTool({ server, config, processSessions }: ToolRegistrationContext, client?: Client): void {
-  const agents = client ?? createLocalAgentClient(config);
+  const agents = client ?? createLocalAgentClient(config, config.liteRootPolicy ? () => {
+    const current = currentLiteRootPolicy(config);
+    if (!current) throw new Error("The applied directory policy is unavailable.");
+    return current.revision;
+  } : undefined);
   const database = processSessions.executionCoordinator?.sharedDatabaseHandle;
   const usage = (record: LocalAgentRecord) => {
     const ledger = new WorkLedger(config.stateDir, database);

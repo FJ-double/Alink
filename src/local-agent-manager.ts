@@ -91,6 +91,7 @@ export interface LocalAgentManagerOptions {
   loadProfiles: (workspaceRoot: string) => Promise<LocalAgentProfile[]>;
   agentDir?: string;
   allowedRoots?: readonly string[];
+  authorizeWorkspacePath?: (workspaceRoot: string, operation: string) => string;
   logger?: LocalAgentManagerLogger;
   subagents: SubagentsConfig;
   /** Experimental only; disabled in regular production and test instances. */
@@ -151,6 +152,7 @@ export class LocalAgentManager {
   private readonly loadProfiles: (workspaceRoot: string) => Promise<LocalAgentProfile[]>;
   private readonly agentDir?: string;
   private readonly allowedRoots?: readonly string[];
+  private readonly authorizeWorkspacePath?: LocalAgentManagerOptions["authorizeWorkspacePath"];
   private readonly logger?: LocalAgentManagerLogger;
   private readonly subagents: SubagentsConfig;
   private readonly activeTurns = new Map<string, ActiveLocalAgentTurn>();
@@ -178,6 +180,7 @@ export class LocalAgentManager {
     this.loadProfiles = options.loadProfiles;
     this.agentDir = options.agentDir;
     this.allowedRoots = options.allowedRoots;
+    this.authorizeWorkspacePath = options.authorizeWorkspacePath;
     this.logger = options.logger;
     this.subagents = options.subagents;
     if (options.isolatedProviderTurns?.enabled) {
@@ -805,6 +808,17 @@ export class LocalAgentManager {
         if (!claim || !executionId || !workRunId || (this.isolatedProvider && !managedAdmission)) {
           throw new Error("Agent dispatch requires an admitted claim and work execution.");
         }
+        const authorized = this.authorizeWorkspace(running.value.workspaceRoot, "run");
+        if (authorized.isErr()) {
+          this.persistRunError(running.value, turnId, authorized.error, Date.now());
+          if (managedAdmission && this.isolatedProvider) {
+            // Still before the Windows worker or POSIX dispatch proof. Use
+            // the existing atomic never-dispatched release, not a force-kill.
+            this.isolatedProvider.abandonUndispatched(managedAdmission, "directory_policy_denied_before_dispatch");
+            settlement.claim = "released";
+          }
+          return;
+        }
         if (boot) {
           const armed = this.execution.sharedDatabaseHandle.sqlite.prepare(`update alink_posix_agent_claims set turn_id=?
             where claim_id=? and agent_execution_id=? and turn_id is null`)
@@ -812,7 +826,7 @@ export class LocalAgentManager {
           if (armed.changes !== 1) throw new Error("POSIX_AGENT_DISPATCH_IDENTITY_CHANGED");
         }
         providerTurnEntered = true;
-        await this.runTurn(running.value, turnId, prompt, overrides, workspaceId,
+        await this.runTurn(running.value, authorized.value, turnId, prompt, overrides, workspaceId,
           analysisOnly, { claim, executionId, workRunId, settlement, managedExecutionId: managedAdmission?.executionId });
       } catch (error) {
         const existing = this.store.getById(record.id, true);
@@ -888,6 +902,7 @@ export class LocalAgentManager {
 
   private async runTurn(
     record: LocalAgentRecord,
+    workspaceRoot: string,
     turnId: number,
     prompt: string,
     overrides: RunOverrides,
@@ -904,12 +919,6 @@ export class LocalAgentManager {
       providerSessionIdPrefix: record.providerSessionId?.slice(0, 8),
     });
     try {
-      const authorized = this.authorizeWorkspace(record.workspaceRoot, "run");
-      if (authorized.isErr()) {
-        this.persistRunError(record, turnId, authorized.error, startedAt);
-        return;
-      }
-      const workspaceRoot = authorized.value;
       this.ledger.assertAgentUsable(record.id);
       try { verifyHostContext(workspaceRoot, overrides.context); }
       catch (error) {
@@ -1284,6 +1293,15 @@ export class LocalAgentManager {
     workspaceRoot: string,
     operation: string,
   ): BetterResult<string, AgentScopeError> {
+    if (this.authorizeWorkspacePath) {
+      try { return Result.ok(this.authorizeWorkspacePath(workspaceRoot, operation)); }
+      catch (cause) {
+        return Result.err(new AgentScopeError({
+          code: "WORKSPACE_NOT_ALLOWED", operation, retryable: false, cause,
+          message: "Workspace is not authorized by the applied Agent directory policy.",
+        }));
+      }
+    }
     const normalized = resolve(workspaceRoot);
     // Allowed roots bound every caller, including CLI scopes without a workspaceId.
     if (!this.allowedRoots) return Result.ok(normalized);

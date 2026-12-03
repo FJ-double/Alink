@@ -60,6 +60,7 @@ import type {
 } from "./local-agent-manager.js";
 import type { LocalAgentRecord, LocalAgentSummary, LocalAgentWorkspaceScope } from "./local-agent-store.js";
 import { devspaceConfigDir } from "./user-config.js";
+import { activeRootsUnavailable } from "./local-agent-active-roots.js";
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 8_000;
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
@@ -76,6 +77,7 @@ type RequestError<M extends LocalAgentDaemonRequest["method"]> =
 export interface LocalAgentClientOptions {
   stateDir: string;
   configRevision: string;
+  rootPolicyRevision?: () => string;
   configDir?: string;
   startupTimeoutMs?: number;
   requestTimeoutMs?: number;
@@ -87,6 +89,7 @@ export class LocalAgentClient {
   private readonly stateDir: string;
   private readonly paths: LocalAgentDaemonPaths;
   private readonly configRevision: string;
+  private readonly rootPolicyRevision?: () => string;
   private readonly endpoint: string;
   private readonly startupTimeoutMs: number;
   private readonly requestTimeoutMs: number;
@@ -96,6 +99,7 @@ export class LocalAgentClient {
   constructor(options: LocalAgentClientOptions) {
     this.stateDir = options.stateDir;
     this.configRevision = options.configRevision;
+    this.rootPolicyRevision = options.rootPolicyRevision;
     this.paths = localAgentDaemonPaths(options.stateDir);
     this.endpoint = options.endpoint ?? this.paths.endpoint;
     this.startupTimeoutMs = options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS;
@@ -309,6 +313,9 @@ export class LocalAgentClient {
     }
     const decoded = decodeValue(response.value.result, "hello", decodeDaemonHello);
     if (decoded.isErr()) return decoded;
+    if (this.rootPolicyRevision && !decoded.value.activeRoots) {
+      return Result.err(activeRootsUnavailable("hello"));
+    }
     if (!decoded.value.configMatches) {
       if (allowStaleBusyConfig && decoded.value.status.activeTurns > 0) {
         return Result.ok(decoded.value.status);
@@ -407,7 +414,8 @@ export class LocalAgentClient {
       if (probe.isOk() && probe.value.ok && protocolVersion === LOCAL_AGENT_DAEMON_PROTOCOL_VERSION) {
         const hello = decodeValue(probe.value.result, "hello", decodeDaemonHello);
         if (hello.isErr()) return hello;
-        if (hello.value.configMatches && hello.value.status.state === "ready") {
+        if (hello.value.configMatches && hello.value.status.state === "ready" &&
+          (!this.rootPolicyRevision || hello.value.activeRoots)) {
           return Result.ok(hello.value.status);
         }
       }
@@ -428,6 +436,15 @@ export class LocalAgentClient {
     signal?: AbortSignal,
   ): Promise<BetterResult<unknown, RequestError<M>>> {
     signal?.throwIfAborted();
+    let rootPolicyRevision: string | undefined;
+    if (method.startsWith("agent.") && this.rootPolicyRevision) {
+      try {
+        rootPolicyRevision = this.rootPolicyRevision();
+        if (!/^[a-f0-9]{64}$/.test(rootPolicyRevision)) throw new Error("Invalid applied revision.");
+      } catch (cause) {
+        return Result.err(activeRootsUnavailable(method, cause)) as BetterResult<unknown, RequestError<M>>;
+      }
+    }
     const ready = await (isObservationRequest(method)
       ? this.ensureReadyForObservation(signal)
       : this.ensureReady());
@@ -439,6 +456,7 @@ export class LocalAgentClient {
       requestId: randomUUID(),
       protocolVersion: LOCAL_AGENT_DAEMON_PROTOCOL_VERSION,
       authToken: authToken.value,
+      ...(rootPolicyRevision === undefined ? {} : { rootPolicyRevision }),
       method,
       params,
     } as LocalAgentDaemonRequest, timeoutMs ?? undefined, signal);
@@ -538,11 +556,16 @@ function isObservationRequest(
 
 export function createLocalAgentClient(
   config: Pick<ServerConfig, "configDir" | "stateDir" | "subagents">,
+  rootPolicyRevision?: () => string,
 ): LocalAgentClient {
   return new LocalAgentClient({
     configDir: config.configDir,
     stateDir: config.stateDir,
     configRevision: localAgentProviderConfigRevision(config.subagents),
+    rootPolicyRevision,
+    ...(rootPolicyRevision && { spawnDaemon: () => spawnLocalAgentDaemon(config.configDir, {
+      ...process.env, ALINK_RUNTIME: "1", ALINK_HOME: config.configDir, ALINK_ACTIVE_ROOTS: "1",
+    }) }),
   });
 }
 

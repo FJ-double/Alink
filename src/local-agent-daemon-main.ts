@@ -12,10 +12,14 @@ import { LocalAgentManager } from "./local-agent-manager.js";
 import { LocalAgentRuntimePool } from "./local-agent-runtime-pool.js";
 import { LocalAgentStore } from "./local-agent-store.js";
 import { localAgentProviderConfigRevision } from "./local-agent-config.js";
+import { readActiveLiteRoots } from "./alink-active-roots.js";
+import { LocalAgentActiveRoots } from "./local-agent-active-roots.js";
 
 const isAlink = process.env.ALINK_RUNTIME === "1";
 const macosAlink = isAlink && process.platform === "darwin";
 const config = isAlink ? loadAlinkConfig() : loadConfig();
+const activeRoots = isAlink && process.env.ALINK_ACTIVE_ROOTS === "1"
+  ? new LocalAgentActiveRoots(() => readActiveLiteRoots(config.stateDir)) : undefined;
 const DEFAULT_DAEMON_SHUTDOWN_TIMEOUT_MS = 10_000;
 const paths = localAgentDaemonPaths(config.stateDir);
 const log = (
@@ -32,6 +36,7 @@ const manager = new LocalAgentManager({
   loadProfiles: (workspaceRoot) => loadLocalAgentProfiles(config, workspaceRoot, { includeDisabled: true }),
   agentDir: config.agentDir,
   allowedRoots: config.allowedRoots,
+  ...(activeRoots && { authorizeWorkspacePath: (root, operation) => activeRoots.authorize(root, operation) }),
   logger: log,
   subagents: config.subagents,
   posixAgentRecovery: macosAlink,
@@ -46,6 +51,7 @@ const daemon = new LocalAgentDaemon({
   stateDir: paths.stateDir,
   manager,
   configRevision: localAgentProviderConfigRevision(config.subagents),
+  activeRoots,
   useKernelLease: macosAlink,
   onLockAcquired: () => {
     const reconciled = manager.reconcileActiveRuns();

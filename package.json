@@ -80,7 +80,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.build.json --noEmit",
-    "test": "node --import tsx src/local-agent-daemon-lifecycle.test.ts && node --import tsx --test --test-concurrency=1 src/alink-home.test.ts src/alink-admin.test.ts src/alink-admin-browser.test.ts src/alink-agent.test.ts src/alink-http.test.ts src/alink-service.test.ts src/alink-fault.test.ts src/alink-posix-command.test.ts src/local-agent-opencode-cli.test.ts src/local-agent-pi-cli.test.ts src/process-platform.test.ts src/alink-update.test.ts",
+    "test": "node --import tsx src/local-agent-daemon-lifecycle.test.ts && node --import tsx --test --test-concurrency=1 src/alink-home.test.ts src/alink-admin.test.ts src/alink-admin-browser.test.ts src/alink-agent.test.ts src/alink-agent-hot-roots.test.ts src/alink-http.test.ts src/alink-service.test.ts src/alink-fault.test.ts src/alink-posix-command.test.ts src/local-agent-opencode-cli.test.ts src/local-agent-pi-cli.test.ts src/process-platform.test.ts src/alink-update.test.ts",
     "build:alink": "node scripts/build-alink.mjs",
     "package:alink:windows": "node scripts/package-alink-windows.mjs"
   }
