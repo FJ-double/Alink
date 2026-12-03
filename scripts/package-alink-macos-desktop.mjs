@@ -56,6 +56,18 @@ try {
     await cp(join(stage, name), join(app, name), { recursive: true });
   }
   run("pnpm", ["install", "--prod", "--offline", "--frozen-lockfile", "--config.node-linker=hoisted"], { cwd: app, env });
+  // The standalone app never runs pnpm. Its generated install state can
+  // include absolute build-machine paths and is not needed by Node.
+  for (const name of [".modules.yaml", ".pnpm-workspace-state-v1.json"]) {
+    await rm(join(app, "node_modules", name), { force: true });
+  }
+  const virtualStore = join(app, "node_modules", ".pnpm");
+  const storeContents = await readdir(virtualStore).catch(error => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  if (storeContents.some(name => name !== "lock.yaml")) throw new Error("Unexpected non-hoisted package contents.");
+  await rm(virtualStore, { recursive: true, force: true });
   // pnpm generates CLI symlinks for dependencies this app only imports.
   // Keep the upstream packages (including notices), not the unused shims.
   async function inspect(dir) {

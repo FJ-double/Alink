@@ -65,7 +65,9 @@ try {
   assert.ok(notices.packages.some(({ name }) => name === "better-sqlite3"));
   assert.ok(notices.packages.some(({ name }) => name === "@koromix/koffi-darwin-arm64"));
   assert.ok((await readFile(join(app, "THIRD_PARTY_NOTICES.md"), "utf8")).includes("TaskQuay"));
-  await assert.rejects(access(join(app, "node_modules", ".bin")));
+  for (const name of [".bin", ".modules.yaml", ".pnpm", ".pnpm-workspace-state-v1.json"]) {
+    await assert.rejects(access(join(app, "node_modules", name)));
+  }
   execFileSync(node, ["-e", "const db=new (require('better-sqlite3'))(':memory:');db.close();require('koffi');"], { cwd: app, env, stdio: "ignore" });
   if (!packagingOnly) {
     cli(["init"]);
