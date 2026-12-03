@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
+import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
@@ -15,6 +15,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 assert.equal(process.platform + "/" + process.arch, "win32/x64");
 const requirePair = process.argv.includes("--require-pair");
+const cloudflaredHashOnly = process.argv.includes("--cloudflared-hash-only");
 const releases = resolve(import.meta.dirname, "../releases");
 const setup = join(releases, "AlinkSetup.exe");
 const zip = join(releases, "alink-windows-x64-offline.zip");
@@ -76,8 +77,13 @@ try {
   assert.equal(existsSync(join(destination, "Alink.exe")), true);
   assert.equal(execFileSync(join(destination, "runtime", "node.exe"), ["--version"], opts).trim(), "v" + zipMeta.node);
   assert.equal(setupMeta.cloudflared.activation, "not-wired");
-  await verifyAlinkCloudflaredVersion(join(destination, "runtime"));
-  console.log("ALINK_BUNDLED_CLOUDFLARED_OK: installed Windows x64 hash and version; not activated");
+  if (cloudflaredHashOnly) {
+    await verifyAlinkCloudflaredHash(join(destination, "runtime"));
+    console.log("ALINK_BUNDLED_CLOUDFLARED_HASH_OK: installed Windows x64 pinned SHA-256; execution deliberately skipped");
+  } else {
+    await verifyAlinkCloudflaredVersion(join(destination, "runtime"));
+    console.log("ALINK_BUNDLED_CLOUDFLARED_OK: installed Windows x64 hash and version; not activated");
+  }
   const manifest = JSON.parse(await readFile(join(destination, "app", "build-info.json"), "utf8"));
   assert.equal(manifest.sourceSha, setupMeta.sourceSha);
   const duplicate = spawnSync(setup, args, opts);

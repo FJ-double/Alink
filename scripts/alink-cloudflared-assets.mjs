@@ -74,12 +74,18 @@ export async function bundleAlinkCloudflared(runtime, {
   } finally { await rm(tmp, { recursive: true, force: true }); }
 }
 
-/** Recheck the exact packaged binary before the one allowed native probe. */
-export async function verifyAlinkCloudflaredVersion(runtime) {
+/** Read the fixed packaged executable and enforce the exact repository hash without executing it. */
+export async function verifyAlinkCloudflaredHash(runtime) {
   const target = process.platform + "-" + process.arch;
   const selected = pin(target);
   const path = join(runtime, "cloudflared", selected.executable);
   if (await digest(path) !== selected.executableSha256) throw new Error("Packaged cloudflared SHA-256 did not match.");
+  return path;
+}
+
+/** Recheck the exact packaged binary before the one allowed native probe. */
+export async function verifyAlinkCloudflaredVersion(runtime) {
+  const path = await verifyAlinkCloudflaredHash(runtime);
   const version = execFileSync(path, ["--version"], { encoding: "utf8", windowsHide: true, timeout: 10_000 });
   if (!version.startsWith("cloudflared version " + ALINK_CLOUDFLARED.version + " ")) {
     throw new Error("Packaged cloudflared returned an unexpected version.");

@@ -21,5 +21,8 @@ These fixtures run only on the review branch.
 - The previous Mac recipe still requires a real, non-skipped deny-network
   witness before its hash-pinned packaged binary can run in fixed version
   mode. The previous N35 official Windows recipe is still explicitly not
-  executed. No public service, tunnel, authorization or external client
-  test is introduced by N36.
+  executed. On N36 the ordinary Windows Setup package smoke keeps
+  installer, source/metadata and installed pinned-asset SHA-256 verification,
+  but does not launch the installed cloudflared or claim a version result.
+  No public service, tunnel, authorization or external client test is
+  introduced by N36.
