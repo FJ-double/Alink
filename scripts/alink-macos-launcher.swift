@@ -161,7 +161,13 @@ private final class Launcher: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 self.pairing = false
                 guard !self.quitting, self.server === server, server.isRunning else { return }
-                if let readyLink, NSWorkspace.shared.open(readyLink) { return }
+                if let readyLink, NSWorkspace.shared.open(readyLink) {
+                    // Optional Launch Services smoke-test evidence only. Never
+                    // print the URL (it contains a short-lived pairing grant).
+                    print("Alink opened local setup in the default browser.")
+                    fflush(stdout)
+                    return
+                }
                 self.problem("Alink could not open local setup. Confirm a default browser is installed, then choose Open Alink Setup from the Alink menu.")
             }
         }

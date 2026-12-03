@@ -31,6 +31,7 @@ const bundle = join(temp, "Alink.app"), contents = join(bundle, "Contents");
 const runtime = join(contents, "Resources", "runtime"), app = join(runtime, "app"), node = join(runtime, "node");
 const launcher = join(contents, "MacOS", "Alink");
 const home = join(temp, "desktop-data");
+const finderOutput = join(temp, "launcher-output.txt");
 const env = { HOME: process.env.HOME, TMPDIR: tmpdir(), PATH: "/usr/bin:/bin:/usr/sbin:/sbin", ALINK_HOME: home };
 const cli = (args, opts = {}) => execFileSync(node, [join(app, "bin", "alink.js"), ...args], {
   cwd: temp, env, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 12000, ...opts,
@@ -78,7 +79,7 @@ try {
     await Promise.all([mcpReservation, adminReservation].map(s => new Promise((yes, no) => s.close(e => e ? no(e) : yes()))));
     alive = async () => request(mcp + "/healthz").then(r => r.ok).catch(() => false);
     if (finder) {
-      execFileSync("/usr/bin/open", ["-g", "-n", "-a", bundle, "--env", "ALINK_DESKTOP_HOME=" + home], { stdio: "ignore", timeout: 12000 });
+      execFileSync("/usr/bin/open", ["-g", "-n", "-a", bundle, "-o", finderOutput, "--env", "ALINK_DESKTOP_HOME=" + home], { stdio: "ignore", timeout: 12000 });
       finderStarted = true;
     } else {
       service = spawn(node, [join(app, "bin", "alink.js"), "serve"], { cwd: app, env, stdio: "ignore" });
@@ -87,6 +88,10 @@ try {
     }
     await waitFor("Bundled MCP listener never reached its isolated port", alive);
     await waitFor("Bundled admin listener never reached its isolated port", async () => request(admin + "/").then(r => r.ok).catch(() => false));
+    if (finder) {
+      await waitFor("Native launcher did not hand off local setup to the macOS default browser", async () =>
+        (await readFile(finderOutput, "utf8").catch(() => "")).includes("Alink opened local setup in the default browser."));
+    }
     assert.equal((await request(admin + "/api/settings")).status, 401);
     const grantURL = new URL(cli(["local-ui-url"]));
     assert.ok(grantURL.origin === admin && grantURL.pathname === "/" && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grantURL.hash), "Setup URL must be an opaque loopback grant");
