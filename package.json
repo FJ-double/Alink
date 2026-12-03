@@ -34,7 +34,7 @@
     "@modelcontextprotocol/server": "^2.3.0",
     "better-result": "^2.10.0",
     "better-sqlite3": "^12.10.0",
-    "cross-spawn": "^7.0.6",
+    "cross-spawn": "7.1.0",
     "diff": "^8.0.3",
     "express": "^5.2.1",
     "jsonc-parser": "^3.3.1",
@@ -61,6 +61,7 @@
     "esbuild": "^0.27.0"
   },
   "overrides": {
+    "cross-spawn": "7.1.0",
     "protobufjs": "7.6.4",
     "ws": "8.21.0",
     "undici": "8.5.0",
