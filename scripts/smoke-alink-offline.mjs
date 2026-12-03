@@ -10,7 +10,8 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 const zip=resolve(import.meta.dirname,"../releases/alink-windows-x64-offline.zip");
-const root=await mkdtemp(join(tmpdir(),"alink-offline-test-"));
+// Derive all fixture paths from the same canonical root as the real installed launcher.
+const root=await realpath(await mkdtemp(join(tmpdir(),"alink-offline-test-")));
 const dest=join(root,"installed"), home=join(root,"data"), fixture=join(root,"taskquay"), allowed=join(root,"allowed");
 const env={...process.env,DEVSPACE_CONFIG_DIR:fixture,DEVSPACE_OAUTH_OWNER_TOKEN:"unrelated-test-secret"};
 const ps=(file,args=[])=>spawnSync("powershell.exe",["-NoProfile","-ExecutionPolicy","Bypass","-File",file,...args],{env,cwd:root,encoding:"utf8",windowsHide:true,timeout:120000});
@@ -45,7 +46,7 @@ try {
   assert.ok(await exists(receipt.startupShortcut));
   assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
-  const childEnv={...env,ALINK_HOME:home};
+  const childEnv={...env,ALINK_HOME:receipt.dataDirectory};
   assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
   assert.equal(execFileSync(node,[cli,"version"],{encoding:"utf8",env:childEnv}).trim(),manifest.version);
   const owner=checked(ps(join(dest,"alink.ps1"),["owner-token"])).trim();
