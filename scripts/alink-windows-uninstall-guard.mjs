@@ -49,7 +49,7 @@ async function retire() {
           else console.warn("Startup shortcut changed while preparing removal; shortcut retained.");
         }
       } catch (error) { console.warn("Alink was retired but Startup shortcut cleanup failed:", error.message); }
-      try { await rm(retired, { recursive: true, force: true, maxRetries: 12, retryDelay: 250 }); }
+      try { await rm(retired, { recursive: true, force: true, maxRetries: 1, retryDelay: 200 }); }
       catch (error) { console.warn("Alink was retired but files remain at", retired, "-", error.message); }
     } finally { await release(); }
   });
