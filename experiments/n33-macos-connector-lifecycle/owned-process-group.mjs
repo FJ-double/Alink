@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
+import { getSystemErrorMap } from "node:util";
 const self = fileURLToPath(import.meta.url);
 const workerArg = "--alink-isolated-group-worker";
 const guardianArg = "--alink-isolated-group-guardian";
@@ -10,7 +11,27 @@ const validGrace = n => Number.isInteger(n) && n >= 1 && n <= 2000;
 const ownGroup = () => Number(execFileSync("/bin/ps", ["-p", String(process.pid), "-o", "pgid="], {
   encoding: "utf8", timeout: 1000,
 }).trim());
-const unconfirmed = () => Error("Darwin connector exit unconfirmed.");
+const osErrorCodes = new Set([...getSystemErrorMap().values()].map(error => error[0]));
+function unconfirmed(phase, stage, error) {
+  // Never retain the original error as a cause: the diagnostic is emitted by
+  // Node's test reporter and must not include host paths, PIDs or user values.
+  const diagnostic = Object.freeze({
+    phase, stage: stage === "armed" || stage === "pre-arm" ? stage : "unknown",
+    code: osErrorCodes.has(error?.code) ? error.code : null,
+    errno: Number.isSafeInteger(error?.errno) && Math.abs(error.errno) <= 4096 ? error.errno : null,
+    syscall: error?.syscall === "kill" ? "kill" : null,
+  });
+  const message = Object.entries(diagnostic).map(([key, value]) => key + "=" + (value ?? "unavailable")).join(" ");
+  return Object.assign(Error("Darwin connector exit unconfirmed. " + message), {
+    code: "ALINK_DARWIN_EXIT_UNCONFIRMED", diagnostic,
+  });
+}
+
+// Pure interpretation for the fixture tests. No process is looked up or
+// signalled here. A non-ESRCH error cannot release ownership.
+export function interpretDarwinGroupProbeError(error, stage) {
+  return error?.code === "ESRCH" ? undefined : unconfirmed("post-exit-signal-zero", stage, error);
+}
 const startFailed = () => Error("Darwin connector failed to start.");
 
 export function startOwnedDarwinGroup({ executable, args, cwd, env, graceMs = 500, onFixtureOutput, onFixtureCrash }) {
@@ -49,7 +70,7 @@ export function startOwnedDarwinGroup({ executable, args, cwd, env, graceMs = 50
     root.resolve(undefined);
     // Even a pre-arm stop can leave the inert guardian briefly alive.
     if (!worker.pid) { closed.resolve(); return; }
-    void observeGroupGone(worker.pid).then(closed.resolve, closed.reject);
+    void observeGroupGone(worker.pid, armed ? "armed" : "pre-arm").then(closed.resolve, closed.reject);
   };
   worker.once("exit", confirmAfterExit);
   worker.once("close", confirmAfterExit); // covers spawn failure, which has no exit event
@@ -76,19 +97,20 @@ export function startOwnedDarwinGroup({ executable, args, cwd, env, graceMs = 50
     stop: async () => { requestStop(); } };
 }
 
-async function observeGroupGone(pid) {
-  if (!Number.isSafeInteger(pid) || pid <= 1) throw unconfirmed();
+async function observeGroupGone(pid, stage) {
+  if (!Number.isSafeInteger(pid) || pid <= 1) throw unconfirmed("invalid-observation-handle", stage);
   const end = performance.now() + 2500;
   do {
     // This cannot signal or kill a reused group. Reuse means no proof,
     // which is intentionally a conservative refusal to reconnect.
     try { process.kill(-pid, 0); } catch (err) {
-      if (err?.code === "ESRCH") return;
-      throw unconfirmed();
+      const failure = interpretDarwinGroupProbeError(err, stage);
+      if (!failure) return;
+      throw failure;
     }
     await delay(25);
   } while (performance.now() < end);
-  throw unconfirmed();
+  throw unconfirmed("group-proof-deadline", stage);
 }
 
 function killOwnGroup(graceMs) {
