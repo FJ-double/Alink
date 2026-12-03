@@ -1,0 +1,39 @@
+diff --git a/lib/xlsx/xlsx.js b/lib/xlsx/xlsx.js
+--- a/lib/xlsx/xlsx.js
++++ b/lib/xlsx/xlsx.js
+@@ -284,12 +284,19 @@
+         if (entryName[0] === '/') {
+           entryName = entryName.substr(1);
+         }
++        const media = /xl\/media\//.test(entryName);
++        const theme = entryName.match(/xl\/theme\/([a-zA-Z0-9]+)[.]xml/);
++        const decodeXml = options && options.alinkDecodeXmlEntry;
++        // An opt-in strict decoder sees the raw part before JSZip replaces malformed bytes.
++        const decodedXml = !media && decodeXml && /[.](xml|rels|vml)$/i.test(entryName)
++          ? await decodeXml(entry.nodeStream('nodebuffer'), entryName)
++          : undefined;
++        if (theme && decodedXml !== undefined) {
++          model.themes[theme[1]] = decodedXml;
++          continue;
++        }
+         let stream;
+-        if (
+-          entryName.match(/xl\/media\//) ||
+-          // themes are not parsed as stream
+-          entryName.match(/xl\/theme\/([a-zA-Z0-9]+)[.]xml/)
+-        ) {
++        if (media || theme) {
+           stream = new PassThrough();
+           stream.write(await entry.async('nodebuffer'));
+         } else {
+@@ -300,7 +307,9 @@
+           });
+           let content;
+           // https://www.npmjs.com/package/process
+-          if (process.browser) {
++          if (decodedXml !== undefined) {
++            content = decodedXml;
++          } else if (process.browser) {
+             // running in browser, use TextDecoder if possible
+             content = bufferToString(await entry.async('nodebuffer'));
+           } else {

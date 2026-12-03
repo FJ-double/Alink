@@ -34,6 +34,7 @@ export function staticTokenDatabasePath(stateDir: string): string {
 
 export class StaticTokenStore {
   private readonly sqlite: Database.Database;
+  private verifyToken?: Database.Statement<[string], TokenRow>;
 
   constructor(stateDir: string) {
     // Match the existing state database's private-directory/file boundary.
@@ -81,8 +82,9 @@ export class StaticTokenStore {
   verify(token: string): StaticTokenMetadata | undefined {
     if (!token.startsWith(STATIC_TOKEN_PREFIX)) return undefined;
     // Query on every request so another process's revoke takes effect immediately.
-    const row = this.sqlite.prepare(`select id, name, allowed_tools, created_at, revoked_at
-      from static_tokens where token_hash = ? and revoked_at is null`).get(hashToken(token)) as TokenRow | undefined;
+    const verify = this.verifyToken ??= this.sqlite.prepare<[string], TokenRow>(`select id, name, allowed_tools, created_at, revoked_at
+      from static_tokens where token_hash = ? and revoked_at is null`);
+    const row = verify.get(hashToken(token));
     return row ? metadataFromRow(row) : undefined;
   }
 

@@ -2,25 +2,43 @@ import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import * as z from "zod/v4";
 import { createLocalAgentClient, type LocalAgentClient } from "../local-agent-client.js";
-import { LocalAgentStore, type LocalAgentRecord } from "../local-agent-store.js";
-import { presentAgentReceipt, presentAgentSummary } from "../local-agent-presentation.js";
+import { readAgentUsage } from "../agent-usage.js";
+import type { LocalAgentRecord, LocalAgentStatus, LocalAgentWorkspaceScope } from "../local-agent-store.js";
 import { WorkLedger } from "../work-ledger.js";
 import { jsonReply, textPage } from "../bounded-reply.js";
 import { liteScope } from "./lite-scope.js";
 import type { ToolRegistrationContext } from "./types.js";
 
-type Client = Pick<LocalAgentClient, "start" | "continue" | "get" | "list" | "control" | "cancelQueued">;
+type Client = Pick<LocalAgentClient, "start" | "continue" | "get" | "list" | "control" | "cancelQueued" | "wait">;
 const key = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
 const active = (record: LocalAgentRecord) => ["starting", "queued", "running"].includes(record.status);
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
-export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationContext, "server" | "config" | "processSessions">, client?: Client): void {
+type AgentCommandStatus = "queued" | "running" | "completed" | "failed" | "stopped";
+
+function presentAgentStatus(status: LocalAgentStatus): AgentCommandStatus {
+  switch (status) {
+    case "queued":
+      return "queued";
+    case "starting":
+    case "running":
+      return "running";
+    case "idle":
+      return "completed";
+    case "error":
+      return "failed";
+    case "stopped":
+      return "stopped";
+  }
+}
+
+export function registerLiteAgentTool({ server, config, processSessions }: ToolRegistrationContext, client?: Client): void {
   const agents = client ?? createLocalAgentClient(config);
+  const database = processSessions.executionCoordinator?.sharedDatabaseHandle;
   const usage = (record: LocalAgentRecord) => {
-    const store = new LocalAgentStore(config.stateDir);
-    const ledger = new WorkLedger(config.stateDir);
+    const ledger = new WorkLedger(config.stateDir, database);
     try {
-      const observed = store.usage(record.id);
+      const observed = readAgentUsage(ledger.db, record.id);
       const latest = observed.observations.at(-1);
       const turnId = ledger.latestExecution(record.id)?.provider_turn_id;
       const current = turnId ? observed.observations.find(entry =>
@@ -30,10 +48,35 @@ export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationC
         current_turn: current ? { status: "observed", turn_id: turnId, growth: current.growth, basis: current.basis }
           : { status: "unknown", turn_id: turnId ?? undefined },
         note: observed.note };
-    } finally { ledger.close(); store.close(); }
+    } finally { ledger.close(); }
+  };
+  const readResponse = (record: LocalAgentRecord, scope: LocalAgentWorkspaceScope, useSuppliedResponse = false) => {
+    if (active(record)) return undefined;
+    const ledger = new WorkLedger(config.stateDir, database);
+    try {
+      return ledger.db.transaction(() => {
+        const latest = ledger.latestExecution(record.id);
+        if (latest) {
+          ledger.requireScope(latest.run_id, scope.workspaceRoot, scope.workspaceId);
+          const saved = ledger.latestSuccessfulResponse(record.id, latest.run_id);
+          if (saved && saved.response !== null) return {
+            text: saved.response, kind: saved.executionId === latest.id ? "latest_success" : "previous_success",
+          };
+        }
+        if (record.status !== "idle") return undefined;
+        const legacy = useSuppliedResponse || record.latestResponse !== undefined
+          ? { response: record.latestResponse }
+          : ledger.db.prepare(`select latest_response as response from local_agent_sessions
+              where id=? and workspace_id is ? and workspace_root=? and status='idle' and updated_at=?`)
+              .get(record.id, record.workspaceId ?? null, record.workspaceRoot, record.updatedAt) as
+                { response: string | null } | undefined;
+        if (!legacy) return null; // The session changed after the daemon authorized the snapshot.
+        return typeof legacy.response === "string" ? { text: legacy.response, kind: "latest_success" } : undefined;
+      })();
+    } finally { ledger.close(); }
   };
   const receipt = (record: LocalAgentRecord) => ({
-    agent_id: record.id, status: presentAgentReceipt(record).status,
+    agent_id: record.id, status: presentAgentStatus(record.status),
     provider: record.provider, model: record.model, effort: record.effort,
     provider_turn_id: record.providerTurnId,
     control: { state: record.controlState, actions: record.status === "queued" ? ["cancel"] :
@@ -64,17 +107,17 @@ export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationC
       .filter(provider => config.subagents.enabled && provider.enabled)
       .map(provider => ({ id: provider.id, model: provider.model, effort: provider.effort, write_mode: provider.writeMode })) });
     if (input.action === "list") {
-      const found = await agents.list(scope);
+      const found = await agents.list(scope, 101);
       if (found.isErr()) return failure(found.error);
       return reply({ agents: found.value.slice(0, 100).map(record => ({ agent_id: record.id,
-        status: presentAgentSummary(record).status, provider: record.provider })), truncated: found.value.length > 100 });
+        status: presentAgentStatus(record.status), provider: record.provider })), truncated: found.value.length > 100 });
     }
     if (input.action === "start") {
       if (!input.provider || !input.prompt || !input.request_key) throw new Error("provider, prompt and request_key are required.");
       if (!config.subagents.enabled || !config.subagents.providers.some(p => p.id === input.provider && p.enabled))
         throw new Error("Provider is not enabled.");
       const item = "lite-agent-" + hash([s.workspaceId, input.provider, input.request_key]);
-      const ledger = new WorkLedger(config.stateDir);
+      const ledger = new WorkLedger(config.stateDir, database);
       let runId: string;
       try {
         runId = ledger.begin({ root: s.directory, workspaceId: s.workspaceId, workItemId: item,
@@ -87,7 +130,8 @@ export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationC
       return result.isErr() ? failure(result.error) : reply(receipt(result.value));
     }
     if (!input.agent_id) throw new Error("agent_id is required.");
-    const found = await agents.get(input.agent_id, scope);
+    const isObservation = input.action === "observe";
+    const found = await agents.get(input.agent_id, scope, isObservation ? extra.signal : undefined, true);
     if (found.isErr()) return failure(found.error);
     let record = found.value;
     if (input.action === "usage") return reply({ agent_id: record.id, usage: usage(record) });
@@ -98,7 +142,7 @@ export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationC
     if (input.action === "continue" || input.action === "cancel" || input.action === "steer") {
       if (!input.request_key) throw new Error("request_key is required.");
       if (input.action !== "cancel" && !input.prompt) throw new Error("prompt is required.");
-      const ledger = new WorkLedger(config.stateDir);
+      const ledger = new WorkLedger(config.stateDir, database);
       let runId: string;
       try {
         const execution = ledger.latestExecution(record.id);
@@ -117,43 +161,35 @@ export function registerLiteAgentTool({ server, config }: Pick<ToolRegistrationC
         workRunId: runId, requestKey: input.request_key, expectedTurnId: input.expected_turn_id,
         prompt: input.prompt, scope });
       if (result.isErr()) return failure(result.error);
-      const current = await agents.get(record.id, scope);
+      const current = await agents.get(record.id, scope, undefined, true);
       if (current.isErr()) return failure(current.error);
       return reply({ ...receipt(current.value), control_accepted: result.value.accepted });
     }
-    const deadline = Date.now() + input.wait_ms;
-    while (active(record) && Date.now() < deadline) {
-      await delay(Math.min(500, Math.max(0, deadline - Date.now())), undefined, { signal: extra.signal });
-      const current = await agents.get(record.id, scope);
-      if (current.isErr()) return failure(current.error);
-      record = current.value;
+    if (active(record) && input.wait_ms > 0) {
+      const deadline = performance.now() + input.wait_ms;
+      const awaited = await agents.wait([record.id], scope, input.wait_ms,
+        { signal: extra.signal, omitResponse: true });
+      if (awaited.isErr() && awaited.error.code !== "AGENT_STORE_ERROR") return failure(awaited.error);
+      // Poll only when the daemon cannot await the durable turn, or a newer turn is active.
+      let refreshImmediately = awaited.isOk();
+      do {
+        if (!refreshImmediately) await delay(Math.min(500, Math.max(0, deadline - performance.now())), undefined, { signal: extra.signal });
+        refreshImmediately = false;
+        const current = await agents.get(record.id, scope, extra.signal, true);
+        if (current.isErr()) return failure(current.error);
+        record = current.value;
+      } while (active(record) && performance.now() < deadline);
     }
-    let response: ReturnType<typeof textPage> | undefined;
-    let responseKind: string | undefined;
-    if (input.include_response && !active(record)) {
-      const ledger = new WorkLedger(config.stateDir);
-      try {
-        const latest = ledger.latestExecution(record.id);
-        if (latest) {
-          ledger.requireScope(latest.run_id, s.directory, s.workspaceId);
-          const previous = ledger.successfulExecution(record.id, latest.run_id);
-          if (previous?.responseAvailable) {
-            const saved = ledger.db.prepare("select response from execution_responses where execution_id=?")
-              .get(previous.executionId) as { response: string } | undefined;
-            if (saved) {
-              response = textPage(saved.response, input.response_offset);
-              responseKind = previous.executionId === latest.id ? "latest_success" : "previous_success";
-            }
-          }
-        }
-        if (!response && record.status === "idle" && record.latestResponse !== undefined) {
-          response = textPage(record.latestResponse, input.response_offset);
-          responseKind = "latest_success";
-        }
-      } finally { ledger.close(); }
+    let body = input.include_response ? readResponse(record, scope) : undefined;
+    if (body === null) {
+      const refreshed = await agents.get(record.id, scope, extra.signal);
+      if (refreshed.isErr()) return failure(refreshed.error);
+      record = refreshed.value;
+      body = readResponse(record, scope, true);
     }
+    const response = body && textPage(body.text, input.response_offset);
     return reply({ ...receipt(record), response: response?.text, next_response_offset: response?.nextOffset,
-      response_kind: responseKind, error: record.error ? textPage(record.error, 0, 2000).text : undefined,
+      response_kind: body?.kind, error: record.error ? textPage(record.error, 0, 2000).text : undefined,
       error_code: record.errorCode });
   });
 }

@@ -1,0 +1,552 @@
+{
+  "agent": {
+    "name": "agent_task",
+    "description": "Invoke a configured local Agent in an authorized absolute cwd. No project setup required. Start and continue use stable request_key. Observe/list/usage do not invoke inference. Cancel queued work or the exact active provider turn when supported. Agents run with configured OS permissions, not a filesystem sandbox. Usage contains provider observations only, unknown if unavailable.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "action": {
+          "type": "string",
+          "enum": [
+            "providers",
+            "start",
+            "continue",
+            "observe",
+            "list",
+            "usage",
+            "cancel",
+            "steer"
+          ]
+        },
+        "provider": {
+          "type": "string"
+        },
+        "agent_id": {
+          "type": "string"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120000
+        },
+        "request_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+        },
+        "read_only": {
+          "type": "boolean"
+        },
+        "model": {
+          "type": "string"
+        },
+        "effort": {
+          "type": "string"
+        },
+        "expected_turn_id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        },
+        "wait_ms": {
+          "default": 0,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 25000
+        },
+        "include_response": {
+          "default": true,
+          "type": "boolean"
+        },
+        "response_offset": {
+          "default": 0,
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "cwd",
+        "action"
+      ]
+    },
+    "annotations": {
+      "readOnlyHint": false,
+      "destructiveHint": true,
+      "idempotentHint": false,
+      "openWorldHint": true
+    }
+  },
+  "mutation": [
+    {
+      "name": "write",
+      "description": "Create or overwrite a UTF-8 text file under authorized cwd. Supply a unique request_key; do not replay uncertain writes with a new key.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string",
+            "minLength": 1
+          },
+          "content": {
+            "type": "string",
+            "maxLength": 524288
+          },
+          "request_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+          }
+        },
+        "required": [
+          "cwd",
+          "path",
+          "content",
+          "request_key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    },
+    {
+      "name": "apply_patch",
+      "description": "Apply a Codex-format patch to relative paths under authorized cwd. Supply a unique request_key for each mutation.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "patch": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 524288
+          },
+          "request_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+          }
+        },
+        "required": [
+          "cwd",
+          "patch",
+          "request_key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": false
+      }
+    }
+  ],
+  "command": [
+    {
+      "name": "exec_command",
+      "description": "Run a command in an authorized absolute cwd. Runs with local OS permissions, not a sandbox. Reuse request_key only to reconcile the same command.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "cmd": {
+            "type": "string",
+            "minLength": 1
+          },
+          "request_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+          },
+          "yield_time_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 12000
+          }
+        },
+        "required": [
+          "cwd",
+          "cmd",
+          "request_key"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false,
+        "openWorldHint": true
+      }
+    },
+    {
+      "name": "write_stdin",
+      "description": "Poll or send input to your own terminal session. Use the original cwd and returned execution_id when available.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "session_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "chars": {
+            "default": "",
+            "type": "string"
+          },
+          "yield_time_ms": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 12000
+          }
+        },
+        "required": [
+          "cwd",
+          "session_id"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true
+      }
+    },
+    {
+      "name": "terminal_sessions",
+      "description": "List or cancel your terminal sessions, or inspect a recorded command by its original request_key and see whether its claim is active or quarantined.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "list",
+              "terminate",
+              "status"
+            ]
+          },
+          "session_id": {
+            "type": "integer",
+            "exclusiveMinimum": 0,
+            "maximum": 9007199254740991
+          },
+          "execution_id": {
+            "type": "string"
+          },
+          "request_key": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$"
+          }
+        },
+        "required": [
+          "cwd",
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true
+      }
+    },
+    {
+      "name": "recover_tasks",
+      "description": "Inspect command and supported Agent locks for an authorized cwd, or request proof-gated recovery of a specific interrupted claim.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "inspect",
+              "recover"
+            ]
+          },
+          "claim_id": {
+            "type": "string",
+            "pattern": "^claim_[a-f0-9]{32}$"
+          }
+        },
+        "required": [
+          "cwd",
+          "action"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": false,
+        "idempotentHint": true
+      }
+    },
+    {
+      "name": "system_processes",
+      "title": "List operating-system processes",
+      "description": "Read-only process list (PID and executable name only; no full command line or arguments). For managing a Taskquay command prefer terminal_sessions.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "filter": {
+            "type": "string",
+            "maxLength": 100
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 200
+          }
+        }
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "operation_id": {
+            "type": "string"
+          },
+          "work_run_id": {
+            "type": "string"
+          },
+          "host_acknowledgment": {
+            "type": "string",
+            "const": "unknown"
+          },
+          "result": {
+            "type": "string",
+            "description": "Model-readable result text for follow-up reasoning and plain MCP hosts."
+          }
+        },
+        "required": [
+          "result"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": true
+      }
+    }
+  ],
+  "document": [
+    {
+      "name": "document_tool",
+      "title": "Native Excel, Word and PDF operations",
+      "description": "Inspect/search XLSX, DOCX and PDF; edit up to 1000 XLSX cells, DOCX text runs, or append a blank PDF page. Returns existing fast results within about 1 second; slower work continues independently of HTTP disconnection and returns operation_id for status/result/cancel. Use a stable request_key for writes and retry only the same input/key: unknown or interrupted writes require file/backup inspection, never blind replay. Losing the first reply without a request_key can lose the operation_id. Edits create one backup and recheck source SHA before replacement (portable last-check/rename, not atomic CAS). Read pagination and the 48 KiB serialized MCP reply bound remain supported.",
+      "inputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "cwd": {
+            "type": "string",
+            "description": "Authorized absolute working directory."
+          },
+          "compact": {
+            "description": "Send the body once in content[0].text. Omit for compatibility.",
+            "type": "boolean"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "inspect",
+              "search",
+              "cell_set",
+              "cells_set",
+              "text_replace",
+              "pdf_append_blank",
+              "status",
+              "result",
+              "cancel"
+            ]
+          },
+          "path": {
+            "description": "Existing workspace .xlsx, .docx or .pdf for a new operation; status/result/cancel reauthorize the stored path.",
+            "type": "string",
+            "minLength": 1
+          },
+          "operation_id": {
+            "description": "Required for status/result/cancel. Results remain bound to the original workspace/root and authenticated caller.",
+            "type": "string",
+            "pattern": "^op_[a-f0-9]{32}$"
+          },
+          "request_key": {
+            "description": "Recommended stable idempotency key for every write. Same key/input returns the existing operation; changed input conflicts. Keep the same key after a lost reply.",
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$"
+          },
+          "wait_ms": {
+            "description": "Short wait only: default1000ms for new submissions and0ms for queries. HTTP disconnection stops waiting, not the accepted background job.",
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000
+          },
+          "sheet": {
+            "description": "XLSX worksheet; defaults to the first sheet for inspect/edits, all sheets for search.",
+            "type": "string"
+          },
+          "cell": {
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "type": "string",
+                "maxLength": 32767
+              },
+              {
+                "type": "number"
+              },
+              {
+                "type": "boolean"
+              }
+            ]
+          },
+          "expected": {
+            "description": "Optional exact old-cell text expectation for cell_set.",
+            "type": "string",
+            "maxLength": 131072
+          },
+          "edits": {
+            "description": "Required for cells_set. Every target, value and expectation is validated before mutation; duplicate sheet/cell targets are rejected. Total edits JSON <=2 MiB.",
+            "minItems": 1,
+            "maxItems": 1000,
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "sheet": {
+                  "type": "string"
+                },
+                "cell": {
+                  "type": "string",
+                  "minLength": 2,
+                  "maxLength": 10,
+                  "description": "A1 address within A1:XFD1048576."
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "type": "string",
+                      "maxLength": 32767
+                    },
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "boolean"
+                    }
+                  ]
+                },
+                "expected": {
+                  "description": "Exact old cell value as text, including JSON for formula/rich values.",
+                  "type": "string",
+                  "maxLength": 131072
+                }
+              },
+              "required": [
+                "cell",
+                "value"
+              ]
+            }
+          },
+          "expected_sha256": {
+            "description": "Optional source document SHA-256 precondition. Edits also recheck the loaded source before replacement.",
+            "type": "string",
+            "pattern": "^[a-f\\d]{64}$"
+          },
+          "find": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "replacement": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "paged": {
+            "description": "XLSX inspect: opt into explicit cells with values or lossless JSON value fragments. Legacy inspect retains rows[].cells=row.values; its cursor continues in cell format.",
+            "type": "boolean"
+          },
+          "range": {
+            "description": "XLSX inspect/search: A1 cell or A1:B20 rectangle; implies paged cells.",
+            "type": "string",
+            "maxLength": 21
+          },
+          "cursor": {
+            "description": "Opaque next_cursor from a prior response. Repeat the same path/action/sheet/range/find/page range; fails if document bytes changed. Concatenate text by codepoint offsets, or JSON value_fragment by cell and then JSON.parse.",
+            "type": "string",
+            "maxLength": 2000
+          },
+          "page_start": {
+            "description": "PDF read/search first page (1-based).",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          },
+          "page_end": {
+            "description": "PDF read/search last page, inclusive; defaults to final page. Inspection emits one page at a time, with text continuation if needed.",
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9007199254740991
+          }
+        },
+        "required": [
+          "cwd",
+          "action"
+        ]
+      },
+      "outputSchema": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "operation_id": {
+            "type": "string"
+          },
+          "work_run_id": {
+            "type": "string"
+          },
+          "host_acknowledgment": {
+            "type": "string",
+            "const": "unknown"
+          },
+          "result": {
+            "type": "string",
+            "description": "Model-readable result text. Compact replies put the text in content[0].text."
+          },
+          "durable": {
+            "type": "boolean",
+            "description": "Local job/receipt persistence is confirmed; this does not acknowledge host delivery."
+          }
+        },
+        "required": [
+          "durable"
+        ]
+      },
+      "annotations": {
+        "readOnlyHint": false,
+        "destructiveHint": true,
+        "idempotentHint": false
+      }
+    }
+  ]
+}

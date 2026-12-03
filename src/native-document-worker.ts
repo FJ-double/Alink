@@ -1,4 +1,4 @@
-import { parentPort } from "node:worker_threads";
+import { isMarkedAsUntransferable, parentPort } from "node:worker_threads";
 import { NativeDocumentProcessor, type DocumentInput } from "./native-documents.js";
 
 if (!parentPort) throw new Error("Document worker must run in a worker thread.");
@@ -10,11 +10,17 @@ port.on("message", async (message: { id: number; path: string; input: DocumentIn
   if (busy) { port.postMessage({ id: message.id, ok: false, error: { message: "Document worker is busy." } }); return; }
   busy = true;
   try {
-    const prepared = await processor.prepare(message.path, message.input, message.bytes);
+    const bytes = Buffer.from(message.bytes.buffer, message.bytes.byteOffset, message.bytes.byteLength);
+    const prepared = await processor.prepare(message.path, message.input, bytes);
     if (prepared.kind === "write") {
-      // A dedicated buffer avoids detaching a pooled Buffer or cache storage.
-      const output = Uint8Array.from(prepared.output);
-      port.postMessage({ id: message.id, ok: true, prepared: { ...prepared, output } }, [output.buffer]);
+      const { output } = prepared;
+      const { buffer, byteOffset, byteLength } = output;
+      if (buffer instanceof ArrayBuffer && byteOffset === 0 && byteLength === buffer.byteLength && !isMarkedAsUntransferable(buffer)) {
+        port.postMessage({ id: message.id, ok: true, prepared }, [buffer]);
+      } else {
+        const copy = Uint8Array.from(output);
+        port.postMessage({ id: message.id, ok: true, prepared: { ...prepared, output: copy } }, [copy.buffer]);
+      }
     } else port.postMessage({ id: message.id, ok: true, prepared });
   } catch (error) {
     port.postMessage({ id: message.id, ok: false, error: { message: error instanceof Error ? error.message : "Document preparation failed." } });

@@ -1,15 +1,18 @@
 import { open, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
+import type { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import type ExcelJS from "exceljs";
 import type PizZip from "pizzip";
-import { documentReply, encodeDocumentResult, fitsDocumentResult, pageDocumentText, pageDocumentTextView } from "./native-document-replies.js";
+import { documentCompletion as completion, documentReply, encodeDocumentResult, fitsDocumentResult, pageDocumentText, pageDocumentTextView } from "./native-document-replies.js";
 import { buildDocumentTextIndex, buildJoinedDocumentTextIndex, findDocumentTextCaseInsensitive, sliceDocumentText, sliceJoinedDocumentText,
   type IndexedDocumentText, type JoinedDocumentTextIndex } from "./native-document-text.js";
 import { DocumentArrayReplyBudget } from "./native-document-budget.js";
 import { DocumentSnapshotCache, documentSnapshotBytes, type DocumentSnapshotCacheOptions } from "./native-document-snapshots.js";
 
-const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+export const MAX_DOCUMENT_BYTES = 20 * 1024 * 1024;
+const FILE_READ_CHUNK_BYTES = 256 * 1024;
 const MAX_EXPANDED_DOCX_BYTES = 40 * 1024 * 1024;
 const MAX_XML_CHARS = 10_000_000;
 const MAX_BATCH_BYTES = 2 * 1024 * 1024;
@@ -52,7 +55,9 @@ type PreparedBody = { kind: "read"; result: string }
 export type DocumentPreparedResult = PreparedBody & { metrics: DocumentPrepareMetrics };
 export { documentReply };
 const sha256 = (bytes: Buffer | string): string => createHash("sha256").update(bytes).digest("hex");
-const isEdit = (action: DocumentAction): boolean => ["cell_set", "cells_set", "text_replace", "pdf_append_blank"].includes(action);
+export function isDocumentEdit(action: DocumentAction): boolean {
+  return action === "cell_set" || action === "cells_set" || action === "text_replace" || action === "pdf_append_blank";
+}
 /** Bound queued/worker input before cloning it; raw string units are a cheap lower bound on JSON UTF-8 bytes. */
 export function validateDocumentInputSize(input: DocumentInput): void {
   const { edits, ...metadata } = input;
@@ -93,29 +98,55 @@ function requireNonempty(value: string | undefined, label: string): string {
   if (!value || value.length > 2_000) throw new Error(`${label} must be 1–2000 characters.`);
   return value;
 }
-export async function loadDocumentSource(path: string, signal?: AbortSignal): Promise<Buffer> {
+export async function loadDocumentSource(path: string, signal?: AbortSignal): Promise<Buffer<ArrayBuffer>> {
   signal?.throwIfAborted();
   const file = await open(path, "r");
   try {
     signal?.throwIfAborted();
     const stats = await file.stat();
     if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
-    const chunks: Buffer[] = []; let total = 0;
-    // Reading one extra byte detects growth without allocating the entire growing file.
+    // A private, zero-filled buffer can be transferred to the read worker.
+    // Leave room to detect growth and cap reads even when the file changes.
+    let bytes = Buffer.alloc(stats.size + 1);
+    let total = 0;
     while (total <= MAX_DOCUMENT_BYTES) {
       signal?.throwIfAborted();
-      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_DOCUMENT_BYTES + 1 - total));
-      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      if (total === bytes.length) {
+        const grown = Buffer.alloc(Math.min(MAX_DOCUMENT_BYTES + 1, Math.max(FILE_READ_CHUNK_BYTES, bytes.length * 2)));
+        bytes.copy(grown);
+        bytes = grown;
+      }
+      const { bytesRead } = await file.read(bytes, total, Math.min(FILE_READ_CHUNK_BYTES, bytes.length - total), null);
       if (!bytesRead) break;
-      chunks.push(chunk.subarray(0, bytesRead)); total += bytesRead;
+      total += bytesRead;
     }
     signal?.throwIfAborted();
     if (total > MAX_DOCUMENT_BYTES || (await file.stat()).size > MAX_DOCUMENT_BYTES)
       throw new Error("Document must be a regular file <= 20 MiB.");
-    return Buffer.concat(chunks, total);
+    return bytes.subarray(0, total);
   } finally { await file.close(); }
 }
-async function safeReplace(path: string, bytes: Buffer, source: Buffer, sourceHash: string): Promise<string> {
+async function documentSourceMatches(path: string, source: Buffer): Promise<boolean> {
+  const file = await open(path, "r");
+  try {
+    const stats = await file.stat();
+    if (!stats.isFile() || stats.size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    if (stats.size !== source.length) return false;
+    const chunk = Buffer.alloc(Math.min(FILE_READ_CHUNK_BYTES, source.length + 1));
+    let offset = 0;
+    for (;;) {
+      const { bytesRead } = await file.read(chunk, 0, chunk.length, null);
+      if (!bytesRead) break;
+      const end = offset + bytesRead;
+      if (!chunk.subarray(0, bytesRead).equals(source.subarray(offset, end))) return false;
+      offset = end;
+    }
+    const size = (await file.stat()).size;
+    if (size > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    return offset === source.length && size === source.length;
+  } finally { await file.close(); }
+}
+async function safeReplace(path: string, bytes: Buffer, source: Buffer): Promise<string> {
   if (bytes.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
   const tag = randomUUID();
   const temp = join(dirname(path), `.${basename(path)}.${tag}.tmp`);
@@ -126,7 +157,7 @@ async function safeReplace(path: string, bytes: Buffer, source: Buffer, sourceHa
     // Back up the parsed source, rather than a potentially newer external version.
     await writeFile(backup, source, { flag: "wx" });
     backupCreated = true;
-    if (sha256(await loadDocumentSource(path)) !== sourceHash) throw new Error("Document changed since read; no write performed.");
+    if (!(await documentSourceMatches(path, source))) throw new Error("Document changed since read; no write performed.");
     // Portable last-check/rename, not an OS atomic compare-and-swap against external writers.
     await rename(temp, path);
   } catch (error) {
@@ -169,7 +200,6 @@ function readCursor(input: DocumentInput, sourceHash: string, scope: string): Po
 function makeCursor(sourceHash: string, scope: string, position: Position): string {
   return Buffer.from(JSON.stringify({ v: 1, sha256: sourceHash, query: scope, position } satisfies Cursor)).toString("base64url");
 }
-function completion(next: string | null) { return { complete: next === null, truncated: next !== null, next_cursor: next }; }
 interface Selection { firstRow: number; lastRow: number; firstColumn: number; lastColumn: number }
 function address(value: string): { row: number; column: number; address: string } {
   const match = /^([A-Z]{1,3})([1-9]\d{0,6})$/i.exec(value);
@@ -191,6 +221,7 @@ function validateEditValue(edit: DocumentCellEdit): void {
   if (typeof edit.value !== "string" && typeof edit.value !== "number" && typeof edit.value !== "boolean") throw new Error("Cell value must be a string, finite number or boolean.");
   if (typeof edit.value === "number" && !Number.isFinite(edit.value)) throw new Error("Cell value must be finite.");
   if (typeof edit.value === "string" && edit.value.length > 32767) throw new Error("Cell strings must be <= 32767 UTF-16 characters.");
+  if (typeof edit.value === "string" && /[\uD800-\uDFFF]/u.test(edit.value)) throw new Error("Cell strings must contain well-formed Unicode; no write performed.");
   if (edit.expected !== undefined && (typeof edit.expected !== "string" || edit.expected.length > 131072)) throw new Error("Cell expected must be a string <= 131072 characters.");
 }
 /** Project supplementary Unicode text with its sheet/cell/property identity, ignoring unrelated model normalization. */
@@ -211,13 +242,71 @@ function nonBmpProjection(workbook: ExcelJS.Workbook): string | null {
   });
   return entries ? hash.digest("hex") : null;
 }
+function invalidExcelXml(name: string, detail: string): Error {
+  return new Error(`Invalid XLSX XML encoding in ${JSON.stringify(name.slice(0, 256))}: ${detail}; no write performed.`);
+}
+
+/** Decode once, as JSZip inflates the part. Keep code units across chunk boundaries. */
+async function decodeExcelXml(source: Readable, name: string): Promise<string> {
+  let prefix: Buffer | undefined, decoder: TextDecoder | undefined;
+  const text: string[] = [];
+  try {
+    // pipeline adapts JSZip's legacy Node stream and aborts it on a decoder error.
+    await pipeline(source, async chunks => {
+      for await (const bytes of chunks as AsyncIterable<Buffer>) {
+        if (!bytes.length) continue;
+        let chunk = bytes;
+        if (!decoder) {
+          if (prefix) chunk = Buffer.concat([prefix, chunk]);
+          if (chunk.length < 2) { prefix = chunk; continue; }
+          const bom = chunk.readUInt16BE(0);
+          const encoding = bom === 0xfffe ? "utf-16le" : bom === 0xfeff ? "utf-16be" : "utf-8";
+          decoder = new TextDecoder(encoding, { fatal: true });
+        }
+        text.push(decoder.decode(chunk, { stream: true }));
+      }
+      if (decoder) text.push(decoder.decode());
+      else if (prefix) text.push(new TextDecoder("utf-8", { fatal: true }).decode(prefix));
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== "ERR_ENCODING_INVALID_ENCODED_DATA") throw error;
+    throw invalidExcelXml(name, `${decoder?.encoding ?? "utf-8"} contains malformed bytes`);
+  }
+  const xml = text.join("");
+  const declaration = xml.match(/^<\?xml(?=[ \t\r\n])[^?]*\?>/)?.[0];
+  const declared = declaration?.match(/\bencoding\s*=\s*(["'])([^"']+)\1/i);
+  const isUtf16 = decoder?.encoding.startsWith("utf-16") ?? false;
+  if (declared && declared[2].toLowerCase() !== (isUtf16 ? "utf-16" : "utf-8"))
+    throw invalidExcelXml(name, "unsupported declaration or mismatch with byte order mark");
+  // Themes are retained as XML strings and emitted as UTF-8. Align their declaration.
+  if (isUtf16 && declared && declaration) {
+    const normalized = declaration.replace(declared[0], 'encoding="UTF-8"');
+    return normalized + xml.slice(declaration.length);
+  }
+  return xml;
+}
+
+async function loadWorkbook(workbook: ExcelJS.Workbook, bytes: Uint8Array, strictEdit = false): Promise<ExcelJS.Workbook> {
+  // The pinned loader calls the hook on ZIP XML bytes before any tolerant conversion.
+  let decoded = false;
+  const options: (Partial<ExcelJS.XlsxReadOptions> & {
+    alinkDecodeXmlEntry(source: Readable, name: string): Promise<string>;
+  }) | undefined = strictEdit ? {
+    alinkDecodeXmlEntry: async (source: Readable, name: string) => {
+      decoded = true;
+      return decodeExcelXml(source, name);
+    },
+  } : undefined;
+  await workbook.xlsx.load(bytes as unknown as ArrayBuffer, options);
+  if (strictEdit && !decoded) throw new Error("XLSX write protection could not verify source XML; no write performed.");
+  return workbook;
+}
 async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash: string, metrics: DocumentPrepareMetrics): Promise<PreparedBody> {
   if (input.action === "pdf_append_blank") throw new Error("pdf_append_blank applies only to PDF.");
   if (input.action === "text_replace") throw new Error("Use cell_set or cells_set to edit XLSX; bulk text_replace is unsupported.");
   const parseStart = performance.now();
   const { default: ExcelJS } = await import("exceljs");
-  const workbook = new ExcelJS.Workbook();
-  await workbook.xlsx.load(new Uint8Array(bytes).buffer);
+  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes, true);
   metrics.parse_ms += performance.now() - parseStart;
   const worksheet = input.sheet ? workbook.getWorksheet(input.sheet) : workbook.worksheets[0];
   if (!worksheet) throw new Error("Worksheet not found.");
@@ -243,15 +332,15 @@ async function prepareExcelEdit(input: DocumentInput, bytes: Buffer, sourceHash:
     for (const item of checked) item.sheet.getCell(item.target.address).value = item.edit.value;
     const unicodeProjection = nonBmpProjection(workbook);
     const serializeStart = performance.now();
-    const output = Buffer.from(await workbook.xlsx.writeBuffer());
+    const encoded = await workbook.xlsx.writeBuffer();
+    const output = Buffer.isBuffer(encoded) ? encoded : Buffer.from(encoded);
     metrics.serialize_ms += performance.now() - serializeStart;
     if (output.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
     if (unicodeProjection) {
       // ExcelJS/JSZip can split a surrogate pair while serializing long XML strings.
       // Verify only documents at risk; ordinary BMP workbooks retain one parse/save.
       const verifyStart = performance.now();
-      const verified = new ExcelJS.Workbook();
-      await verified.xlsx.load(new Uint8Array(output).buffer);
+      const verified = await loadWorkbook(new ExcelJS.Workbook(), output, true);
       metrics.parse_ms += performance.now() - verifyStart;
       if (nonBmpProjection(verified) !== unicodeProjection)
         throw new Error("XLSX Unicode integrity check failed after serialization; no write performed.");
@@ -268,11 +357,22 @@ interface ExcelCellSnapshot { readonly address: string; readonly json: string; r
 interface ExcelRowSnapshot { readonly cellCount: number; readonly cells: Readonly<Record<number, ExcelCellSnapshot>> }
 interface ExcelLazyRow { readonly cellCount: number; readonly getCell: (column: number) => ExcelCellSnapshot | undefined; readonly getValues: () => unknown[] }
 type ExcelRowView = ExcelRowSnapshot | ExcelLazyRow;
-interface ExcelSheetSnapshot { readonly name: string; readonly rowCount: number; readonly columnCount: number; readonly rows: Readonly<Record<number, ExcelRowSnapshot>> }
+interface ExcelSheetSnapshot {
+  readonly name: string; readonly rowCount: number; readonly columnCount: number;
+  readonly rows: Readonly<Record<number, ExcelRowSnapshot>>; readonly rowNumbers?: readonly number[];
+}
 interface ExcelReadSnapshot { readonly format: "xlsx"; readonly sheets: readonly ExcelSheetSnapshot[] }
 interface ExcelLazySheet { readonly name: string; readonly rowCount: number; readonly columnCount: number; readonly getRow: (row: number) => ExcelLazyRow | undefined }
 interface ExcelTransientView { readonly format: "xlsx-transient"; readonly sheets: readonly ExcelLazySheet[] }
 type ExcelReadView = ExcelReadSnapshot | ExcelTransientView;
+function firstExcelRowAtOrAfter(rows: readonly number[], first: number): number {
+  let lo = 0, hi = rows.length;
+  while (lo < hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    if (rows[mid] < first) lo = mid + 1; else hi = mid;
+  }
+  return lo;
+}
 function excelRow(sheet: ExcelSheetSnapshot | ExcelLazySheet, row: number): ExcelRowView | undefined {
   return "rows" in sheet ? sheet.rows[row] : sheet.getRow(row);
 }
@@ -281,7 +381,7 @@ function excelCell(row: ExcelRowView, column: number): ExcelCellSnapshot | undef
 }
 async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelReadView> {
   const { default: ExcelJS } = await import("exceljs");
-  const workbook = new ExcelJS.Workbook(); await workbook.xlsx.load(new Uint8Array(bytes).buffer);
+  const workbook = await loadWorkbook(new ExcelJS.Workbook(), bytes);
   const transient = (): ExcelTransientView => ({ format: "xlsx-transient", sheets: workbook.worksheets.map(sheet => ({
     name: sheet.name, rowCount: sheet.rowCount, columnCount: sheet.columnCount,
     getRow: rowNumber => {
@@ -305,10 +405,12 @@ async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelRea
   } catch (error) { if (error === exceeded) return transient(); throw error; }
   let accounted = documentSnapshotBytes({ format: "xlsx", sheets: [] });
   const sheets: ExcelSheetSnapshot[] = [];
+  const sparseCandidates: { sheetIndex: number; populated: number }[] = [];
   try {
     workbook.worksheets.forEach((sheet, sheetIndex) => {
       const rows: Record<number, ExcelRowSnapshot> = {};
       const projection = { name: sheet.name, rowCount: sheet.rowCount, columnCount: sheet.columnCount, rows };
+      let populated = 0;
       accounted += 24 + String(sheetIndex).length * 2 + documentSnapshotBytes(projection);
       if (accounted > budget) throw exceeded;
       sheet.eachRow((row, rowNumber) => {
@@ -324,10 +426,25 @@ async function extractExcelView(bytes: Buffer, budget: number): Promise<ExcelRea
           cells[column] = projected;
         });
         rows[rowNumber] = projectedRow;
+        populated++;
       });
+      if (populated && sheet.rowCount >= 1024 && populated * 4 < sheet.rowCount) sparseCandidates.push({ sheetIndex, populated });
       sheets.push(projection);
     });
   } catch (error) { if (error === exceeded) return transient(); throw error; }
+  // Prefer a cacheable projection over an index: add optional indexes only after
+  // every sheet fits. Bound allocation conservatively by the largest key length,
+  // then account the actual retained array as part of the immutable snapshot.
+  for (const { sheetIndex, populated } of sparseCandidates) {
+    const keyCost = 24 + "rowNumbers".length * 2;
+    const maxIndexBytes = 32 + populated * (32 + String(populated - 1).length * 2);
+    if (accounted + keyCost + maxIndexBytes > budget) continue;
+    const sheet = sheets[sheetIndex];
+    // XLSX row numbers are integer object keys; enumeration is ascending.
+    const rowNumbers = Object.keys(sheet.rows).map(Number);
+    accounted += keyCost + documentSnapshotBytes(rowNumbers);
+    sheets[sheetIndex] = { ...sheet, rowNumbers };
+  }
   return { format: "xlsx", sheets };
 }
 function excelRowValues(row: ExcelRowView): unknown[] {
@@ -347,21 +464,21 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
   const nextCursor = (index: number, row: number, column: number, offset = 0) => makeCursor(sourceHash, scope, { index, row, column, offset });
   // Preserve the original small-result row.values shape. Continuations opt into explicit cell records.
   if (input.action === "inspect" && !input.paged && !input.range && !input.cursor) {
-    const rows: Array<{ row: number; cells: unknown[] }> = [];
-    const budget = new DocumentArrayReplyBudget({ ...base, format: "rows" }, "rows");
-    let next: string | null = null;
-    for (let n = 1; n <= worksheet.rowCount; n++) {
+    const budget = new DocumentArrayReplyBudget<{ row: number; cells: unknown[] }>({ ...base, format: "rows" }, "rows");
+    const sparse = "rows" in worksheet ? worksheet.rowNumbers : undefined;
+    for (let i = 0, n = 1; n <= worksheet.rowCount; n++) {
+      if (sparse) {
+        if (i === sparse.length) break;
+        n = sparse[i++];
+      }
       const row = excelRow(worksheet, n);
       if (!row) continue;
       const candidate = { row: n, cells: excelRowValues(row) };
       const following = n < worksheet.rowCount ? nextCursor(0, n + 1, 1) : null;
-      if (!budget.tryAppend(candidate, following)) {
-        next = nextCursor(0, n, 1); break;
-      }
-      rows.push(candidate);
-      if (rows.length >= 40) { next = following; break; }
+      if (!budget.tryAppend(candidate, following)) return encode(budget.result(nextCursor(0, n, 1)));
+      if (budget.length >= 40) return encode(budget.result(following));
     }
-    return encode({ ...base, format: "rows", rows, ...completion(next) });
+    return encode(budget.result(null));
   }
   let index = position.index ?? 0;
   let rowNumber = position.row ?? firstSelection.firstRow;
@@ -374,14 +491,20 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
     || (offset > 0 && (rowNumber > initialBounds.lastRow || column > initialBounds.lastColumn)))
     throw new Error("XLSX cursor position is outside the selected range.");
   const key = input.action === "search" ? "matches" : "cells";
-  const entries: Array<Record<string, unknown>> = [];
   const outputBase = input.action === "inspect" ? { ...base, format: "cells", range: input.range ?? null } : base;
-  const budget = new DocumentArrayReplyBudget(outputBase, key);
+  const budget = new DocumentArrayReplyBudget<Record<string, unknown>>(outputBase, key);
   const find = input.action === "search" ? input.find!.toLowerCase() : undefined;
-  let next: string | null = null;
-  outer: for (; index < sheets.length; index++) {
+  for (; index < sheets.length; index++) {
     const sheet = sheets[index]; const bounds = selection(input.range, sheet);
-    for (; rowNumber <= bounds.lastRow; rowNumber++, column = bounds.firstColumn) {
+    // A short positional probe is cheaper than an index seek. Fragment
+    // continuations must validate their exact row, not skip to another one.
+    const sparse = !offset && bounds.lastRow - rowNumber >= 31 && "rows" in sheet ? sheet.rowNumbers : undefined;
+    for (let i = sparse ? firstExcelRowAtOrAfter(sparse, rowNumber) : 0; rowNumber <= bounds.lastRow; rowNumber++, column = bounds.firstColumn) {
+      if (sparse) {
+        if (i === sparse.length || sparse[i] > bounds.lastRow) break;
+        if (sparse[i] !== rowNumber) column = bounds.firstColumn;
+        rowNumber = sparse[i++];
+      }
       const row = excelRow(sheet, rowNumber);
       if (!row) { if (offset) throw new Error("Invalid XLSX fragment cursor."); continue; }
       for (; column <= Math.min(bounds.lastColumn, row.cellCount); column++) {
@@ -391,37 +514,30 @@ function readExcelSnapshot(workbook: ExcelReadView, input: DocumentInput, source
         if (find && !cell.text.toLowerCase().includes(find)) { if (offset) throw new Error("Invalid XLSX fragment cursor."); continue; }
         const identity = { sheet: sheet.name, cell: cell.address };
         const following = nextCursor(index, rowNumber, column + 1);
-        const full = { ...identity, value };
-        if (!offset && budget.tryAppend(full, following)) {
-          entries.push(full);
-        } else if (entries.length && !offset) {
-          next = nextCursor(index, rowNumber, column); break outer;
-        } else {
+        if (offset || !budget.tryAppend({ ...identity, value }, following)) {
+          if (budget.length && !offset) return encode(budget.result(nextCursor(index, rowNumber, column)));
           const encoded = input.action === "search" ? JSON.stringify(cell.text) : cell.json;
           const fragment = pageDocumentText(encoded, offset, (text, end, total) => {
             const more = end < total ? nextCursor(index, rowNumber, column, end) : following;
-            return { ...outputBase, [key]: [...entries, { ...identity, value_encoding: "json", value_fragment: text,
-              value_offset: offset, value_end: end, value_codepoints: total, value_complete: end === total }], ...completion(more) };
+            return budget.result(more, { ...identity, value_encoding: "json", value_fragment: text,
+              value_offset: offset, value_end: end, value_codepoints: total, value_complete: end === total });
           });
           // A fragment page always terminates here, allowing exact reconstruction by cell/address.
           return encode(fragment);
         }
         offset = 0;
-        if (entries.length >= (input.action === "search" ? 60 : 200)) { next = following; break outer; }
+        if (budget.length >= (input.action === "search" ? 60 : 200)) return encode(budget.result(following));
       }
     }
     rowNumber = index + 1 < sheets.length ? selection(input.range, sheets[index + 1]).firstRow : 1;
     column = index + 1 < sheets.length ? selection(input.range, sheets[index + 1]).firstColumn : 1;
   }
-  return encode({ ...outputBase, [key]: entries, ...completion(next) });
+  return encode(budget.result(null));
 }
 function docxParts(zip: PizZip): string[] {
   return Object.keys(zip.files).filter(name => name === "word/document.xml" || /^word\/(header|footer)\d+\.xml$/.test(name));
 }
-function xmlText(xml: string): string {
-  if (xml.length > MAX_XML_CHARS) throw new Error("Document XML is too large.");
-  return [...xml.matchAll(/<w:t(?:\s[^>]*)?>([\s\S]*?)<\/w:t>/g)].map(m => unescapeXml(m[1])).join("");
-}
+const WORD_TEXT_RUN = /(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g;
 function checkedDocxParts(zip: PizZip): Map<string, string> {
   let expandedBytes = 0;
   // Check ZIP metadata before inflating XML, then check the actual decoded bytes too.
@@ -449,12 +565,15 @@ interface WordReadSnapshot {
 async function extractWordSnapshot(bytes: Buffer): Promise<WordReadSnapshot> {
   const { default: PizZip } = await import("pizzip");
   const zip = new PizZip(bytes); const parts = checkedDocxParts(zip);
-  const extracted = [...parts].map(([name, xml]) => { const text = xmlText(xml); return { name, text, index: buildDocumentTextIndex(text) }; });
+  const extracted = Array.from(parts, ([name, xml]) => {
+    const text = Array.from(xml.matchAll(WORD_TEXT_RUN), match => unescapeXml(match[2])).join("");
+    return { name, text, index: buildDocumentTextIndex(text) };
+  });
   return { format: "docx", parts: extracted, textIndex: buildJoinedDocumentTextIndex(extracted) };
 }
 function readWordSnapshot(snapshot: WordReadSnapshot, input: DocumentInput, sourceHash: string, scope: string, position: Position, encode: typeof encodeDocumentResult): string {
-  const parts = snapshot.parts.map(part => part.name);
   if (input.action === "inspect") {
+    const parts = snapshot.parts.map(part => part.name);
     const offset = position.offset ?? 0;
     return encode(pageDocumentTextView({ codepoints: snapshot.textIndex.codepoints,
       slice: (start, end) => sliceJoinedDocumentText(snapshot.parts, snapshot.textIndex, start, end) }, offset, (page, end, total) => ({ source_sha256: sourceHash, parts, text: page,
@@ -462,20 +581,21 @@ function readWordSnapshot(snapshot: WordReadSnapshot, input: DocumentInput, sour
   }
   const find = requireNonempty(input.find, "find");
   if (input.action === "search") {
-    const hits: string[] = []; let next: string | null = null;
+    const budget = new DocumentArrayReplyBudget<string>({ source_sha256: sourceHash, query: find }, "parts");
     const start = position.index ?? 0;
+    const { parts } = snapshot;
     if (start > parts.length) throw new Error("Invalid DOCX cursor position.");
     for (let i = start; i < parts.length; i++) {
-      if (!snapshot.parts[i].text.includes(find)) continue;
+      const part = parts[i];
+      if (!part.text.includes(find)) continue;
       const following = i + 1 < parts.length ? makeCursor(sourceHash, scope, { index: i + 1 }) : null;
-      if (!fitsDocumentResult({ source_sha256: sourceHash, query: find, parts: [...hits, parts[i]], ...completion(following) })) {
-        if (!hits.length) throw new Error("Document metadata exceeds the response limit.");
-        next = makeCursor(sourceHash, scope, { index: i }); break;
+      if (!budget.tryAppend(part.name, following)) {
+        if (!budget.length) throw new Error("Document metadata exceeds the response limit.");
+        return encode(budget.result(makeCursor(sourceHash, scope, { index: i })));
       }
-      hits.push(parts[i]);
-      if (hits.length >= 60) { next = following; break; }
+      if (budget.length >= 60) return encode(budget.result(following));
     }
-    return encode({ source_sha256: sourceHash, query: find, parts: hits, ...completion(next) });
+    return encode(budget.result(null));
   }
   throw new Error("Unsupported DOCX read action.");
 }
@@ -489,7 +609,7 @@ async function prepareWordEdit(input: DocumentInput, bytes: Buffer, sourceHash: 
   if (input.replacement === undefined || input.replacement.length > 2_000) throw new Error("replacement is required, <= 2000 characters.");
   let count = 0;
   for (const [part, xml] of xmlParts) {
-    const changed = xml.replace(/(<w:t(?:\s[^>]*)?>)([\s\S]*?)(<\/w:t>)/g, (_all, start: string, value: string, end: string) => {
+    const changed = xml.replace(WORD_TEXT_RUN, (_all, start: string, value: string, end: string) => {
       const decoded = unescapeXml(value);
       if (!decoded.includes(find)) return start + value + end;
       count += decoded.split(find).length - 1;
@@ -507,9 +627,9 @@ async function preparePDFEdit(input: DocumentInput, bytes: Buffer, sourceHash: s
   if (input.action !== "pdf_append_blank") throw new Error("PDF in-place editing is not supported; use a PDF-specific page workflow.");
   const parseStart = performance.now();
   const { PDFDocument } = await import("pdf-lib");
-  const pdf = await PDFDocument.load(new Uint8Array(bytes)); pdf.addPage();
+  const pdf = await PDFDocument.load(new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)); pdf.addPage();
   metrics.parse_ms += performance.now() - parseStart;
-  const serializeStart = performance.now(); const output = Buffer.from(await pdf.save());
+  const serializeStart = performance.now(); const output = await pdf.save();
   metrics.serialize_ms += performance.now() - serializeStart;
   return { kind: "write", output, sourceHash, response: { pages: pdf.getPageCount() } };
 }
@@ -567,26 +687,26 @@ export class NativeDocumentProcessor {
     this.retain(key, view.format === "xlsx" ? view : { format: "xlsx-bypass" });
     return view;
   }
-  /** Pure preparation: all input bytes come from the host; no filesystem reads or writes occur here. */
-  async prepare(path: string, input: DocumentInput, source: Uint8Array): Promise<DocumentPreparedResult> {
+  /** The caller grants exclusive use of these bytes until preparation settles. */
+  async prepare(path: string, input: DocumentInput, bytes: Buffer): Promise<DocumentPreparedResult> {
     if (this.closed) throw new Error("Native document processor is closed.");
     validateDocumentInputSize(input);
     const ext = extname(path).toLowerCase(); input = { ...input, path };
     if (![".xlsx", ".docx", ".pdf"].includes(ext)) throw new Error("Supported document extensions: .xlsx, .docx, .pdf.");
-    if (source.byteLength > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
+    if (bytes.length > MAX_DOCUMENT_BYTES) throw new Error("Document must be a regular file <= 20 MiB.");
     if (input.expected_sha256 !== undefined && !/^[a-f\d]{64}$/i.test(input.expected_sha256)) throw new Error("expected_sha256 must be a 64-character SHA-256 hex digest.");
-    if (isEdit(input.action) && input.cursor) throw new Error("Read cursors cannot be used for document edits.");
+    const edit = isDocumentEdit(input.action);
+    if (edit && input.cursor) throw new Error("Read cursors cannot be used for document edits.");
     if (ext !== ".xlsx" && (input.range !== undefined || input.paged !== undefined)) throw new Error("range/paged apply only to XLSX.");
     if (ext !== ".pdf" && (input.page_start !== undefined || input.page_end !== undefined)) throw new Error("page_start/page_end apply only to PDF.");
     const metrics: DocumentPrepareMetrics = { hash_ms: 0, parse_ms: 0, serialize_ms: 0, cache_hit: false,
       cache_bytes: 0, cache_entries: 0, cache_hits: 0, cache_misses: 0 };
-    // Own the bytes while asynchronous parsers run; caller mutation cannot change a hashed snapshot.
-    const bytes = Buffer.from(source); const hashStart = performance.now(); const sourceHash = sha256(bytes);
+    const hashStart = performance.now(); const sourceHash = sha256(bytes);
     metrics.hash_ms = performance.now() - hashStart;
     if (input.expected_sha256 && input.expected_sha256.toLowerCase() !== sourceHash) throw new Error("Document SHA-256 changed; no write performed.");
     const scope = cursorScope(path, input); const position = readCursor(input, sourceHash, scope);
     let prepared: PreparedBody;
-    if (isEdit(input.action)) {
+    if (edit) {
       // A cached readonly projection is never suitable as an editable workbook/ZIP/PDF.
       prepared = ext === ".xlsx" ? await prepareExcelEdit(input, bytes, sourceHash, metrics)
         : ext === ".docx" ? await prepareWordEdit(input, bytes, sourceHash, metrics) : await preparePDFEdit(input, bytes, sourceHash, metrics);
@@ -631,10 +751,12 @@ export class NativeDocumentProcessor {
   close(): void { this.closed = true; this.snapshots.clear(); }
 }
 /** Host-only write boundary. Preparation may run in a worker; finalization never uses a parser/cache. */
-export async function finalizeDocumentOperation(path: string, prepared: DocumentPreparedResult, source: Buffer): Promise<string> {
-  if (prepared.kind === "read") return prepared.result;
+export async function finalizeDocumentOperation(path: string, prepared: Extract<DocumentPreparedResult, { kind: "write" }>,
+  source: Buffer): Promise<string> {
   if (source.length > MAX_DOCUMENT_BYTES || sha256(source) !== prepared.sourceHash) throw new Error("Prepared document does not match its source bytes; no write performed.");
-  const output = Buffer.from(prepared.output); if (output.length > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
+  const { buffer, byteOffset, byteLength } = prepared.output;
+  if (byteLength > MAX_DOCUMENT_BYTES) throw new Error("Modified document exceeds the 20 MiB limit.");
+  const output = buffer instanceof ArrayBuffer ? Buffer.from(buffer, byteOffset, byteLength) : Buffer.from(prepared.output);
   const currentHash = sha256(output);
   const response = (backup: string): string => {
     const full: Record<string, unknown> = { ...prepared.response, source_sha256: prepared.sourceHash, current_sha256: currentHash, backup };
@@ -645,11 +767,5 @@ export async function finalizeDocumentOperation(path: string, prepared: Document
   };
   // Validate the exact-length backup path before a write, so oversized response metadata cannot fail after replacement.
   response(join(dirname(path), basename(path) + ".00000000-0000-0000-0000-000000000000.bak"));
-  const backup = await safeReplace(path, output, source, prepared.sourceHash); return response(backup);
-}
-const defaultDocumentProcessor = new NativeDocumentProcessor();
-export async function operateDocument(path: string, input: DocumentInput): Promise<string> {
-  const source = await loadDocumentSource(path);
-  const prepared = await defaultDocumentProcessor.prepare(path, input, source);
-  return finalizeDocumentOperation(path, prepared, source);
+  const backup = await safeReplace(path, output, source); return response(backup);
 }

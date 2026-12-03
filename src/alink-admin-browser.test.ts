@@ -92,6 +92,10 @@ test("Alink real browser edits roots and Agent settings", { skip: !browser, time
   await waitFor("!!document.getElementById('owner')");
   await evaluate("document.getElementById('owner').value=" + JSON.stringify(config.oauth.ownerToken) + ";document.getElementById('login').click()");
   await waitFor("!document.getElementById('panel').hidden");
+  await waitFor("document.getElementById('installedVersion').textContent.length>0");
+  assert.match(await evaluate("document.getElementById('mcpListener').textContent"), new RegExp(":" + mcpPort + "$"));
+  assert.match(await evaluate("document.getElementById('adminListener').textContent"), new RegExp(":" + address.port + "$"));
+  assert.equal(await evaluate("document.getElementById('macRecovery').hidden"), process.platform !== "darwin");
   await evaluate("document.getElementById('addRoot').click();document.querySelector('[data-root-path]').value=" + JSON.stringify(allowed));
   await evaluate("document.querySelector('#roots input[value=write]').checked=true;document.querySelector('#tools input[value=exec_command]').checked=false");
   await evaluate("document.querySelector('[data-id=codex] details button').click();document.querySelector('[data-id=codex] [data-env-name]').value='BROWSER_FIXTURE';document.querySelector('[data-id=codex] [data-env-value]').value='test-only';document.getElementById('save').click()");
@@ -102,6 +106,9 @@ test("Alink real browser edits roots and Agent settings", { skip: !browser, time
   assert.ok(!saved.tools.liteAllowedTools?.includes("exec_command"));
   assert.equal(saved.subagents.providers.find(p => p.id === "codex")?.env?.BROWSER_FIXTURE, "test-only");
   assert.equal(await evaluate("document.querySelector('[data-id=codex] [data-env-value]').value"), "");
+  assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
+  await rpc("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 1, mobile: true });
+  await waitFor("window.innerWidth===390");
   assert.equal(await evaluate("document.documentElement.scrollWidth <= window.innerWidth"), true);
   await evaluate("window.confirm=()=>true;document.getElementById('serviceRestart').click()");
   await waitFor("!document.getElementById('serviceRestart').disabled && document.getElementById('pendingState').textContent.includes('已应用')");

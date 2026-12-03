@@ -1,14 +1,14 @@
 import * as z from "zod/v4";
 import { createHash } from "node:crypto";
 import { stat } from "node:fs/promises";
-import { isAbsolute } from "node:path";
-import { canonicalPathIdentity, resolveCanonicalAllowedPath, resolvePathInsideCanonicalRoot } from "../roots.js";
-import { authorizeLitePath } from "../alink-root-policy.js";
-import { documentReply, type DocumentInput } from "../native-documents.js";
-import { NativeDocumentExecutor } from "../native-document-executor.js";
-import { NativeDocumentJobs, documentJobCaller } from "../native-document-jobs.js";
+import { isAbsolute, resolve } from "node:path";
+import { AccessDeniedError, canonicalPathIdentity, isPathInsideRoot, resolveAllowedPath, resolveCanonicalAllowedPath, resolvePathInsideCanonicalRoot } from "../roots.js";
+import { authorizeLitePath, type LitePermission } from "../alink-root-policy.js";
+import { documentReply, isDocumentEdit, type DocumentInput } from "../native-documents.js";
+import type { NativeDocumentExecutor } from "../native-document-executor.js";
+import { documentJobCaller, type NativeDocumentJobs } from "../native-document-jobs.js";
 import { compactReplyOption, resultOutputSchema, runLoggedToolOperation } from "./shared.js";
-import { workspaceIdDescription, type ToolRegistrationContext } from "./types.js";
+import type { ToolRegistrationContext } from "./types.js";
 
 const cellValue = z.union([z.string().max(32767), z.number().finite(), z.boolean()]);
 const cellEdit = z.object({
@@ -20,27 +20,19 @@ const cellEdit = z.object({
 type DocumentToolArgs = Omit<DocumentInput, "path" | "action"> & {
   action: DocumentInput["action"] | "status" | "result" | "cancel";
   path?: string;
-  workspace_id?: string;
-  cwd?: string;
+  cwd: string;
   operation_id?: string;
   request_key?: string;
   wait_ms?: number;
   compact?: boolean;
 };
-export function registerNativeDocumentTools({ server, config, workspaces, processSessions }: Omit<ToolRegistrationContext,"workspaces"> & Partial<Pick<ToolRegistrationContext,"workspaces">>,
-  documents = new NativeDocumentExecutor(), jobs?: NativeDocumentJobs): NativeDocumentExecutor {
-  const manager = jobs ?? new NativeDocumentJobs({ stateDir: config.stateDir });
-  const lite = config.toolMode === "lite";
-  if (!jobs) {
-    const closeExecutor = documents.close.bind(documents); let closing: Promise<void> | undefined;
-    documents.close = () => closing ??= (async () => { await manager.close(); await closeExecutor(); })();
-  }
+export function registerNativeDocumentTools({ server, config, processSessions }: ToolRegistrationContext,
+  documents: NativeDocumentExecutor, manager: NativeDocumentJobs): void {
   server.registerTool("document_tool", {
     title: "Native Excel, Word and PDF operations",
     description: "Inspect/search XLSX, DOCX and PDF; edit up to 1000 XLSX cells, DOCX text runs, or append a blank PDF page. Returns existing fast results within about 1 second; slower work continues independently of HTTP disconnection and returns operation_id for status/result/cancel. Use a stable request_key for writes and retry only the same input/key: unknown or interrupted writes require file/backup inspection, never blind replay. Losing the first reply without a request_key can lose the operation_id. Edits create one backup and recheck source SHA before replacement (portable last-check/rename, not atomic CAS). Read pagination and the 48 KiB serialized MCP reply bound remain supported.",
     inputSchema: {
-      ...(lite ? { cwd: z.string().describe("Authorized absolute working directory.") }
-        : { workspace_id: z.string().describe(workspaceIdDescription) }),
+      cwd: z.string().describe("Authorized absolute working directory."),
       compact: compactReplyOption,
       action: z.enum(["inspect", "search", "cell_set", "cells_set", "text_replace", "pdf_append_blank", "status", "result", "cancel"]),
       path: z.string().min(1).optional().describe("Existing workspace .xlsx, .docx or .pdf for a new operation; status/result/cancel reauthorize the stored path."),
@@ -63,22 +55,28 @@ export function registerNativeDocumentTools({ server, config, workspaces, proces
     },
     outputSchema: resultOutputSchema({ durable: z.boolean().describe("Local job/receipt persistence is confirmed; this does not acknowledge host delivery.") }, true),
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false },
-  }, async ({ workspace_id, cwd, operation_id, request_key, wait_ms, compact, ...input }: DocumentToolArgs,
+  }, async ({ cwd, operation_id, request_key, wait_ms, compact, ...input }: DocumentToolArgs,
     extra: Parameters<typeof documentJobCaller>[0] & { signal?: AbortSignal }) => {
     const started = performance.now();
     const callerId = documentJobCaller(extra);
     const getScope = async () => {
-      if (!lite) {
-        if (!workspace_id || !workspaces) throw new Error("workspace_id is required.");
-        const registry = workspaces;
-        const workspace = await registry.getWorkspace(workspace_id);
-        return { id: workspace.id, root: workspace.root, resolvePath: (path: string) => registry.resolvePath(workspace, path) };
-      }
-      if (!cwd || !isAbsolute(cwd)) throw new Error("An absolute cwd is required.");
+      if (!isAbsolute(cwd)) throw new Error("An absolute cwd is required.");
       const root = await resolveCanonicalAllowedPath(cwd, cwd, config.allowedRoots);
       if (!(await stat(root)).isDirectory()) throw new Error("cwd must be a directory.");
       const id = "lite-doc-" + createHash("sha256").update(JSON.stringify([callerId, canonicalPathIdentity(root)])).digest("hex");
       return { id, root, resolvePath: (path: string) => resolvePathInsideCanonicalRoot(path, root, root, root) };
+    };
+    const authorizeDocument = async (root: string, path: string, permissions: readonly LitePermission[]) => {
+      const scopedPath = resolveAllowedPath(path, root, [root]);
+      if (scopedPath === resolve(cwd, path)) {
+        const authorized = await authorizeLitePath(config, path, cwd, permissions);
+        if (!isPathInsideRoot(authorized, root)) throw new AccessDeniedError(`Path is outside allowed roots: ${path}`);
+        return authorized;
+      }
+      // A logical cwd alias and the canonical workspace path must agree.
+      const canonical = await resolvePathInsideCanonicalRoot(path, root, root, root);
+      if (await authorizeLitePath(config, path, cwd, permissions) !== canonical) throw new Error("Document path identity changed.");
+      return canonical;
     };
     const workspace = await getScope();
     const scope = { workspaceId: workspace.id, workspaceRoot: workspace.root, callerId };
@@ -88,28 +86,25 @@ export function registerNativeDocumentTools({ server, config, workspaces, proces
         const stored = await manager.lookup(operation_id, scope);
         // Reauthorize every result/cancel request; a job id or matching OAuth client alone is not path authority.
         const storedPath = await workspace.resolvePath(stored.path);
-        if (lite) await authorizeLitePath(config, storedPath, workspace.root, "read");
+        await authorizeLitePath(config, storedPath, workspace.root, "read");
         return manager.query(operation_id, scope, input.action, wait_ms ?? 0, extra.signal);
       }
       if (!input.path) throw new Error("path is required for a new document operation.");
-      const path = await workspace.resolvePath(input.path);
-      if (lite && await authorizeLitePath(config, input.path, cwd!, "read") !== path) throw new Error("Document path identity changed.");
+      const inputPath = input.path;
+      const edit = isDocumentEdit(input.action);
+      const permissions: readonly LitePermission[] = edit ? ["read", "write"] : ["read"];
+      const path = await authorizeDocument(workspace.root, inputPath, permissions);
       const args: DocumentInput = { ...input, action: input.action, path };
       extra.signal?.throwIfAborted();
-      const edit = input.action === "cell_set" || input.action === "cells_set" || input.action === "text_replace" || input.action === "pdf_append_blank";
-      if (lite && edit && await authorizeLitePath(config, input.path, cwd!, "write") !== path) throw new Error("Document path identity changed.");
-      if (lite && edit && !request_key) throw new Error("request_key is required for document mutations.");
+      if (edit && !request_key) throw new Error("request_key is required for document mutations.");
       return manager.submit({ scope, path, input: args, requestKey: request_key, waitMs: wait_ms, signal: extra.signal }, async (signal, onStage) => {
         const current = await getScope();
         if (current.root !== workspace.root) throw new Error("Document workspace root changed before execution.");
-        const currentPath = await current.resolvePath(path);
-        if (lite) {
-          if (currentPath !== path || await authorizeLitePath(config, input.path!, cwd!, "read") !== path)
-            throw new Error("Document path identity changed.");
-          if (edit && await authorizeLitePath(config, input.path!, cwd!, "write") !== path)
-            throw new Error("Document path identity changed.");
+        if (await authorizeDocument(current.root, inputPath, permissions) !== path) {
+          throw new Error("Document path identity changed.");
         }
         // The claim belongs to the full background execution, not to this short HTTP wait.
+        if (manager.managesWorkspaceClaims) return documents.execute(path, args, { signal, onStage });
         return edit ? processSessions.mutate(current.root, () => documents.execute(path, args, { signal, onStage }))
           : processSessions.readWorkspace(current.root, () => documents.execute(path, args, { signal, onStage }));
       });
@@ -118,5 +113,4 @@ export function registerNativeDocumentTools({ server, config, workspaces, proces
       structuredContent: { ...(compact ? {} : { result: reply.result }), operation_id: reply.operationId, durable: reply.durable },
       ...(reply.isError ? { isError: true } : {}) };
   });
-  return documents;
 }

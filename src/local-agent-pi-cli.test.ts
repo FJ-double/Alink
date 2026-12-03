@@ -27,16 +27,30 @@ const a=process.argv.slice(2),get=k=>a[a.indexOf(k)+1];
 const dir=get("--session-dir"), resumed=a.includes("--session"), id=resumed?path.basename(get("--session")).slice(8,-6):get("--session-id");
 const file=path.join(dir,"fixture_"+id+".jsonl");
 let turn=resumed?Number(fs.readFileSync(file,"utf8")):0;
+let active=false;
 if(!a.includes("--no-extensions")||!a.includes("--no-mcp")||get("--tools")!=="read,grep,find,ls")process.exit(8);
 const send=o=>process.stdout.write(JSON.stringify(o)+"\\n");
 rl.createInterface({input:process.stdin}).on("line",line=>{
  const q=JSON.parse(line),reply=data=>send({id:q.id,type:"response",success:true,data});
  if(q.type==="get_state")reply({sessionId:id,isStreaming:false});
  else if(q.type==="prompt"){
+  if(q.message==="hold"){active=true;reply({disposition:"started"});return;}
+  if(q.message==="oversized"){reply({disposition:"started"});process.stdout.write("x".repeat(8_000_001));return;}
+  if(q.message==="fragmented"){
+   reply({disposition:"started"});
+   const text="历🙂\\n".repeat(150_000);
+   const frame=Buffer.from(JSON.stringify({type:"message_end",message:{role:"assistant",content:[{type:"text",text}],stopReason:"stop"}})+"\\n");
+   const split=frame.indexOf(Buffer.from("🙂"))+2;
+   process.stdout.write(frame.subarray(0,split));
+   setImmediate(()=>{process.stdout.write(frame.subarray(split));send({type:"agent_settled",aborted:false});});
+   return;
+  }
   turn++;fs.writeFileSync(file,String(turn));reply({disposition:"started"});
   send({type:"message_end",message:{role:"assistant",content:[{type:"text",text:"intermediate"}],stopReason:"stop"}});
   send({type:"agent_end"});
   setTimeout(()=>{send({type:"message_end",message:{role:"assistant",content:[{type:"text",text:"reply:"+q.message}],stopReason:"stop"}});send({type:"agent_settled",aborted:false})},25);
+ }else if(q.type==="abort"&&active){
+  active=false;reply({});send({type:"agent_settled",aborted:true});
  }else if(q.type==="get_session_stats")reply({sessionId:id,tokens:{input:80*turn,output:20*turn,cacheRead:15*turn,cacheWrite:5*turn,total:120*turn}});
 });
 `);
@@ -66,11 +80,28 @@ rl.createInterface({input:process.stdin}).on("line",line=>{
   assert.equal(second.value.finalResponse,"reply:again");
   assert.equal(usage[1]?.total.totalTokens,240);
   assert.equal(usage[1]?.newThread,false);
+  const fragments = await nextRuntime.value.run({ ...input, prompt: "fragmented", providerSessionId: persistedId });
+  assert.ok(fragments.isOk(), JSON.stringify(fragments));
+  assert.equal(fragments.value.finalResponse, "历🙂\n".repeat(150_000));
+  let oversizedSettled = false;
+  const oversized = await nextRuntime.value.run({ ...input, prompt: "oversized", providerSessionId: persistedId },
+    { onProviderFinished: () => { oversizedSettled = true; } });
+  assert.ok(oversized.isErr());
+  assert.equal(oversizedSettled, false);
   assert.equal((await readdir(join(state,"pi-sessions"))).length,1);
   let dispatched=false;
   const missing=await nextRuntime.value.run({...input,providerSessionId:"00000000-0000-0000-0000-000000000000"},{onRequest:()=>{dispatched=true;}});
   assert.ok(missing.isErr());
   assert.equal(dispatched,false);
+  const cancelled = await nextRuntime.value.run({ ...input, prompt: "hold", providerSessionId: persistedId }, {
+    onControlReady: async control => {
+      assert.equal(control.providerThreadId, persistedId);
+      await control.interrupt();
+    },
+  });
+  assert.ok(cancelled.isErr());
+  assert.equal(cancelled.error.code, "PROVIDER_CANCELLED");
+  assert.equal(cancelled.error.retryable, false);
   await nextRuntime.value.close();
   assert.equal(piSessionUsage({sessionId:"other",tokens:{input:1,output:1,cacheRead:0,cacheWrite:0,total:2}},persistedId),undefined);
   assert.equal(piSessionUsage({sessionId:persistedId,tokens:{input:0,output:0,cacheRead:0,cacheWrite:0,total:0}},persistedId),undefined);
@@ -84,6 +115,7 @@ rl.createInterface({input:process.stdin}).on("line",line=>{
   registerLiteAgentTool({server,config,processSessions},{
     start:i=>manager.start(i),continue:(id,prompt,overrides,scope)=>manager.continue(id,prompt,overrides,scope),
     get:async(id,scope)=>manager.get(id,scope),list:async scope=>manager.list(scope),
+    wait:(ids,scope,timeout,options)=>manager.wait(ids,scope,timeout,options?.signal),
     control:i=>manager.control(i),cancelQueued:async(id,scope)=>manager.cancelQueued(id,scope)
   });
   const client=new Client({name:"fixture",version:"1"});

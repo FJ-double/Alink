@@ -2,9 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { documentReply, encodeDocumentResult, MAX_DOCUMENT_REPLY_BYTES } from "./native-document-replies.js";
-import { validateDocumentInputSize, type DocumentInput } from "./native-documents.js";
-import type { DocumentExecutionStage } from "./native-document-executor.js";
+import { isDocumentEdit, validateDocumentInputSize, type DocumentInput } from "./native-documents.js";
+import { DocumentCanceledBeforeCommitError, type DocumentExecutionStage } from "./native-document-executor.js";
 import { NativeDocumentJobStore } from "./native-document-job-store.js";
+import { acquireAlinkLifecycleLock } from "./alink-lifecycle-lock.js";
+import type { ProcessSessionManager } from "./process-sessions.js";
 
 export interface DocumentJobScope { workspaceId: string; workspaceRoot: string; callerId: string }
 export interface DocumentJobReply { operationId: string; result: string; durable: boolean; isError?: boolean }
@@ -14,9 +16,18 @@ interface RecordData {
   status: DocumentJobStatus; createdAt: number; updatedAt: number; expiresAt: number; resultExpiresAt?: number; result?: string;
   error?: string; cancelRequested?: boolean; resultExpired?: boolean; revision: number;
 }
-interface ActiveJob { controller: AbortController; done: Promise<void>; finish(): void }
+interface ActiveJob {
+  controller: AbortController;
+  done: Promise<void>;
+  finish(): void;
+  waiters: Set<() => void>;
+}
 export interface NativeDocumentJobsOptions {
   stateDir?: string;
+  workspaceClaims?: {
+    acquire(workspaceRoot: string, operationId: string, write: boolean): () => void;
+    recover(operationIds: readonly string[]): readonly string[];
+  };
   maxRecords?: number;
   /** Completed reads without a request key have a separate evictable cache. */
   maxReadRecords?: number;
@@ -30,11 +41,23 @@ export interface DocumentJobSubmission {
   scope: DocumentJobScope; path: string; input: DocumentInput; requestKey?: string; waitMs?: number; signal?: AbortSignal;
 }
 export type DocumentJobRun = (signal: AbortSignal, onStage: (stage: DocumentExecutionStage) => Promise<void>) => Promise<string>;
+
+export function createAlinkDocumentJobs(stateDir: string, sessions: Pick<ProcessSessionManager,
+  "acquireDocumentClaim" | "recoverDocumentClaims">): NativeDocumentJobs {
+  return new NativeDocumentJobs({ stateDir, workspaceClaims: {
+    acquire: (root, id, write) => sessions.acquireDocumentClaim(root, id, write),
+    recover: ids => sessions.recoverDocumentClaims(ids),
+  } });
+}
+
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
 const normalized = (path: string) => process.platform === "win32" ? resolve(path).toLowerCase() : resolve(path);
-const writes = new Set(["cell_set", "cells_set", "text_replace", "pdf_append_blank"]);
 const pending = (record: RecordData) => ["queued", "running", "finalizing"].includes(record.status);
 const protectedRecord = (record: RecordData) => record.write || record.keyHash !== undefined;
+function encodeRecord(record: RecordData) {
+  const data = JSON.stringify(record);
+  return { id: record.id, revision: record.revision, data, bytes: Buffer.byteLength(data) };
+}
 function canonical(value: unknown): unknown {
   return Array.isArray(value) ? value.map(canonical) : value && typeof value === "object"
     ? Object.fromEntries(Object.keys(value).sort().map(key => [key, canonical((value as Record<string, unknown>)[key])])) : value;
@@ -58,12 +81,13 @@ export class NativeDocumentJobs {
   private readonly records = new Map<string, RecordData>();
   private readonly active = new Map<string, ActiveJob>();
   private readonly persistedRevision = new Map<string, number>();
-  private readonly dirty = new Set<string>();
+  private readonly dirty = new Map<string, ReturnType<typeof encodeRecord>>();
   private readonly deleted = new Set<string>();
-  private readonly encoded = new Map<string, string>();
   private readonly recordBytes = new Map<string, number>();
-  private readonly readAccess = new Map<string, number>();
-  private accessSequence = 0;
+  private readonly readAccess = new Set<string>();
+  private readonly claimedOperations = new Set<string>();
+  private reservedBytes = 128;
+  private nextPruneAt = -Infinity;
   private store?: NativeDocumentJobStore;
   private readonly maxRecords: number;
   private readonly maxReadRecords: number;
@@ -80,17 +104,26 @@ export class NativeDocumentJobs {
   private closed = false;
   private ready = false;
   private closing?: Promise<void>;
-  constructor(options: NativeDocumentJobsOptions = {}) {
+  private releaseLease?: () => void;
+  constructor(private readonly options: NativeDocumentJobsOptions = {}) {
     this.maxRecords = limit(options.maxRecords, 512, "maxRecords"); this.maxActive = limit(options.maxActive, 10, "maxActive");
     this.maxReadRecords = limit(options.maxReadRecords, 128, "maxReadRecords");
     this.maxBytes = limit(options.maxBytes, 16 * 1024 * 1024, "maxBytes");
     this.resultTtlMs = limit(options.resultTtlMs, 60 * 60 * 1000, "resultTtlMs");
     this.recoveryTtlMs = limit(options.recoveryTtlMs, 24 * 60 * 60 * 1000, "recoveryTtlMs"); this.now = options.now ?? Date.now;
     if (options.stateDir) { this.journal = join(options.stateDir, "native-document-jobs.json"); this.lock = this.journal + ".lock"; }
-    this.initialized = this.initialize().then(() => { this.ready = true; }); void this.initialized.catch(() => undefined);
+    if (options.workspaceClaims && !options.stateDir) throw new Error("Managed document claims require a durable journal.");
+    this.initialized = this.initialize().then(() => { this.ready = true; }).catch(error => {
+      this.releaseLease?.();
+      throw error;
+    });
+    void this.initialized.catch(() => undefined);
   }
+  get managesWorkspaceClaims(): boolean { return !!this.options.workspaceClaims; }
+  waitUntilReady(): Promise<void> { return this.initialized; }
   private async initialize(): Promise<void> {
     if (!this.journal || !this.lock) return;
+    if (this.options.workspaceClaims) this.releaseLease = acquireAlinkLifecycleLock(this.options.stateDir!, "documents");
     await mkdir(resolve(this.journal, ".."), { recursive: true });
     const recoveryGuard = this.lock + ".recovery";
     try { await stat(recoveryGuard); throw new Error("Document job lock recovery is guarded; inspect the recovery guard before starting another server."); }
@@ -103,16 +136,26 @@ export class NativeDocumentJobs {
       const guard = await open(recoveryGuard, "wx", 0o600).catch(() => { throw new Error("Document job lock recovery is already guarded; inspect before retrying."); });
       try {
         await guard.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner })); await guard.sync();
-        const owner = JSON.parse(await readFile(this.lock, "utf8")) as { pid?: number };
+        const owner = JSON.parse(await readFile(this.lock, "utf8")) as { pid?: number; lease?: string };
         if (!Number.isSafeInteger(owner.pid) || owner.pid! < 1) throw new Error("Document job journal lock is invalid; recovery requires inspection.");
-        try { process.kill(owner.pid!, 0); throw new Error("Document job journal is already owned by a live server."); }
-        catch (failure) { if ((failure as NodeJS.ErrnoException).code !== "ESRCH") throw failure; }
+        // New document owners acquire the kernel lease before publishing this
+        // marker. Legacy owners still use the existing conservative check.
+        if (!this.releaseLease || owner.lease !== "sqlite-v1") {
+          try { process.kill(owner.pid!, 0); throw new Error("Document job journal is already owned by a live server."); }
+          catch (failure) { if ((failure as NodeJS.ErrnoException).code !== "ESRCH") throw failure; }
+        }
         await rm(this.lock); lock = await open(this.lock, "wx", 0o600);
       } finally { await guard.close(); await rm(recoveryGuard); }
     }
     try {
-      await lock.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner })); await lock.sync();
-    } finally { await lock.close(); }
+      try {
+        await lock.writeFile(JSON.stringify({ pid: process.pid, owner: this.owner, lease: this.releaseLease ? "sqlite-v1" : undefined }));
+        await lock.sync();
+      } finally { await lock.close(); }
+    } catch (error) {
+      await rm(this.lock, { force: true }).catch(() => undefined);
+      throw error;
+    }
     try {
       let bytes: Buffer | undefined;
       try {
@@ -138,9 +181,10 @@ export class NativeDocumentJobs {
       if (existingStore && sourceJournalHash && this.store.sourceJournalHash !== sourceJournalHash)
         throw new Error("Legacy journal changed after migration began; preserve both recovery stores for inspection. No work was replayed.");
       if (manifest?.version === 2 && !existingStore) throw new Error("Document recovery database is missing or uninitialized; no work was replayed.");
-      const records = existingStore ? this.store.load(this.maxRecords + this.maxReadRecords + this.maxActive, this.maxBytes) as RecordData[]
+      const maxRestoredRecords = this.maxRecords + this.maxReadRecords + this.maxActive;
+      const records = existingStore ? this.store.load(maxRestoredRecords, this.maxBytes) as Iterable<RecordData>
         : manifest?.records ?? [];
-      if (!Array.isArray(records) || records.length > this.maxRecords + this.maxReadRecords + this.maxActive) throw new Error("Invalid document job recovery capacity.");
+      if (Array.isArray(records) && records.length > maxRestoredRecords) throw new Error("Invalid document job recovery capacity.");
       for (const record of records) {
           if (!record || this.records.has(record.id) || !/^op_[a-f0-9]{32}$/.test(record.id) || !/^[a-f0-9]{64}$/.test(record.scopeHash) || typeof record.path !== "string"
             || typeof record.fingerprint !== "string" || typeof record.write !== "boolean" || !Number.isSafeInteger(record.revision)
@@ -148,17 +192,18 @@ export class NativeDocumentJobs {
             || !["queued", "running", "finalizing", "succeeded", "failed", "cancelled", "interrupted", "outcome_unknown"].includes(record.status)
             || (record.result !== undefined && (typeof record.result !== "string" || Buffer.byteLength(JSON.stringify({ result: record.result })) > MAX_DOCUMENT_REPLY_BYTES)))
             throw new Error("Invalid document job recovery record; no work was replayed.");
-          this.records.set(record.id, record); this.recordBytes.set(record.id, Buffer.byteLength(JSON.stringify(record)));
-          this.persistedRevision.set(record.id, record.revision); this.readAccess.set(record.id, ++this.accessSequence);
+          this.records.set(record.id, record);
+          this.persistedRevision.set(record.id, record.revision);
+          if (!protectedRecord(record)) this.readAccess.add(record.id);
           if (pending(record)) {
             record.status = record.status === "finalizing" && record.write ? "outcome_unknown" : "interrupted";
             record.error = record.status === "outcome_unknown" ? "Server stopped during a possible document commit. Inspect the file and backups; do not replay automatically."
               : "Server stopped before a completion receipt was saved. This job will not be restarted automatically.";
             record.expiresAt = protectedRecord(record) ? Math.max(record.expiresAt, this.now() + this.recoveryTtlMs) : this.now() + this.resultTtlMs;
             this.touch(record);
-          }
+          } else this.accountReservation(record, Buffer.byteLength(JSON.stringify(record)));
       }
-      if (!existingStore) this.store.save([...this.records.values()].map(record => ({ id: record.id, data: JSON.stringify(record) })), [], true, sourceJournalHash);
+      if (!existingStore) this.store.save([...this.records.values()].map(encodeRecord), [], true, sourceJournalHash);
       if (manifest?.version !== 2) {
         // The marker makes older servers refuse stale JSON instead of silently
         // losing newer receipts on downgrade. Keep an exact v1 migration backup.
@@ -185,55 +230,82 @@ export class NativeDocumentJobs {
           await rename(temp, this.journal);
         } catch (error) { await rm(temp, { force: true }).catch(() => undefined); throw error; }
       }
+      if (this.releaseLease) {
+        // Persist each crash outcome before allowing the now-idle worker's
+        // claim to be cleared from the separate execution database.
+        await this.save();
+        const retained = this.options.workspaceClaims!.recover([...this.records.values()]
+          .filter(record => !pending(record) && record.status !== "outcome_unknown").map(record => record.id));
+        for (const id of retained) this.claimedOperations.add(id);
+      }
       this.prune(); this.trimReadCache(); await this.save();
-    } catch (error) { this.store?.close(); await this.releaseLock(); throw error; }
+    } catch (error) {
+      try { this.store?.close(); } finally { await this.releaseLock(); }
+      throw error;
+    }
   }
   private touch(record: RecordData): void {
-    record.updatedAt = this.now(); record.revision++; this.dirty.add(record.id); this.encode(record);
+    record.updatedAt = this.now(); record.revision++; this.encode(record);
   }
   private encode(record: RecordData): void {
-    const value = JSON.stringify(record); this.encoded.set(record.id, value); this.recordBytes.set(record.id, Buffer.byteLength(value));
+    const row = encodeRecord(record);
+    this.dirty.set(row.id, row);
+    this.accountReservation(record, row.bytes);
+  }
+  private accountReservation(record: RecordData, encodedBytes: number): void {
+    const bytes = encodedBytes + 2 + (pending(record) ? MAX_DOCUMENT_REPLY_BYTES : 0);
+    this.reservedBytes += bytes - (this.recordBytes.get(record.id) ?? 0);
+    this.recordBytes.set(record.id, bytes);
   }
   private remove(record: RecordData): void {
     if (this.persistedRevision.has(record.id)) this.deleted.add(record.id);
-    this.records.delete(record.id); this.encoded.delete(record.id); this.recordBytes.delete(record.id); this.readAccess.delete(record.id);
+    this.reservedBytes -= this.recordBytes.get(record.id)!;
+    this.records.delete(record.id); this.recordBytes.delete(record.id); this.readAccess.delete(record.id);
     this.persistedRevision.delete(record.id); this.dirty.delete(record.id);
   }
+  private removalDeadline(record: RecordData): number {
+    if (this.claimedOperations.has(record.id)) return Infinity;
+    return !protectedRecord(record) && record.resultExpiresAt! < record.expiresAt
+      ? record.resultExpiresAt! : record.expiresAt;
+  }
+  private schedulePrune(record: RecordData, removalDeadline = this.removalDeadline(record)): void {
+    this.nextPruneAt = Math.min(this.nextPruneAt, removalDeadline);
+    if (record.result !== undefined && record.resultExpiresAt! < this.nextPruneAt) this.nextPruneAt = record.resultExpiresAt!;
+  }
   private prune(): boolean {
+    const now = this.now();
+    if (now < this.nextPruneAt) return false;
+    this.nextPruneAt = Infinity;
     let changed = false;
-    for (const [id, record] of this.records) {
-      if (pending(record) || this.active.has(id)) continue;
-      if (record.expiresAt <= this.now() || (!protectedRecord(record) && record.resultExpiresAt !== undefined && record.resultExpiresAt <= this.now())) { this.remove(record); changed = true; }
-      else if (record.result !== undefined && record.resultExpiresAt! <= this.now()) { delete record.result; record.resultExpired = true; this.touch(record); changed = true; }
+    for (const record of this.records.values()) {
+      if (pending(record) || this.active.has(record.id)) continue;
+      const removalDeadline = this.removalDeadline(record);
+      if (removalDeadline <= now) { this.remove(record); changed = true; continue; }
+      if (record.result !== undefined && record.resultExpiresAt! <= now) {
+        delete record.result; record.resultExpired = true; this.touch(record); changed = true;
+      }
+      this.schedulePrune(record, removalDeadline);
     }
     return changed;
   }
-  private reservedBytes(): number {
-    let bytes = 128;
-    for (const record of this.records.values()) bytes += this.recordBytes.get(record.id)! + 2 + (pending(record) ? MAX_DOCUMENT_REPLY_BYTES : 0);
-    return bytes;
-  }
-  private trimReadCache(reserveCount = 0, reserveBytes = 0): void {
-    const reads = [...this.records.values()].filter(record => !protectedRecord(record));
-    const evictable = reads.filter(record => !pending(record) && !this.active.has(record.id))
-      .sort((a, b) => (this.readAccess.get(a.id) ?? 0) - (this.readAccess.get(b.id) ?? 0));
-    let count = reads.length;
-    for (const record of evictable) {
-      if (count + reserveCount <= this.maxReadRecords && this.reservedBytes() + reserveBytes <= this.maxBytes) break;
-      this.remove(record); count--;
+  private trimReadCache(): void {
+    // Set order is use order; only completed, unclaimed reads can be evicted.
+    for (const id of this.readAccess) {
+      if (this.readAccess.size <= this.maxReadRecords && this.reservedBytes <= this.maxBytes) break;
+      const record = this.records.get(id)!;
+      if (!pending(record) && !this.active.has(id) && !this.claimedOperations.has(id)) this.remove(record);
     }
   }
   diagnostics() {
-    return { protectedRecords: [...this.records.values()].filter(protectedRecord).length,
-      readCacheRecords: [...this.records.values()].filter(record => !protectedRecord(record)).length,
-      active: this.active.size, reservedBytes: this.reservedBytes(), storage: this.store ? { ...this.store.metrics } : undefined };
+    return { protectedRecords: this.records.size - this.readAccess.size, readCacheRecords: this.readAccess.size,
+      active: this.active.size, reservedBytes: this.reservedBytes, storage: this.store ? { ...this.store.metrics } : undefined };
   }
   private save(): Promise<void> {
-    const operation = this.saving.catch(() => undefined).then(async () => {
-      const records = [...this.dirty].map(id => this.records.get(id)).filter((record): record is RecordData => Boolean(record));
+    const operation = this.saving.catch(() => undefined).then(() => {
+      const records = [...this.dirty.values()];
       const removed = [...this.deleted];
-      this.store?.save(records.map(record => ({ id: record.id, data: this.encoded.get(record.id)! })), removed);
-      for (const record of records) { this.persistedRevision.set(record.id, record.revision); this.dirty.delete(record.id); this.encoded.delete(record.id); }
+      this.store?.save(records, removed);
+      for (const record of records) { this.persistedRevision.set(record.id, record.revision); this.dirty.delete(record.id); }
       for (const id of removed) this.deleted.delete(id);
     });
     this.saving = operation; return operation;
@@ -241,7 +313,7 @@ export class NativeDocumentJobs {
   private owned(id: string, scope: DocumentJobScope): RecordData {
     const record = this.records.get(id);
     if (!record || record.scopeHash !== scopeHash(scope)) throw new Error("Document operation is unavailable or its read cache expired in this workspace/caller scope.");
-    if (!protectedRecord(record)) this.readAccess.set(id, ++this.accessSequence);
+    if (this.readAccess.delete(id)) this.readAccess.add(id);
     return record;
   }
   async lookup(id: string, scope: DocumentJobScope): Promise<{ path: string; action: DocumentInput["action"] }> {
@@ -267,8 +339,15 @@ export class NativeDocumentJobs {
   private async wait(record: RecordData, waitMs: number, signal?: AbortSignal): Promise<void> {
     const active = this.active.get(record.id); if (!active || !waitMs || signal?.aborted) return;
     await new Promise<void>(resolveWait => {
-      const finish = () => { clearTimeout(timer); signal?.removeEventListener("abort", finish); resolveWait(); };
-      const timer = setTimeout(finish, waitMs); signal?.addEventListener("abort", finish, { once: true }); void active.done.then(finish);
+      const finish = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", finish);
+        active.waiters.delete(finish);
+        resolveWait();
+      };
+      const timer = setTimeout(finish, waitMs);
+      active.waiters.add(finish);
+      signal?.addEventListener("abort", finish, { once: true });
     });
   }
   async submit(submission: DocumentJobSubmission, run: DocumentJobRun): Promise<DocumentJobReply> {
@@ -282,35 +361,55 @@ export class NativeDocumentJobs {
     const owner = scopeHash(submission.scope), keyHash = submission.requestKey === undefined ? undefined : hash(submission.requestKey);
     const fingerprint = hash(JSON.stringify(canonical({ ...submission.input, path: normalized(submission.path) })));
     if (keyHash) {
-      const previous = [...this.records.values()].find(record => record.scopeHash === owner && record.keyHash === keyHash);
-      if (previous) {
+      for (const previous of this.records.values()) {
+        if (previous.scopeHash !== owner || previous.keyHash !== keyHash) continue;
         if (previous.fingerprint !== fingerprint) throw new Error("Document request_key conflicts with different input; no new operation was started.");
         await this.wait(previous, waitMs, submission.signal); return this.reply(previous, submission.scope);
       }
     }
-    const protect = writes.has(submission.input.action) || keyHash !== undefined;
-    if ((protect && [...this.records.values()].filter(protectedRecord).length >= this.maxRecords) || this.active.size >= this.maxActive)
+    const write = isDocumentEdit(submission.input.action);
+    const protect = write || keyHash !== undefined;
+    if ((protect && this.records.size - this.readAccess.size >= this.maxRecords) || this.active.size >= this.maxActive)
       throw new Error("Document job capacity is full; existing jobs/retained idempotency records were not evicted.");
     const now = this.now(), record: RecordData = { id: "op_" + randomUUID().replaceAll("-", ""), scopeHash: owner, path: resolve(submission.path),
-      action: submission.input.action, write: writes.has(submission.input.action), fingerprint, keyHash, status: "queued", createdAt: now, updatedAt: now,
+      action: submission.input.action, write, fingerprint, keyHash, status: protect ? "queued" : "running", createdAt: now, updatedAt: now,
       expiresAt: now + this.recoveryTtlMs, revision: 1 };
     this.records.set(record.id, record);
-    this.encode(record); this.dirty.add(record.id); this.readAccess.set(record.id, ++this.accessSequence);
+    this.encode(record);
+    if (!protect) this.readAccess.add(record.id);
     this.trimReadCache();
-    if (this.reservedBytes() > this.maxBytes || (!protect && [...this.records.values()].filter(record => !protectedRecord(record)).length > this.maxReadRecords)) {
+    if (this.reservedBytes > this.maxBytes || (!protect && this.readAccess.size > this.maxReadRecords)) {
       this.remove(record); throw new Error("Document job storage capacity is full; active jobs and retained recovery records were not evicted.");
     }
-    let finish!: () => void; const active: ActiveJob = { controller: new AbortController(), done: new Promise<void>(resolveDone => { finish = resolveDone; }), finish: () => finish() };
+    let finish!: () => void;
+    const done = new Promise<void>(resolveDone => { finish = resolveDone; });
+    const waiters = new Set<() => void>();
+    const active: ActiveJob = {
+      controller: new AbortController(), done, waiters,
+      finish: () => {
+        this.active.delete(record.id);
+        this.schedulePrune(record);
+        for (const notify of waiters) notify();
+        finish();
+      },
+    };
     this.active.set(record.id, active);
     try { await this.save(); }
-    catch (error) { record.status = "failed"; record.error = "Job journal could not be saved; the operation was not started."; this.touch(record); this.active.delete(record.id); active.finish(); throw error; }
-    void this.run(record, active, run).finally(() => { this.active.delete(record.id); active.finish(); });
+    catch (error) { record.status = "failed"; record.error = "Job journal could not be saved; the operation was not started."; this.touch(record); active.finish(); throw error; }
+    void this.run(record, active, run, submission.scope.workspaceRoot).finally(active.finish);
     await this.wait(record, waitMs, submission.signal); return this.reply(record, submission.scope);
   }
-  private async run(record: RecordData, active: ActiveJob, execute: DocumentJobRun): Promise<void> {
+  private async run(record: RecordData, active: ActiveJob, execute: DocumentJobRun, workspaceRoot: string): Promise<void> {
+    let releaseClaim: (() => void) | undefined;
     try {
-      record.status = "running"; this.touch(record); await this.save();
+      // Unkeyed reads already saved the running receipt before dispatch.
+      if (record.status === "queued") {
+        record.status = "running"; this.touch(record);
+        await this.save();
+      }
       active.controller.signal.throwIfAborted();
+      releaseClaim = this.options.workspaceClaims?.acquire(workspaceRoot, record.id, record.write);
+      if (releaseClaim) this.claimedOperations.add(record.id);
       const result = await execute(active.controller.signal, async stage => {
         if (stage === "finalizing" && record.write) { record.status = "finalizing"; this.touch(record); await this.save(); }
       });
@@ -319,12 +418,19 @@ export class NativeDocumentJobs {
       } else { record.status = "succeeded"; record.result = result; record.resultExpiresAt = this.now() + this.resultTtlMs; }
     } catch (error) {
       const aborted = error instanceof Error && error.name === "AbortError";
-      record.status = aborted ? "cancelled" : record.status === "finalizing" && record.write ? "outcome_unknown" : "failed";
+      const possibleCommit = record.status === "finalizing" && record.write && !(error instanceof DocumentCanceledBeforeCommitError);
+      record.status = possibleCommit ? "outcome_unknown" : aborted ? "cancelled" : "failed";
       record.error = error instanceof Error ? error.message.slice(0, 1024) : "Document operation failed.";
     }
     record.expiresAt = this.now() + (protectedRecord(record) ? this.recoveryTtlMs : this.resultTtlMs); this.touch(record);
     // A failed receipt write must never relabel a completed filesystem mutation as unexecuted.
-    await this.save().catch(() => undefined);
+    try {
+      await this.save();
+      if (record.status !== "outcome_unknown" && releaseClaim) {
+        releaseClaim();
+        this.claimedOperations.delete(record.id);
+      }
+    } catch { /* A managed claim remains durable when settlement cannot be confirmed. */ }
   }
   async query(id: string, scope: DocumentJobScope, action: "status" | "result" | "cancel", waitMs = 0, signal?: AbortSignal): Promise<DocumentJobReply> {
     await this.initialized; if (this.closed) throw new Error("Document job manager is closed.");
@@ -345,7 +451,12 @@ export class NativeDocumentJobs {
       for (const active of this.active.values()) active.controller.abort();
       await Promise.all([...this.active.values()].map(active => active.done));
       if (this.ready) { this.prune(); await this.save().catch(() => undefined); }
-      await this.saving.catch(() => undefined); this.store?.close(); await this.releaseLock();
+      await this.saving.catch(() => undefined);
+      try { this.store?.close(); }
+      finally {
+        try { await this.releaseLock(); }
+        finally { this.releaseLease?.(); }
+      }
     })();
   }
 }

@@ -5,6 +5,7 @@ import { openDatabase, databasePath, type DatabaseHandle } from "./db/client.js"
 import { AgentConflictError, AgentStoreError, isProgrammerDefect } from "./local-agent-errors.js";
 import { recordAgentUsage, readAgentUsage, type AgentUsageObservation } from "./agent-usage.js";
 import { decodeAgentProgress, type AgentActivity, type AgentProgress } from "./agent-progress.js";
+import type { LocalAgentWriteMode } from "./local-agent-runtime.js";
 
 export type LocalAgentStatus = "starting" | "queued" | "running" | "idle" | "error" | "stopped";
 export type LocalAgentTurnStatus = "running" | "completed" | "failed" | "stopped";
@@ -29,6 +30,7 @@ export interface LocalAgentRecord {
   model?: string;
   effort?: string;
   providerSessionId?: string;
+  providerSessionWriteMode?: LocalAgentWriteMode;
   status: LocalAgentStatus;
   latestResponse?: string;
   error?: string;
@@ -46,6 +48,8 @@ export interface LocalAgentRecord {
   controlRevision: number;
 }
 
+export type LocalAgentSummary = Pick<LocalAgentRecord, "id" | "status" | "provider">;
+
 export interface CreateLocalAgentRecordInput {
   workspaceId?: string;
   workspaceRoot: string;
@@ -58,17 +62,14 @@ export interface CreateLocalAgentRecordInput {
   workItemId?: string;
 }
 
-export interface LocalAgentTurnRecord {
+export interface LocalAgentTurnState {
   id: number;
   agentId: string;
-  prompt: string;
   status: LocalAgentTurnStatus;
   response?: string;
   error?: string;
   errorCode?: string;
   errorRetryable?: boolean;
-  createdAt: string;
-  completedAt?: string;
 }
 
 export interface BeginLocalAgentTurnInput {
@@ -84,7 +85,7 @@ export type FinishLocalAgentTurnInput =
 
 export interface BegunLocalAgentTurn {
   agent: LocalAgentRecord;
-  turn: LocalAgentTurnRecord;
+  turn: LocalAgentTurnState;
 }
 
 export interface LocalAgentWorkspaceScope {
@@ -92,10 +93,7 @@ export interface LocalAgentWorkspaceScope {
   workspaceRoot: string;
 }
 
-export interface LocalAgentListScope {
-  workspaceId?: string;
-  workspaceRoot?: string;
-}
+type LocalAgentListScope = Partial<LocalAgentWorkspaceScope>;
 
 interface LocalAgentRow {
   progress: string | null;
@@ -107,8 +105,9 @@ interface LocalAgentRow {
   model: string | null;
   effort: string | null;
   provider_session_id: string | null;
+  provider_session_write_mode: LocalAgentWriteMode | null;
   status: string;
-  latest_response: string | null;
+  latest_response?: string | null;
   error: string | null;
   error_code: string | null;
   error_retryable: string | null;
@@ -127,15 +126,45 @@ interface LocalAgentRow {
 interface LocalAgentTurnRow {
   id: number;
   agent_id: string;
-  prompt: string;
   status: string;
-  response: string | null;
+  response?: string | null;
   error: string | null;
   error_code: string | null;
   error_retryable: string | null;
-  created_at: string;
-  completed_at: string | null;
 }
+
+type AgentPatch = Partial<Omit<LocalAgentRecord, "id" | "createdAt">>;
+type AgentPatchField = keyof AgentPatch;
+const AGENT_COLUMNS = {
+  workspaceId: "workspace_id",
+  workspaceRoot: "workspace_root",
+  profileName: "profile_name",
+  provider: "provider",
+  model: "model",
+  effort: "effort",
+  providerSessionId: "provider_session_id",
+  providerSessionWriteMode: "provider_session_write_mode",
+  status: "status",
+  latestResponse: "latest_response",
+  error: "error",
+  errorCode: "error_code",
+  errorRetryable: "error_retryable",
+  updatedAt: "updated_at",
+  contextKey: "context_key",
+  contextSignature: "context_signature",
+  workItemId: "work_item_id",
+  recoveryType: "recovery_type",
+  parentProviderSessionId: "parent_provider_session_id",
+  controlState: "control_state",
+  providerTurnId: "provider_turn_id",
+  controlRevision: "control_revision",
+  progress: "progress",
+} satisfies Record<AgentPatchField, string>;
+const agentFields = Object.keys(AGENT_COLUMNS) as AgentPatchField[];
+const AGENT_METADATA_COLUMNS = ["id", "created_at", ...agentFields
+  .filter(field => field !== "latestResponse").map(field => AGENT_COLUMNS[field])].join(", ");
+
+const TURN_STATE_COLUMNS = "id, agent_id, status, error, error_code, error_retryable";
 
 export class LocalAgentStore {
   private database: DatabaseHandle;
@@ -146,10 +175,8 @@ export class LocalAgentStore {
   }
 
   /**
-   * Experimental managed execution path only. Rebind this previously owned
-   * store to the ExecutionCoordinator's exact SQLite connection, so Agent
-   * session / turn changes can join atomic claim + ledger transactions.
-   * Must be called before the manager begins accepting turns.
+   * Rebind before accepting turns. The coordinator owns the connection, and
+   * managed session updates can join its claim and ledger transactions.
    */
   useSharedDatabase(database: DatabaseHandle): void {
     if (!this.ownsDatabase || this.database === database) {
@@ -180,16 +207,18 @@ export class LocalAgentStore {
       providerTurnId: row.provider_turn_id ?? undefined, createdAt: row.created_at }));
   }
 
-  setControlState(agentId: string, state: AgentControlState, providerTurnId: string | null, eventType: string): LocalAgentRecord {
+  setControlState(agentId: string, state: AgentControlState, providerTurnId: string | null, eventType: string,
+    omitResponse = false): LocalAgentRecord {
     return this.database.sqlite.transaction(() => {
-      const current = this.getById(agentId);
+      const current = this.getById(agentId, omitResponse);
       if (!current) throw new Error(`Unknown subagent id: ${agentId}`);
       const now = new Date().toISOString();
       this.database.sqlite.prepare(`update local_agent_sessions set control_state=?,provider_turn_id=?,control_revision=control_revision+1,updated_at=? where id=?`)
         .run(state, providerTurnId, now, agentId);
       this.database.sqlite.prepare(`insert into agent_control_events(agent_id,event_type,control_state,provider_thread_id,provider_turn_id,created_at)
         values(?,?,?,?,?,?)`).run(agentId, eventType, state, current.providerSessionId ?? null, providerTurnId, now);
-      return this.getById(agentId)!;
+      return { ...current, controlState: state, providerTurnId: providerTurnId ?? undefined,
+        controlRevision: current.controlRevision + 1, updatedAt: now };
     }).immediate();
   }
 
@@ -220,56 +249,52 @@ export class LocalAgentStore {
 
   recordActivityResult(agentId: string, activity: AgentActivity): BetterResult<void, AgentStoreError> {
     return storeResult("activity", () => {
-      const record = this.getById(agentId);
-      if (!record || record.status !== "running" || !record.progress) return;
+      const row = this.database.sqlite.prepare(
+        "select progress from local_agent_sessions where id=? and status='running'",
+      ).get(agentId) as { progress: string | null } | undefined;
+      if (!row?.progress) return;
+      const previous = decodeAgentProgress(JSON.parse(row.progress));
+      if (!previous) return;
       const now = new Date().toISOString();
-      const next = decodeAgentProgress({ ...record.progress, phase: activity.phase,
+      const next = decodeAgentProgress({ ...previous, phase: activity.phase,
         toolCategory: activity.phase === "tool" ? activity.toolCategory : undefined, lastActivityAt: now });
       if (!next) return;
       // Coalesce identical activity to at most one persisted heartbeat per second.
-      if (next.phase === record.progress.phase && next.toolCategory === record.progress.toolCategory &&
-        Date.parse(now) - Date.parse(record.progress.lastActivityAt) < 1000) return;
-      this.database.sqlite.prepare("update local_agent_sessions set progress=? where id=?").run(JSON.stringify(next), agentId);
+      if (next.phase === previous.phase && next.toolCategory === previous.toolCategory &&
+        Date.parse(now) - Date.parse(previous.lastActivityAt) < 1000) return;
+      this.database.sqlite.prepare("update local_agent_sessions set progress=? where id=? and status='running' and progress=?")
+        .run(JSON.stringify(next), agentId, row.progress);
     });
   }
 
   list(scope: LocalAgentListScope = {}): LocalAgentRecord[] {
-    let rows: LocalAgentRow[];
-    if (scope.workspaceId && scope.workspaceRoot) {
-      rows = this.database.sqlite
-        .prepare(
-          `select * from local_agent_sessions
-           where workspace_id = ? and workspace_root = ?
-           order by updated_at desc`,
-        )
-        .all(scope.workspaceId, resolve(scope.workspaceRoot)) as LocalAgentRow[];
-    } else if (scope.workspaceId) {
-      rows = this.database.sqlite
-        .prepare(
-          `select * from local_agent_sessions
-           where workspace_id = ?
-           order by updated_at desc`,
-        )
-        .all(scope.workspaceId) as LocalAgentRow[];
-    } else if (scope.workspaceRoot) {
-      rows = this.database.sqlite
-        .prepare(
-          `select * from local_agent_sessions
-           where workspace_root = ?
-           order by updated_at desc`,
-        )
-        .all(resolve(scope.workspaceRoot)) as LocalAgentRow[];
-    } else {
-      rows = this.database.sqlite
-        .prepare("select * from local_agent_sessions order by updated_at desc")
-        .all() as LocalAgentRow[];
-    }
-
-    return rows.map(rowToLocalAgentRecord);
+    return (this.selectList(scope, "*") as LocalAgentRow[]).map(rowToLocalAgentRecord);
   }
 
   listResult(scope: LocalAgentListScope = {}): BetterResult<LocalAgentRecord[], AgentStoreError> {
     return storeResult("list", () => this.list(scope));
+  }
+
+  listSummaries(scope: LocalAgentWorkspaceScope, limit: number): BetterResult<LocalAgentSummary[], AgentStoreError> {
+    return storeResult("list", () =>
+      (this.selectList(scope, "id, status, provider", limit) as Pick<LocalAgentRow, "id" | "provider" | "status">[])
+        .map(({ id, status, provider }) => ({ id, status: readStatus(status), provider })));
+  }
+
+  private selectList(scope: LocalAgentListScope, columns: "*" | "id, status, provider", limit?: number): unknown[] {
+    const filters: string[] = [], parameters: Array<string | number> = [];
+    if (scope.workspaceId) {
+      filters.push("workspace_id=?");
+      parameters.push(scope.workspaceId);
+    }
+    if (scope.workspaceRoot) {
+      filters.push("workspace_root=?");
+      parameters.push(resolve(scope.workspaceRoot));
+    }
+    const where = filters.length ? " where " + filters.join(" and ") : "";
+    if (limit !== undefined) parameters.push(limit);
+    return this.database.sqlite.prepare(`select ${columns} from local_agent_sessions${where}
+      order by updated_at desc${limit === undefined ? "" : " limit ?"}`).all(...parameters);
   }
 
   create(input: CreateLocalAgentRecordInput): LocalAgentRecord {
@@ -282,6 +307,9 @@ export class LocalAgentStore {
       provider: input.provider,
       model: input.model,
       effort: input.effort,
+      contextKey: input.contextKey,
+      contextSignature: input.contextSignature,
+      workItemId: input.workItemId,
       status: "starting",
       controlState: "terminal",
       controlRevision: 0,
@@ -301,8 +329,11 @@ export class LocalAgentStore {
           effort,
           status,
           created_at,
-          updated_at
-        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          updated_at,
+          context_key,
+          context_signature,
+          work_item_id
+        ) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         record.id,
@@ -315,6 +346,9 @@ export class LocalAgentStore {
         record.status,
         record.createdAt,
         record.updatedAt,
+        record.contextKey ?? null,
+        record.contextSignature ?? null,
+        record.workItemId ?? null,
       );
 
     return record;
@@ -328,24 +362,29 @@ export class LocalAgentStore {
     reuseContext = true, maximumNewSessions = 3):
     BetterResult<{ record: LocalAgentRecord; reused: boolean; resumedContext?: boolean }, AgentStoreError | AgentConflictError> {
     try {
-      return Result.ok(this.database.sqlite.transaction(() => {
-        if (task) {
-          const existing = this.database.sqlite.prepare(`select agent_id, request_hash from agent_task_keys
-            where workspace_root = ? and workspace_scope = ? and target = ? and task_key = ?`)
-            .get(task.canonicalRoot, input.workspaceId ?? "", input.profileName, task.key) as { agent_id: string; request_hash: string } | undefined;
-          if (existing) {
-            if (existing.request_hash !== task.hash) throw new AgentConflictError({ code: "AGENT_CONFLICT", agentId: existing.agent_id,
-              operation: "task_identity", retryable: false,
-              message: `Task key already belongs to ${existing.agent_id}. Use continue for related follow-up work; do not overwrite or replay the original request.` });
-            const record = this.getById(existing.agent_id);
-            if (!record) throw new Error("Task identity references a missing agent.");
-            return { record, reused: true };
-          }
-        }
+      const readTask = task && this.database.sqlite.prepare<
+        [string, string, string, string, string], LocalAgentRow & { keyed_agent_id: string; request_hash: string }
+      >(`select s.*, k.agent_id as keyed_agent_id, k.request_hash from agent_task_keys k
+        left join local_agent_sessions s on s.id=k.agent_id and k.request_hash=?
+        where k.workspace_root=? and k.workspace_scope=? and k.target=? and k.task_key=?`);
+      const replay = () => {
+        if (!task || !readTask) return;
+        const existing = readTask.get(task.hash, task.canonicalRoot, input.workspaceId ?? "", input.profileName, task.key);
+        if (!existing) return;
+        if (existing.request_hash !== task.hash) throw new AgentConflictError({
+          code: "AGENT_CONFLICT", agentId: existing.keyed_agent_id, operation: "task_identity", retryable: false,
+          message: `Task key already belongs to ${existing.keyed_agent_id}. Use continue for related follow-up work; do not overwrite or replay the original request.`,
+        });
+        if (!existing.id) throw new Error("Task identity references a missing agent.");
+        return { record: rowToLocalAgentRecord(existing), reused: true };
+      };
+      return Result.ok(replay() ?? this.database.sqlite.transaction(() => {
+        const existing = replay();
+        if (existing) return existing;
         let record: LocalAgentRecord | undefined;
         let resumedContext = false;
         if (reuseContext && input.contextKey && input.workItemId && input.contextSignature) {
-          const found = this.database.sqlite.prepare(`select * from local_agent_sessions where workspace_root = ?
+          const found = this.database.sqlite.prepare(`select ${AGENT_METADATA_COLUMNS} from local_agent_sessions where workspace_root = ?
             and coalesce(workspace_id, '') = ? and profile_name = ? and work_item_id = ? and context_key = ?
             and context_signature = ? and status in ('starting', 'queued', 'running', 'idle', 'error', 'stopped')
             and not (status = 'error' and coalesce(error, '') like '%PAGINATED_HISTORY_UNSUPPORTED%')
@@ -379,9 +418,6 @@ export class LocalAgentStore {
               message: "New-session budget reached for this work item. Reuse a related session or explicitly adjust the configured budget." });
           }
           record = this.create(input);
-          this.database.sqlite.prepare(`update local_agent_sessions set context_key = ?, context_signature = ?, work_item_id = ? where id = ?`)
-            .run(input.contextKey ?? null, input.contextSignature ?? null, input.workItemId ?? null, record.id);
-          record = this.getById(record.id)!;
         }
         if (task) this.database.sqlite.prepare(`insert into agent_task_keys
           (workspace_root, workspace_scope, target, task_key, request_hash, agent_id) values (?, ?, ?, ?, ?, ?)`)
@@ -395,37 +431,36 @@ export class LocalAgentStore {
 
   reserveContinueResult(agentId: string, key: string, hash: string): BetterResult<boolean, AgentConflictError | AgentStoreError> {
     try {
-      return Result.ok(this.database.sqlite.transaction(() => {
-        const old = this.database.sqlite.prepare("select request_hash from agent_continue_keys where agent_id = ? and request_key = ?")
-          .get(agentId, key) as { request_hash: string } | undefined;
-        if (old) {
-          if (old.request_hash !== hash) throw new AgentConflictError({ code: "AGENT_CONFLICT", agentId, operation: "continue_identity",
-            retryable: false, message: "Continuation key already belongs to a different request." });
-          return true;
-        }
-        const record = this.getById(agentId);
+      const readKey = this.database.sqlite.prepare<[string, string], { request_hash: string }>(
+        "select request_hash from agent_continue_keys where agent_id=? and request_key=?",
+      );
+      const replay = () => {
+        const existing = readKey.get(agentId, key);
+        if (existing && existing.request_hash !== hash) throw new AgentConflictError({ code: "AGENT_CONFLICT", agentId,
+          operation: "continue_identity", retryable: false, message: "Continuation key already belongs to a different request." });
+        return existing !== undefined;
+      };
+      return Result.ok(replay() || this.database.sqlite.transaction(() => {
+        if (replay()) return true;
+        const record = this.getById(agentId, true);
         if (!record || ["starting", "queued", "running"].includes(record.status)) throw new AgentConflictError({ code: "AGENT_CONFLICT", agentId,
           operation: "continue", retryable: true, message: "This session already has pending work. Observe it before continuing." });
         this.database.sqlite.prepare("insert into agent_continue_keys(agent_id, request_key, request_hash) values (?, ?, ?)").run(agentId, key, hash);
-        this.update(agentId, { status: "starting" });
+        this.updateSession(record, { status: "starting" });
         return false;
       }).immediate());
     } catch (error) { return Result.err(AgentConflictError.is(error) ? error : new AgentStoreError("continue_identity", error)); }
   }
 
-  getById(id: string): LocalAgentRecord | undefined {
-    const exact = this.database.sqlite
-      .prepare(
-        `select * from local_agent_sessions
-         where id = ?
-         limit 1`,
-      )
+  getById(id: string, omitResponse = false): LocalAgentRecord | undefined {
+    const columns = omitResponse ? AGENT_METADATA_COLUMNS : "*";
+    const exact = this.database.sqlite.prepare(`select ${columns} from local_agent_sessions where id = ?`)
       .get(id) as LocalAgentRow | undefined;
     return exact ? rowToLocalAgentRecord(exact) : undefined;
   }
 
-  getByIdResult(id: string): BetterResult<LocalAgentRecord | undefined, AgentStoreError> {
-    return storeResult("get", () => this.getById(id));
+  getByIdResult(id: string, omitResponse = false): BetterResult<LocalAgentRecord | undefined, AgentStoreError> {
+    return storeResult("get", () => this.getById(id, omitResponse));
   }
 
   /**
@@ -436,96 +471,57 @@ export class LocalAgentStore {
     return this.getById(id);
   }
 
-  update(id: string, patch: Partial<Omit<LocalAgentRecord, "id" | "createdAt">>): LocalAgentRecord {
-    const current = this.getById(id);
+  update(id: string, patch: AgentPatch, omitResponse = false): LocalAgentRecord {
+    const current = this.getById(id, omitResponse || Object.hasOwn(patch, "latestResponse"));
     if (!current) throw new Error(`Unknown subagent id: ${id}`);
+    const updated = this.updateSession(current, patch);
+    if (omitResponse) delete updated.latestResponse;
+    return updated;
+  }
 
+  private updateSession(current: LocalAgentRecord, patch: AgentPatch): LocalAgentRecord {
     const updated: LocalAgentRecord = {
       ...current,
       ...patch,
       updatedAt: new Date().toISOString(),
     };
+    const changes = { ...patch, updatedAt: updated.updatedAt };
     if (patch.status && (patch.status !== current.status || patch.status === "starting" || !current.progress)) {
       const reset = patch.status === "starting" || !current.progress || ["idle", "error", "stopped"].includes(current.status);
       const startedAt = reset ? updated.updatedAt : current.progress!.startedAt;
-      updated.progress = { startedAt, lastActivityAt: updated.updatedAt,
+      changes.progress = updated.progress = { startedAt, lastActivityAt: updated.updatedAt,
         admittedAt: patch.status === "running" ? (reset ? updated.updatedAt : current.progress?.admittedAt ?? updated.updatedAt)
           : reset ? undefined : current.progress?.admittedAt,
         phase: patch.status === "queued" ? "queued" : patch.status === "starting" ? "preparing"
           : patch.status === "running" ? "provider" : "finished" };
     }
 
-    this.database.sqlite
-      .prepare(
-        `update local_agent_sessions set
-          workspace_id = ?,
-          workspace_root = ?,
-          profile_name = ?,
-          provider = ?,
-          model = ?,
-          effort = ?,
-          provider_session_id = ?,
-          status = ?,
-          latest_response = ?,
-          error = ?,
-          error_code = ?,
-          error_retryable = ?,
-          context_key = ?,
-          context_signature = ?,
-          work_item_id = ?,
-          recovery_type = ?,
-          parent_provider_session_id = ?,
-          control_state = ?,
-          provider_turn_id = ?,
-          control_revision = ?,
-          updated_at = ?,
-          progress = ?
-         where id = ?`,
-      )
-      .run(
-        updated.workspaceId ?? null,
-        resolve(updated.workspaceRoot),
-        updated.profileName,
-        updated.provider,
-        updated.model ?? null,
-        updated.effort ?? null,
-        updated.providerSessionId ?? null,
-        updated.status,
-        updated.latestResponse ?? null,
-        updated.error ?? null,
-        updated.errorCode ?? null,
-        updated.errorRetryable === undefined ? null : String(updated.errorRetryable),
-        updated.contextKey ?? null,
-        updated.contextSignature ?? null,
-        updated.workItemId ?? null,
-        updated.recoveryType ?? null,
-        updated.parentProviderSessionId ?? null,
-        updated.controlState,
-        updated.providerTurnId ?? null,
-        updated.controlRevision,
-        updated.updatedAt,
-        updated.progress ? JSON.stringify(decodeAgentProgress(updated.progress)) : null,
-        updated.id,
-      );
-
+    const fields = agentFields.filter(field => Object.hasOwn(changes, field));
+    const assignments = fields.map(field => AGENT_COLUMNS[field] + "=?").join(", ");
+    this.database.sqlite.prepare(`update local_agent_sessions set ${assignments} where id=?`)
+      .run(...fields.map(field => agentColumnValue(updated, field)), current.id);
     return updated;
   }
 
   updateResult(
     id: string,
-    patch: Partial<Omit<LocalAgentRecord, "id" | "createdAt">>,
+    patch: AgentPatch,
+    omitResponse = false,
   ): BetterResult<LocalAgentRecord, AgentStoreError> {
-    return storeResult("update", () => this.update(id, patch));
+    return storeResult("update", () => this.update(id, patch, omitResponse));
   }
 
   beginTurn(agentId: string, input: BeginLocalAgentTurnInput): BegunLocalAgentTurn {
-    return this.database.sqlite.transaction(() => {
-      const current = this.getById(agentId);
-      if (!current) throw new Error(`Unknown subagent id: ${agentId}`);
+    return this.database.sqlite.transaction((): BegunLocalAgentTurn => {
+      const row = this.database.sqlite.prepare<[string], LocalAgentRow>(`select ${AGENT_METADATA_COLUMNS},
+        case when status <> 'running' then latest_response end as latest_response
+        from local_agent_sessions where id = ?`).get(agentId);
+      if (!row) throw new Error(`Unknown subagent id: ${agentId}`);
+      const current = rowToLocalAgentRecord(row);
       if (current.status === "running") {
         throw new Error(`Subagent ${agentId} already has a running turn.`);
       }
-      const agent = this.update(agentId, {
+      const agent = this.updateSession(current, {
         status: "running",
         model: input.model,
         effort: input.effort,
@@ -543,9 +539,7 @@ export class LocalAgentStore {
           ) values (?, ?, 'running', ?)`,
         )
         .run(agentId, input.prompt, agent.updatedAt);
-      const turn = this.getTurnById(Number(result.lastInsertRowid));
-      if (!turn) throw new Error(`Unable to load the new turn for subagent ${agentId}.`);
-      return { agent, turn };
+      return { agent, turn: { id: Number(result.lastInsertRowid), agentId, status: "running" } };
     }).immediate();
   }
 
@@ -562,14 +556,15 @@ export class LocalAgentStore {
     completion: FinishLocalAgentTurnInput,
   ): LocalAgentRecord {
     return this.database.sqlite.transaction(() => {
-      const turn = this.getTurnById(turnId);
+      const turn = this.getTurnById(turnId, true);
       if (!turn || turn.agentId !== agentId) {
         throw new Error(`Unknown turn ${turnId} for subagent ${agentId}.`);
       }
       if (turn.status !== "running") {
         throw new Error(`Turn ${turnId} for subagent ${agentId} is already ${turn.status}.`);
       }
-      const currentAgent = this.getById(agentId);
+      const completed = completion.status === "completed";
+      const currentAgent = this.getById(agentId, completed);
       if (!currentAgent) throw new Error(`Unknown subagent id: ${agentId}`);
 
       const completedAt = new Date().toISOString();
@@ -586,10 +581,10 @@ export class LocalAgentStore {
         )
         .run(
           completion.status,
-          completion.status === "completed" ? completion.response ?? null : null,
-          completion.status === "completed" ? null : completion.error ?? null,
-          completion.status === "completed" ? null : completion.errorCode ?? null,
-          completion.status === "completed" || completion.errorRetryable === undefined
+          completed ? completion.response ?? null : null,
+          completed ? null : completion.error ?? null,
+          completed ? null : completion.errorCode ?? null,
+          completed || completion.errorRetryable === undefined
             ? null
             : String(completion.errorRetryable),
           completedAt,
@@ -597,10 +592,10 @@ export class LocalAgentStore {
           agentId,
         );
 
-       if (completion.status === "completed") {
-         return this.update(agentId, {
-           providerSessionId: completion.providerSessionId ?? currentAgent.providerSessionId,
-           contextSignature: completion.contextSignature ?? currentAgent.contextSignature,
+      if (completed) {
+        return this.updateSession(currentAgent, {
+          providerSessionId: completion.providerSessionId ?? currentAgent.providerSessionId,
+          contextSignature: completion.contextSignature ?? currentAgent.contextSignature,
           status: "idle",
           latestResponse: completion.response,
           error: undefined,
@@ -608,9 +603,9 @@ export class LocalAgentStore {
           errorRetryable: undefined,
         });
       }
-    return this.update(agentId, {
-      status: completion.status === "failed" ? "error" : "stopped",
-      error: completion.error,
+      return this.updateSession(currentAgent, {
+        status: completion.status === "failed" ? "error" : "stopped",
+        error: completion.error,
         errorCode: completion.errorCode,
         errorRetryable: completion.errorRetryable,
       });
@@ -625,37 +620,34 @@ export class LocalAgentStore {
     return storeResult("finish_turn", () => this.finishTurn(agentId, turnId, completion));
   }
 
-  getTurnById(turnId: number): LocalAgentTurnRecord | undefined {
+  getTurnById(turnId: number, omitResponse = false): LocalAgentTurnState | undefined {
+    const columns = omitResponse ? TURN_STATE_COLUMNS : TURN_STATE_COLUMNS + ", response";
     const row = this.database.sqlite
-      .prepare("select * from local_agent_turns where id = ? limit 1")
+      .prepare(`select ${columns} from local_agent_turns where id = ? limit 1`)
       .get(turnId) as LocalAgentTurnRow | undefined;
-    return row ? rowToLocalAgentTurnRecord(row) : undefined;
+    return row ? rowToLocalAgentTurnState(row) : undefined;
   }
 
   getTurnByIdResult(
     turnId: number,
-  ): BetterResult<LocalAgentTurnRecord | undefined, AgentStoreError> {
-    return storeResult("get_turn", () => this.getTurnById(turnId));
+    omitResponse = false,
+  ): BetterResult<LocalAgentTurnState | undefined, AgentStoreError> {
+    return storeResult("get_turn", () => this.getTurnById(turnId, omitResponse));
   }
 
-  getLatestTurn(agentId: string): LocalAgentTurnRecord | undefined {
+  getLatestTurn(agentId: string, omitResponse = false): LocalAgentTurnState | undefined {
+    const columns = omitResponse ? TURN_STATE_COLUMNS : TURN_STATE_COLUMNS + ", response";
     const row = this.database.sqlite
-      .prepare("select * from local_agent_turns where agent_id = ? order by id desc limit 1")
+      .prepare(`select ${columns} from local_agent_turns where agent_id = ? order by id desc limit 1`)
       .get(agentId) as LocalAgentTurnRow | undefined;
-    return row ? rowToLocalAgentTurnRecord(row) : undefined;
+    return row ? rowToLocalAgentTurnState(row) : undefined;
   }
 
   getLatestTurnResult(
     agentId: string,
-  ): BetterResult<LocalAgentTurnRecord | undefined, AgentStoreError> {
-    return storeResult("get_latest_turn", () => this.getLatestTurn(agentId));
-  }
-
-  listTurns(agentId: string): LocalAgentTurnRecord[] {
-    const rows = this.database.sqlite
-      .prepare("select * from local_agent_turns where agent_id = ? order by id asc")
-      .all(agentId) as LocalAgentTurnRow[];
-    return rows.map(rowToLocalAgentTurnRecord);
+    omitResponse = false,
+  ): BetterResult<LocalAgentTurnState | undefined, AgentStoreError> {
+    return storeResult("get_latest_turn", () => this.getLatestTurn(agentId, omitResponse));
   }
 
   reconcileActiveRuns(message = "DevSpace restarted while this agent turn was running."): number {
@@ -695,8 +687,13 @@ export class LocalAgentStore {
 
 }
 
-export function createLocalAgentStore(stateDir: string): LocalAgentStore {
-  return new LocalAgentStore(stateDir);
+function agentColumnValue(record: LocalAgentRecord, field: AgentPatchField): string | number | null {
+  switch (field) {
+    case "workspaceRoot": return resolve(record.workspaceRoot);
+    case "errorRetryable": return record.errorRetryable === undefined ? null : String(record.errorRetryable);
+    case "progress": return record.progress ? JSON.stringify(decodeAgentProgress(record.progress)) ?? null : null;
+    default: return record[field] ?? null;
+  }
 }
 
 function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
@@ -710,6 +707,7 @@ function rowToLocalAgentRecord(row: LocalAgentRow): LocalAgentRecord {
     model: row.model ?? undefined,
     effort: row.effort ?? undefined,
     providerSessionId: row.provider_session_id ?? undefined,
+    providerSessionWriteMode: row.provider_session_write_mode ?? undefined,
     status: readStatus(row.status),
     latestResponse: row.latest_response ?? undefined,
     error: row.error ?? undefined,
@@ -735,18 +733,15 @@ function readControlState(value: string): AgentControlState {
   return "reconcile_required";
 }
 
-function rowToLocalAgentTurnRecord(row: LocalAgentTurnRow): LocalAgentTurnRecord {
+function rowToLocalAgentTurnState(row: LocalAgentTurnRow): LocalAgentTurnState {
   return {
     id: row.id,
     agentId: row.agent_id,
-    prompt: row.prompt,
     status: readTurnStatus(row.status),
     response: row.response ?? undefined,
     error: row.error ?? undefined,
     errorCode: row.error_code ?? undefined,
     errorRetryable: readOptionalBoolean(row.error_retryable),
-    createdAt: row.created_at,
-    completedAt: row.completed_at ?? undefined,
   };
 }
 

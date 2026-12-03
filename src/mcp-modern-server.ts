@@ -16,6 +16,14 @@ export interface ModernMcpServerAdapter {
   registrationTarget: McpRegistrationTarget;
 }
 
+export async function loadStdioWorkerRuntime() {
+  const [zod, { StdioServerTransport }] = await Promise.all([
+    import("zod/v4"),
+    import("@modelcontextprotocol/server/stdio"),
+  ]);
+  return { zod, StdioServerTransport };
+}
+
 type RegistrationReplay = (target: McpRegistrationTarget) => void;
 
 type ModernRegisterTool = (
@@ -85,19 +93,6 @@ export function compileMcpRegistrationSurface(
   const compiled = Object.freeze(registrations.slice());
   return (target) => {
     for (const replay of compiled) replay(target);
-  };
-}
-
-export function modernMcpAdapterErrorLogFields(error: Error): Record<string, unknown> {
-  const cause = error.cause;
-  return {
-    error: error.message,
-    errorName: error.name,
-    ...(cause === undefined ? {} : {
-      cause: cause instanceof Error
-        ? { name: cause.name, message: cause.message }
-        : { name: typeof cause, message: String(cause) },
-    }),
   };
 }
 

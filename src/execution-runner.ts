@@ -1,6 +1,7 @@
-import { fork, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { WindowsJobObject } from "./windows-job-object.js";
+import { waitForWindowsRunnerReady } from "./windows-runner-ready.js";
 import { prepareWindowsCommand, type WindowsCommandLine } from "./windows-command-line.js";
 
 type RunnerSignal = {
@@ -31,6 +32,7 @@ export interface WindowsCommandInput {
   commandLine?: WindowsCommandLine;
   cwd: string;
   environment: Record<string, string>;
+  windowsHide?: boolean;
   /** Called BEFORE GO. The caller must durably persist armed evidence here. */
   persistArmed: (proof: RunnerArmedIdentity) => Promise<void> | void;
   onStdout?: (chunk: Buffer) => void;
@@ -75,30 +77,6 @@ async function awaitZero(job: WindowsJobObject, deadlineMs: number): Promise<voi
     await delay(40);
   } while (Date.now() <= until);
   throw new Error("WINDOWS_JOB_CLEANUP_PENDING: membership did not reach zero within verification window.");
-}
-
-async function waitForReady(child: ChildProcess, input: WindowsCommandInput): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => fail(new Error("RUNNER_READY_TIMEOUT")), 8_000);
-    function tidy() {
-      clearTimeout(timer);
-      child.off("message", onMessage);
-      child.off("error", fail);
-      child.off("exit", onExit);
-    }
-    function fail(error: Error) { tidy(); reject(error); }
-    function onExit(code: number | null) { fail(new Error(`RUNNER_EXIT_BEFORE_ARM: code=${code}`)); }
-    function onMessage(raw: unknown) {
-      const message = raw as Partial<RunnerSignal>;
-      if (message?.type !== "READY" || message.executionId !== input.executionId ||
-          message.generation !== input.generation || message.sequence !== 1) return;
-      tidy();
-      resolve();
-    }
-    child.on("message", onMessage);
-    child.once("error", fail);
-    child.once("exit", onExit);
-  });
 }
 
 async function cleanStartup(job?: WindowsJobObject, child?: ChildProcess): Promise<void> {
@@ -223,13 +201,15 @@ export class WindowsCommandRunner {
         import.meta.url,
       ));
       job = new WindowsJobObject("Global");
-      child = fork(modulePath, [], {
+      const loaderArgs = modulePath.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [];
+      child = spawn(process.execPath, [...loaderArgs, modulePath], {
         cwd: input.cwd,
         env: bootstrapEnv(input),
-        execArgv: modulePath.endsWith(".ts") ? ["--import", import.meta.resolve("tsx")] : [],
+        windowsHide: input.windowsHide,
         stdio: ["pipe", "pipe", "pipe", "ipc"],
       });
-      await waitForReady(child, input);
+      await waitForWindowsRunnerReady(child, input, "RUNNER_READY_TIMEOUT",
+        code => `RUNNER_EXIT_BEFORE_ARM: code=${code}`);
       if (!child.pid) throw new Error("RUNNER_NOT_READY");
       const runnerCreatedAt = job.assignVerified(child.pid);
       const memberCount = job.activeProcesses();
@@ -307,14 +287,15 @@ export class WindowsCommandRunner {
   }
 
   private async drainWhenWorkEnds(drainMs: number): Promise<void> {
-    while (!this.settled && !this.cancelling && this.child.connected) {
+    // ROOT_EXIT can arrive just before Windows updates Job membership.
+    for (let waitMs = 10; !this.settled && !this.cancelling && this.child.connected; waitMs = 100) {
       // The idle bootstrap is the final member. Output handles alone cannot
       // prove that work is finished, and an active descendant keeps its claim.
       if (this.job.activeProcesses() === 1) {
         this.send("DRAIN", { drainMs });
         return;
       }
-      await delay(100);
+      await delay(waitMs);
     }
   }
 

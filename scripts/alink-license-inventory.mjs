@@ -1,6 +1,8 @@
 import { readdir, readFile, writeFile } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 
+export const isAlinkPackageNotice = name => /^(licen[cs]e|copying|notice)([.-]|$)/i.test(name);
+
 // The offline installer uses a hoisted production dependency tree. Keep the
 // inventory relative to that tree and preserve all upstream package files.
 export async function writeAlinkLicenseInventory(app) {
@@ -22,7 +24,7 @@ export async function writeAlinkLicenseInventory(app) {
         items.push({name:manifest.name,version:manifest.version,
           license:manifest.license??manifest.licenses??null,
           path:relative(modules,path).replaceAll("\\","/"),
-          notices:files.filter(e=>e.isFile()&&/^(licen[cs]e|copying|notice)([.-]|$)/i.test(e.name)).map(e=>e.name).sort(),
+          notices:files.filter(e=>e.isFile()&&isAlinkPackageNotice(e.name)).map(e=>e.name).sort(),
           readmes:files.filter(e=>e.isFile()&&/^readme(\.|$)/i.test(e.name)).map(e=>e.name).sort()});
       }
       await inspect(join(path,"node_modules"));

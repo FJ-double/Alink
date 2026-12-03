@@ -23,7 +23,6 @@ production dependency inventory, not inferred from package version ranges.
 | better-sqlite3 | 12.10.0 | MIT |
 | cross-spawn | 7.0.6 | MIT |
 | diff | 8.0.3 | BSD-3-Clause |
-| drizzle-orm | 0.45.2 | Apache-2.0 |
 | exceljs | 4.4.0 | MIT |
 | express | 5.2.1 | MIT |
 | jsonc-parser | 3.3.1 | MIT |

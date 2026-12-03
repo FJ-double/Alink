@@ -14,8 +14,11 @@ import Database from "better-sqlite3";
 import { databasePath } from "./db/client.js";
 import { existsSync } from "node:fs";
 import { liteRootRuleSchema } from "./alink-root-policy.js";
+import { DEVSPACE_VERSION } from "./version.js";
 import { canonicalPathIdentity } from "./roots.js";
-import { AlinkServiceBusy, type AlinkService } from "./alink-service.js";
+import type { AlinkService } from "./alink-service.js";
+import { AlinkServiceBusy } from "./alink-lifecycle-lock.js";
+import type { Request } from "express";
 
 const hash = (value: string) => createHash("sha256").update(value).digest();
 const providerEdit = z.object({
@@ -38,8 +41,18 @@ const edits = z.object({
   maxConcurrentAgents: z.number().int().min(1).max(16),
 }).strict();
 
+interface BridgedRuntime {
+  version: string;
+  state: "running" | "stopped" | "changing";
+  restartRequired: boolean;
+  active: { mcpUrl: string; roots: string[]; allowedTools: readonly string[]; staticTokensEnabled: boolean };
+  listener: { host: string; port: number } | null;
+  uptimeSeconds: number | null;
+}
+
 /** A distinct listener, never mounted on the public MCP Express application. */
-export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, onShutdown?: () => void) {
+export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, onShutdown?: () => void,
+  bridgedRuntime?: (req: Request) => BridgedRuntime) {
   const app = express();
   let shuttingDown = false;
   app.disable("x-powered-by");
@@ -64,6 +77,16 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     staticTokensEnabled: stored.staticTokens.enabled, publicBaseUrl: stored.server.publicBaseUrl,
     maxConcurrentAgents: stored.subagents.maxConcurrentAgents ?? 2,
   });
+  const system = (req: Request, bridged?: BridgedRuntime) => {
+    const status = service?.status();
+    const address = req.socket.localAddress, port = bridged ? config.liteAdminPort : req.socket.localPort;
+    return {
+      version: bridged?.version ?? DEVSPACE_VERSION, platform: process.platform, arch: process.arch,
+      uptimeSeconds: bridged?.uptimeSeconds ?? status?.uptimeSeconds ?? null,
+      mcpListener: bridged?.listener ?? status?.listener ?? null,
+      adminListener: address && port ? { host: address, port } : null,
+    };
+  };
   app.use((req, res, next) => {
     const host = req.headers.host ?? "";
     if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(host) ||
@@ -86,18 +109,21 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     next();
   });
   app.use(express.json({ limit: "256kb" }));
-  app.get("/api/settings", (_req, res) => {
+  app.get("/api/settings", (req, res) => {
     const stored = read();
     if (stored.tools.mode !== "lite") { res.status(409).json({ error: "Configuration is not Alink Lite." }); return; }
     const status = service?.status();
+    const bridged = bridgedRuntime?.(req);
     const active = status?.config ?? config;
-    res.json({ revision: revision(stored), restartRequired: revision(stored) !== (status ? status.revision : startupRevision),
-      service: { controllable: !!service, state: status?.state ?? "running" },
+    res.json({ revision: revision(stored), restartRequired: bridged?.restartRequired ?? revision(stored) !== (status ? status.revision : startupRevision),
+      service: { controllable: Boolean(service || bridged), state: bridged?.state ?? status?.state ?? "running" },
       ...publicSettings(stored), tools: ALINK_TOOLS,
-      active: { mcpUrl: new URL("/mcp", active.publicBaseUrl).toString(), roots: status && !status.config ? [] : active.allowedRoots,
+      active: bridged?.active ?? { mcpUrl: new URL("/mcp", active.publicBaseUrl).toString(), roots: status && !status.config ? [] : active.allowedRoots,
         allowedTools: status && !status.config ? [] : active.liteAllowedTools ?? ALINK_TOOLS,
         staticTokensEnabled: active.staticTokens?.enabled ?? false },
-      availability: getLocalAgentProviderAvailabilitySnapshot(process.env, stored.subagents, true).map(p => ({ name: p.name, available: p.available })),
+      system: system(req, bridged),
+      availability: getLocalAgentProviderAvailabilitySnapshot(process.env, stored.subagents, true)
+        .map(({ name, available, executable }) => ({ name, available, executable })),
       tokens: store.list() });
   });
   app.post("/api/service", async (req, res) => {
@@ -191,9 +217,10 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     }
     res.json({ saved: true, restartRequired: true, revision: revision(read()) });
   });
-  app.get("/api/runtime", (_req, res) => {
+  app.get("/api/runtime", (req, res) => {
     const path = databasePath(config.stateDir);
-    if (!existsSync(path)) { res.json({ available: false }); return; }
+    const runtimeSystem = system(req, bridgedRuntime?.(req));
+    if (!existsSync(path)) { res.json({ available: false, system: runtimeSystem }); return; }
     const db = new Database(path, { readonly: true, fileMustExist: true });
     try {
       const count = (table: "execution_claims" | "execution_waiters") =>
@@ -203,7 +230,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
         from local_agent_sessions s where substr(s.workspace_id,1,5)='lite_' order by s.updated_at desc limit 30`).all();
       const operations = db.prepare(`select kind,status,created_at,finished_at from console_operations
         order by created_at desc limit 30`).all();
-      res.json({ available: true, claims: count("execution_claims"), waiting: count("execution_waiters"),
+      res.json({ available: true, system: runtimeSystem, claims: count("execution_claims"), waiting: count("execution_waiters"),
         agents, operations, usageNote: "Observed cumulative tokens in current provider thread; null means unknown. Do not sum cumulative observations." });
     } finally { db.close(); }
   });
@@ -237,5 +264,6 @@ export async function startAlinkAdmin(config: ServerConfig, service?: AlinkServi
     listener.closeAllConnections();
     try { await closed; } finally { admin.close(); }
   })();
-  return { url: "http://127.0.0.1:" + port, close };
+  const address = listener.address();
+  return { url: "http://127.0.0.1:" + (address && typeof address !== "string" ? address.port : port), close };
 }

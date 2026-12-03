@@ -1,0 +1,17 @@
+diff --git a/lib/stream/DataWorker.js b/lib/stream/DataWorker.js
+--- a/lib/stream/DataWorker.js
++++ b/lib/stream/DataWorker.js
+@@ -93,6 +93,13 @@
+     } else {
+         switch(this.type) {
+         case "string":
++            // UTF-8 encoding runs on each string chunk independently. Keep
++            // surrogate pairs together when a chunk ends between their halves.
++            if (nextIndex < this.max &&
++                (this.data.charCodeAt(nextIndex - 1) & 0xfc00) === 0xd800 &&
++                (this.data.charCodeAt(nextIndex) & 0xfc00) === 0xdc00) {
++                nextIndex++;
++            }
+             data = this.data.substring(this.index, nextIndex);
+             break;
+         case "uint8array":

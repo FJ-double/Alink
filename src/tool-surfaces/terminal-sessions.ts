@@ -3,7 +3,7 @@ import { basename } from "node:path";
 import { promisify } from "node:util";
 import * as z from "zod/v4";
 import { resultOutputSchema, textBlock } from "./shared.js";
-import { workspaceIdDescription, type ToolRegistrationContext } from "./types.js";
+import type { ToolRegistrationContext } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 export async function listSystemProcesses(filter = "", limit = 80): Promise<Array<{ pid: number; name: string }>> {
@@ -24,29 +24,6 @@ export async function listSystemProcesses(filter = "", limit = 80): Promise<Arra
   const needle = filter.toLowerCase();
   return all.filter(p => Number.isInteger(p.pid) && p.pid > 0 && p.name.toLowerCase().includes(needle))
     .slice(0, Math.min(limit, 200));
-}
-
-export function registerTerminalManagementTools({ server, workspaces, processSessions }: ToolRegistrationContext): void {
-  server.registerTool("terminal_sessions", {
-    title: "Managed terminal sessions",
-    description: "List Taskquay-owned terminal sessions for one workspace or terminate one of those sessions. Does not operate on processes from other workspaces. A terminate request initiates termination; poll to verify process exit.",
-    inputSchema: {
-      workspace_id: z.string().describe(workspaceIdDescription),
-      action: z.enum(["list", "terminate"]),
-      session_id: z.number().int().positive().optional(),
-    },
-    outputSchema: resultOutputSchema(),
-    annotations: { readOnlyHint: false, destructiveHint: true },
-  }, async ({ workspace_id, action, session_id }) => {
-    await workspaces.getWorkspace(workspace_id);
-    if (action === "terminate") {
-      if (session_id === undefined) throw new Error("session_id required for terminate.");
-      processSessions.terminate(workspace_id, session_id);
-    }
-    const result = JSON.stringify({ action, sessions: processSessions.listOwnedSessions(workspace_id) });
-    return { content: [textBlock(result)], structuredContent: { result } };
-  });
-  registerSystemProcessTool(server);
 }
 
 export function registerSystemProcessTool(server: ToolRegistrationContext["server"]): void {

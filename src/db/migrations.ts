@@ -1,7 +1,4 @@
 import type Database from "better-sqlite3";
-import { realpathSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, dirname, resolve, sep } from "node:path";
 import { migrateProjectConsole } from "../project-console-schema.js";
 
 interface Migration {
@@ -123,7 +120,34 @@ migrations.push({
   },
 });
 
+export function getDatabaseMigrationPlan(): readonly { version: number; name: string }[] {
+  return migrations.map(({ version, name }) => ({ version, name }));
+}
+
+function readAppliedMigrations(sqlite: Database.Database): Set<number> {
+  const appliedRows = sqlite
+    .prepare("select version, name from devspace_schema_migrations order by version")
+    .all() as Array<{ version: number; name: string }>;
+  for (const row of appliedRows) {
+    const expected = migrationsByVersion.get(row.version);
+    if (!expected) {
+      throw new Error(
+        `Database migration history is incompatible: version ${row.version} (${JSON.stringify(row.name)}) is unknown to this build.`,
+      );
+    }
+    if (row.name !== expected.name) {
+      throw new Error(
+        `Database migration history is incompatible: version ${row.version} is recorded as ${JSON.stringify(row.name)}, but this build expects ${JSON.stringify(expected.name)}.`,
+      );
+    }
+  }
+  return new Set(appliedRows.map((row) => row.version));
+}
+
 export function migrateDatabase(sqlite: Database.Database): void {
+  const hasHistory = sqlite.prepare("select 1 from sqlite_schema where type = 'table' and name = 'devspace_schema_migrations'").get();
+  if (hasHistory && readAppliedMigrations(sqlite).size === migrations.length) return;
+
   const migrate = sqlite.transaction(() => {
     sqlite.exec(`
       create table if not exists devspace_schema_migrations (
@@ -133,24 +157,7 @@ export function migrateDatabase(sqlite: Database.Database): void {
       );
     `);
 
-    const appliedRows = sqlite
-      .prepare("select version, name from devspace_schema_migrations order by version")
-      .all() as Array<{ version: number; name: string }>;
-    const migrationsByVersion = new Map(migrations.map((migration) => [migration.version, migration]));
-    for (const row of appliedRows) {
-      const expected = migrationsByVersion.get(row.version);
-      if (!expected) {
-        throw new Error(
-          `Database migration history is incompatible: version ${row.version} (${JSON.stringify(row.name)}) is unknown to this build.`,
-        );
-      }
-      if (row.name !== expected.name) {
-        throw new Error(
-          `Database migration history is incompatible: version ${row.version} is recorded as ${JSON.stringify(row.name)}, but this build expects ${JSON.stringify(expected.name)}.`,
-        );
-      }
-    }
-    const applied = new Set(appliedRows.map((row) => row.version));
+    const applied = readAppliedMigrations(sqlite);
     const recordMigration = sqlite.prepare(
       "insert into devspace_schema_migrations (version, name, applied_at) values (?, ?, ?)",
     );
@@ -163,41 +170,6 @@ export function migrateDatabase(sqlite: Database.Database): void {
   });
 
   migrate.immediate();
-}
-
-/**
- * Disposable schema-v17 source builder for migration rehearsal ONLY.
- * Never call this from the production database opener. Its safety
- * boundaries are deliberately separate from migrateDatabase().
- */
-export function createTestOnlyVersion17Fixture(sqlite: Database.Database): void {
-  if(process.env.TASKQUAY_SQLITE_SHADOW_REHEARSAL!=="1") {
-    throw new Error("SQLITE_V17_FIXTURE_EXPLICIT_TEST_GATE_REQUIRED");
-  }
-  // The fixture may never initialize a real Taskquay DB, even if an
-  // operator accidentally sets the test environment switch.
-  const parent=realpathSync(dirname(sqlite.name));
-  const temp=realpathSync(tmpdir());
-  if(!parent.toLowerCase().startsWith((temp+sep).toLowerCase()) ||
-     !basename(parent).startsWith("taskquay-sqlite-shadow-") ||
-     !/^v17-source-[a-z0-9-]+\.sqlite$/i.test(basename(sqlite.name)) ||
-     resolve(sqlite.name).toLowerCase()!==sqlite.name.toLowerCase()) {
-    throw new Error("SQLITE_V17_FIXTURE_TEMP_SOURCE_ONLY");
-  }
-  const start=sqlite.prepare("select count(*) as n from sqlite_master where type='table'").get() as {n:number};
-  if(start.n!==0)throw new Error("SQLITE_V17_FIXTURE_MUST_START_EMPTY");
-  const run=sqlite.transaction(()=>{
-    sqlite.exec(`create table devspace_schema_migrations (
-      version integer primary key, name text not null, applied_at text not null
-    );`);
-    const record=sqlite.prepare("insert into devspace_schema_migrations (version,name,applied_at) values(?,?,?)");
-    for(const migration of migrations){
-      if(migration.version>17)continue;
-      migration.up(sqlite);
-      record.run(migration.version,migration.name,new Date().toISOString());
-    }
-  });
-  run.immediate();
 }
 
 migrations.push({ version: 11, name: "project-console-work-ledger", up: migrateProjectConsole });
@@ -422,6 +394,41 @@ migrations.push({ version: 24, name: "alink-posix-command-proof", up(sqlite) {
     machine_id text not null, boot_id text not null
   )`);
 }});
+migrations.push({ version: 25, name: "alink-native-document-claims", up(sqlite) {
+  sqlite.exec(`create table alink_native_document_claims (
+    claim_id text primary key references execution_claims(id) on delete cascade,
+    operation_id text not null unique
+  )`);
+}});
+migrations.push({ version: 26, name: "alink-posix-agent-proof", up(sqlite) {
+  sqlite.exec(`create table alink_posix_agent_claims (
+    claim_id text primary key references execution_claims(id) on delete cascade,
+    agent_execution_id text not null unique references console_executions(id),
+    turn_id integer unique references local_agent_turns(id),
+    machine_id text not null, boot_id text not null
+  );
+  create table alink_posix_agent_recoveries (
+    claim_id text primary key, checkout_root text not null,
+    agent_execution_id text not null references console_executions(id),
+    previous_boot text not null, current_boot text not null, recovered_at text not null
+  )`);
+}});
+
+migrations.push({ version: 27, name: "claude-session-write-mode", up(sqlite) {
+  addColumnIfMissing(sqlite, "local_agent_sessions", "provider_session_write_mode",
+    "text check (provider_session_write_mode in ('read_only', 'allowed', 'full_access'))");
+}});
+
+migrations.push({ version: 28, name: "agent-usage-snapshot-order", up(sqlite) {
+  sqlite.exec(`
+    create index agent_usage_snapshots_recent
+      on agent_usage_snapshots(agent_id, observed_at desc, total_tokens desc, thread_id, turn_id);
+    create index agent_usage_snapshots_thread_latest
+      on agent_usage_snapshots(agent_id, thread_id, total_tokens desc, observed_at desc, turn_id);
+  `);
+}});
+
+const migrationsByVersion = new Map(migrations.map((migration) => [migration.version, migration]));
 
 function migrateWorkspaceState(sqlite: Database.Database): void {
   sqlite.exec(`

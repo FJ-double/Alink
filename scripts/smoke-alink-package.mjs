@@ -7,16 +7,25 @@ import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { createRequire } from "node:module";
+const { platform, arch } = process;
+const isMac = platform === "darwin" && arch === "arm64";
+assert.ok(isMac || (platform === "win32" && arch === "x64"), "Run package smoke on Windows x64 or macOS arm64.");
 const stage = process.argv[2] ? resolve(process.argv[2]) : resolve(import.meta.dirname, "../releases/alink-package");
 const pkg = JSON.parse(await readFile(join(stage, "package.json"), "utf8"));
+const buildInfo = JSON.parse(await readFile(join(stage, "build-info.json"), "utf8"));
+assert.deepEqual(pkg.os, [platform]);
+assert.deepEqual(pkg.cpu, [arch]);
 assert.deepEqual(Object.keys(pkg.bin), ["alink"]);
+assert.equal(buildInfo.version, pkg.version);
+assert.equal(buildInfo.platform, platform);
+assert.equal(buildInfo.arch, arch);
 const require = createRequire(join(stage, "package.json"));
 for (const name of ["better-sqlite3", "koffi", "express", "@modelcontextprotocol/sdk/server/mcp.js"]) {
   assert.ok((await realpath(require.resolve(name))).startsWith(await realpath(join(stage, "node_modules"))), "Dependency resolved outside staged package: " + name);
 }
 const root = await realpath(await mkdtemp(join(tmpdir(), "alink-package-smoke-")));
 // Exercise the private short-socket fallback with the real packaged daemon.
-const home = join(root, process.platform==="darwin"?"long-"+ "x".repeat(90):"alink"), full = join(root, "taskquay"), cwd = join(root, "allowed");
+const home = join(root, isMac ? "long-" + "x".repeat(90) : "alink"), full = join(root, "taskquay"), cwd = join(root, "allowed");
 await mkdir(full); await mkdir(cwd);
 await writeFile(join(full, "config.jsonc"), "fixture must not change");
 await writeFile(join(cwd, "probe.txt"), "ALINK_PACKAGED_READ");
@@ -30,7 +39,7 @@ const reserve = async () => {
 };
 let child, adminBase, mcpBase, owner;
 try {
-  assert.equal(run("version"), "0.1.0-dev.1");
+  assert.equal(run("version"), pkg.version);
   run("init");
   owner = run("owner-token");
   assert.notEqual(owner, env.DEVSPACE_OAUTH_OWNER_TOKEN);

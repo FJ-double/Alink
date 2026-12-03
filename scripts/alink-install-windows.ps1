@@ -2,7 +2,8 @@ param(
   [string]$Destination = (Join-Path $env:LOCALAPPDATA 'Alink\app'),
   [string]$DataDirectory = (Join-Path $env:USERPROFILE '.alink'),
   [switch]$AutoStart,
-  [switch]$Start
+  [switch]$Start,
+  [ValidateSet('node','go')][string]$Runtime = 'node'
 )
 $ErrorActionPreference = 'Stop'
 if (-not [Environment]::Is64BitOperatingSystem -or $env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'Alink requires Windows x64 and 64-bit PowerShell.' }
@@ -10,43 +11,81 @@ $Source = [IO.Path]::GetFullPath($PSScriptRoot)
 $Destination = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
 $DataDirectory = [IO.Path]::GetFullPath($DataDirectory).TrimEnd('\')
 if ($Destination -eq $DataDirectory -or $DataDirectory.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase) -or $Destination.StartsWith($DataDirectory+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Installation and data directories must be separate.' }
+if ($Destination -eq $Source -or $Destination.StartsWith($Source+'\',[StringComparison]::OrdinalIgnoreCase) -or $Source.StartsWith($Destination+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'Use a new installation directory separate from the extracted package.' }
 if (Test-Path -LiteralPath $Destination) { throw "Destination already exists: $Destination" }
 if (-not (Test-Path -LiteralPath (Join-Path $Source 'runtime\node.exe'))) { throw 'Offline runtime missing.' }
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\package.json') | ConvertFrom-Json
+$build = Get-Content -Raw -LiteralPath (Join-Path $Source 'app\build-info.json') | ConvertFrom-Json
+if ($manifest.name -cne 'alink-local' -or $manifest.version -isnot [string] -or -not $manifest.version -or
+    $build.product -cne 'Alink' -or $build.version -cne $manifest.version -or $build.platform -cne 'win32' -or $build.arch -cne 'x64') {
+  throw 'Alink package version or platform is inconsistent.'
+}
+if ($build.nativeHost -and -not (Test-Path -LiteralPath (Join-Path $Source 'app\bin\alink-native-host.exe') -PathType Leaf)) {
+  throw 'The declared Alink native host is missing from the package.'
+}
+if ($build.nativeHost.mutationWorker -and -not (Test-Path -LiteralPath (Join-Path $Source 'app\dist\alink-mutation-worker.js') -PathType Leaf)) {
+  throw 'The declared Alink mutation worker is missing from the package.'
+}
+if ($Runtime -eq 'go' -and -not $build.nativeHost) { throw 'The Go runtime requires an Alink hybrid package.' }
 $sha = [Security.Cryptography.SHA256]::Create()
 try { $id = ([BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($Destination.ToLowerInvariant())))).Replace('-','').Substring(0,12) } finally { $sha.Dispose() }
 $shortcut = Join-Path ([Environment]::GetFolderPath('Startup')) "Alink-$id.lnk"
 if ($AutoStart -and (Test-Path -LiteralPath $shortcut)) { throw "Autostart entry already exists: $shortcut" }
 $oldHome = $env:ALINK_HOME
+$parent = [IO.Path]::GetDirectoryName($Destination)
+[IO.Directory]::CreateDirectory($parent) | Out-Null
+$stage = Join-Path $parent ('.alink-install-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $stage | Out-Null
+$published = $false
 try {
-  New-Item -ItemType Directory -Path $Destination | Out-Null
   foreach($name in @('app','runtime','alink-uninstall-windows.ps1','alink.ps1')) {
-    Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $Destination -Recurse
+    Copy-Item -LiteralPath (Join-Path $Source $name) -Destination $stage -Recurse
   }
   $node = Join-Path $Destination 'runtime\node.exe'
   $cli = Join-Path $Destination 'app\dist\alink-cli.js'
   $env:ALINK_HOME = $DataDirectory
-  & $node $cli init
-  if ($LASTEXITCODE -ne 0) { throw 'Alink initialization failed. Inspect the dedicated installation and data directories.' }
-  $receipt = @{ product='Alink'; schema=1; destination=$Destination; dataDirectory=$DataDirectory; startupShortcut= $(if ($AutoStart) {$shortcut} else {$null}) }
-  $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $Destination 'alink-install.json') -Encoding UTF8
+  $initArgs = if ($Runtime -eq 'go') { @('--runtime','go') } else { @() }
+  & (Join-Path $stage 'runtime\node.exe') (Join-Path $stage 'app\dist\alink-cli.js') init @initArgs
+  if ($LASTEXITCODE -ne 0) { throw 'Alink initialization failed. Inspect the dedicated data directory before retrying.' }
+  $receipt = @{ product='Alink'; schema=1; version=$manifest.version; destination=$Destination; dataDirectory=$DataDirectory; startupShortcut= $(if ($AutoStart) {$shortcut} else {$null}) }
+  if ($Runtime -eq 'go') { $receipt.runtime = 'go' }
+  $receipt | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $stage 'alink-install.json') -Encoding UTF8
   $launcher = Join-Path $Destination 'start-alink.vbs'
+  $serve = if ($Runtime -eq 'go') { '"{0}" serve-installed' -f (Join-Path $Destination 'app\bin\alink-native-host.exe') } else { '"{0}" "{1}" serve' -f $node, $cli }
+  $quotedServe = '"' + $serve.Replace('"','""') + '"'
   $launchText = @"
 Set shell = CreateObject("WScript.Shell")
 shell.Environment("PROCESS")("ALINK_HOME") = "$($DataDirectory.Replace('"','""'))"
 shell.CurrentDirectory = "$($Destination.Replace('"','""'))"
-shell.Run """$node"" ""$cli"" serve", 0, False
+shell.Run $quotedServe, 0, False
 "@
-  Set-Content -LiteralPath $launcher -Value $launchText -Encoding Unicode
+  Set-Content -LiteralPath (Join-Path $stage 'start-alink.vbs') -Value $launchText -Encoding Unicode
   if ($AutoStart) {
-    $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
+    $link = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $stage 'pending-autostart.lnk'))
     $link.TargetPath = Join-Path $env:WINDIR 'System32\wscript.exe'
     $link.Arguments = '"' + $launcher + '"'
     $link.WorkingDirectory = $Destination
     $link.Save()
   }
-  if ($Start) { Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('"' + $launcher + '"') }
+  # Same-parent directory move publishes atomically and refuses to replace a destination.
+  [IO.Directory]::Move($stage, $Destination)
+  $published = $true
+  if ($AutoStart) {
+    # Registration is post-install; trouble here must not invalidate the installed app.
+    try { [IO.File]::Move((Join-Path $Destination 'pending-autostart.lnk'), $shortcut) }
+    catch { Write-Warning "Alink installed, but the Startup shortcut was not registered: $_" }
+  }
+  if ($Start) {
+    try { Start-Process -FilePath (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList ('"' + $launcher + '"') }
+    catch { Write-Warning "Alink installed, but the launcher could not start: $_" }
+  }
   Write-Output "Installed Alink: $Destination"
   Write-Output "Data: $DataDirectory"
   Write-Output 'Default local management: http://127.0.0.1:7687'
   Write-Output 'Use alink.ps1 owner-token to obtain the local administrator token.'
-} finally { $env:ALINK_HOME = $oldHome }
+} finally {
+  $env:ALINK_HOME = $oldHome
+  if (-not $published -and (Test-Path -LiteralPath $stage)) {
+    Remove-Item -LiteralPath $stage -Recurse -Force
+  }
+}

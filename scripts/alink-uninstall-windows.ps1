@@ -6,10 +6,13 @@ $receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
 if ($receipt.product -ne 'Alink' -or $receipt.schema -ne 1 -or $receipt.destination -ne $destination) { throw 'Alink installation identity mismatch.' }
 $node = Join-Path $destination 'runtime\node.exe'
 $cli = Join-Path $destination 'app\dist\alink-cli.js'
+$executables = @($node,(Join-Path $destination 'app\bin\alink-native-host.exe'))
 function Get-AlinkProcesses {
-  # Both Windows process views must agree that the installed executable is idle.
-  $cim = @(Get-CimInstance Win32_Process -Filter "Name='node.exe'" -ErrorAction Stop | Where-Object { $_.ExecutablePath -eq $node } | ForEach-Object { $_.ProcessId })
-  $native = @(Get-Process -Name node -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $node } | ForEach-Object { $_.Id })
+  # Both Windows process views must agree that the installed runtimes are idle.
+  $cim = @(Get-CimInstance Win32_Process -Filter "Name='node.exe' OR Name='alink-native-host.exe'" -ErrorAction Stop |
+    Where-Object { $executables -contains $_.ExecutablePath } | ForEach-Object { $_.ProcessId })
+  $native = @(Get-Process -Name node,alink-native-host -ErrorAction SilentlyContinue |
+    Where-Object { $executables -contains $_.Path } | ForEach-Object { $_.Id })
   @($cim + $native | Sort-Object -Unique)
 }
 if ((Get-AlinkProcesses).Count -gt 0) {

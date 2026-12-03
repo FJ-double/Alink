@@ -124,13 +124,6 @@ function environmentValueCaseInsensitive(env: NodeJS.ProcessEnv, key: string): s
   return found === undefined ? undefined : env[found];
 }
 
-export function localAgentProviderEnvironmentOverrides(
-  config: SubagentsConfig,
-  provider: LocalAgentProvider,
-): Record<string, string> {
-  return { ...subagentProviderConfig(config, provider)?.env };
-}
-
 export function providerCommandVariable(provider: LocalAgentProvider): string | undefined {
   switch (provider) {
     case "codex": return "CODEX_COMMAND";

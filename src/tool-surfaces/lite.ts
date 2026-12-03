@@ -1,18 +1,18 @@
 import { readdir } from "node:fs/promises";
 import { dirname, isAbsolute } from "node:path";
 import * as z from "zod/v4";
-import { resolvePathInsideCanonicalRoot } from "../roots.js";
+import { AccessDeniedError, isPathInsideRoot, resolveAllowedPath } from "../roots.js";
 import { authorizeLitePath, type LitePermission } from "../alink-root-policy.js";
 import { liteScope } from "./lite-scope.js";
 import { readFileTool, writeFileTool } from "../pi-tools.js";
 import { applyPatch, parsePatch } from "../apply-patch.js";
-import { readContextFile } from "../workspace-context.js";
+import { readContextSource } from "../workspace-context.js";
 import { shellToolAnnotations, WRITE_TOOL_ANNOTATIONS, type ToolRegistrationContext } from "./types.js";
 import { WorkLedger } from "../work-ledger.js";
 import { trackedWork } from "../tracked-operation.js";
 import { argumentFingerprint } from "../mcp-request-diagnostics.js";
-import { MAX_PROCESS_YIELD_MS, type ProcessSnapshot } from "../process-sessions.js";
-import { commandClaimIdPattern } from "../command-claim-recovery.js";
+import { MAX_PROCESS_YIELD_MS } from "../process-platform.js";
+import type { ProcessSnapshot } from "../process-sessions.js";
 import { jsonReply, textPage } from "../bounded-reply.js";
 
 const requestKey = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/);
@@ -24,9 +24,26 @@ function commandReply(snapshot: ProcessSnapshot) {
     output: page.text, output_truncated: snapshot.outputTruncated || page.nextOffset !== null,
     running: snapshot.running, phase: snapshot.phase, session_id: snapshot.sessionId,
     execution_id: snapshot.executionId, exit_code: snapshot.exitCode, signal: snapshot.signal,
+    claim_id: snapshot.claimId, resource_state: snapshot.resourceState,
     wall_time_ms: snapshot.wallTimeMs, terminal_replay: snapshot.terminalReplay,
     execution: snapshot.execution,
   }, true);
+}
+
+function* matchingLines(text: string, query: string) {
+  if (query.includes("\n")) return;
+  let start = 0, line = 1;
+  for (let found = text.indexOf(query); found !== -1;) {
+    let end = text.indexOf("\n", start);
+    while (end !== -1 && end < found) {
+      start = end + 1;
+      line++;
+      end = text.indexOf("\n", start);
+    }
+    const contentEnd = end === -1 ? text.length : end - Number(text.charCodeAt(end - 1) === 13);
+    if (found + query.length <= contentEnd) yield { line, text: text.slice(start, Math.min(start + 200, contentEnd)) };
+    found = end === -1 ? -1 : text.indexOf(query, end + 1);
+  }
 }
 
 export function liteInstructions(): string {
@@ -34,6 +51,7 @@ export function liteInstructions(): string {
 }
 
 export function registerLiteTools({ server, config, processSessions }: Pick<ToolRegistrationContext, "server" | "config" | "processSessions">): void {
+  const database = processSessions.executionCoordinator?.sharedDatabaseHandle;
   const authorized = async (path: string): Promise<string> => {
     if (!isAbsolute(path)) throw new Error("An absolute path is required.");
     return authorizeLitePath(config, path, path, "read");
@@ -54,7 +72,7 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
     return row ? ledger.requireScope(row.id,s.directory,s.workspaceId) : undefined;
   };
   const internalRun = (s: Awaited<ReturnType<typeof scope>>, kind: string, key: string) => {
-    const ledger = new WorkLedger(config.stateDir);
+    const ledger = new WorkLedger(config.stateDir, database);
     try {
       return ledger.db.transaction(() => (findRun(ledger,s,kind,key) ?? ledger.begin({
         root:s.directory, workspaceId:s.workspaceId,workItemId:s.workspaceId,
@@ -63,11 +81,12 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       })).id).immediate();
     } finally { ledger.close(); }
   };
-  const relativeFile = async (root: string, path: string, permission: LitePermission, originalCwd = root) => {
+  const relativeFile = async (root: string, path: string, permission: LitePermission | readonly LitePermission[], originalCwd = root) => {
     if (isAbsolute(path) || /^[A-Za-z]:/.test(path)) throw new Error("File path must be relative to cwd.");
-    await resolvePathInsideCanonicalRoot(path, root, root, root);
+    resolveAllowedPath(path, root, [root]);
     const original = await authorizeLitePath(config, path, originalCwd, permission);
-    const canonical = await authorizeLitePath(config, path, root, permission);
+    const canonical = originalCwd === root ? original : await authorizeLitePath(config, path, root, permission);
+    if (!isPathInsideRoot(canonical, root)) throw new AccessDeniedError(`Path is outside allowed roots: ${path}`);
     if (original !== canonical) throw new Error("Directory identity changed.");
     return canonical;
   };
@@ -122,7 +141,7 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       () => processSessions.mutate(s.directory, async () => {
         const file = await relativeFile(s.directory, path, "write", cwd);
         return writeFileTool({ path: file, content }, { cwd: s.directory });
-      }), { requestKey: request_key, argumentFingerprint: argumentFingerprint({ path, content }), selectionCount: 1 });
+      }), { requestKey: request_key, argumentFingerprint: argumentFingerprint({ path, content }), selectionCount: 1 }, database);
   });
   server.registerTool("apply_patch", {
     description: "Apply a Codex-format patch to relative paths under authorized cwd. Supply a unique request_key for each mutation.",
@@ -132,20 +151,16 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
     const s = await scope(cwd, extra);
     return trackedWork(config.stateDir, internalRun(s,"apply_patch",request_key), { root: s.directory, workspaceId: s.workspaceId }, "apply_patch",
       () => processSessions.mutate(s.directory, async () => {
-        for (const action of parsePatch(patch)) {
-          await relativeFile(s.directory, action.path, action.kind === "delete" ? "delete" : "write", cwd);
-          await relativeFile(s.directory, action.path, "read", cwd);
-          if (action.kind === "update") {
-            if (action.moveTo) {
-              await relativeFile(s.directory, action.path, "delete", cwd);
-              await relativeFile(s.directory, action.moveTo, "write", cwd);
-              await relativeFile(s.directory, action.moveTo, "read", cwd);
-            }
-          }
+        const actions = parsePatch(patch);
+        for (const action of actions) {
+          const permissions: LitePermission[] = action.kind === "delete" ? ["delete", "read"] : ["write", "read"];
+          const moveTo = action.kind === "update" ? action.moveTo : undefined;
+          if (moveTo) permissions.push("delete");
+          await relativeFile(s.directory, action.path, permissions, cwd);
+          if (moveTo) await relativeFile(s.directory, moveTo, ["write", "read"], cwd);
         }
-        const result = await applyPatch(s.directory, patch);
-        return jsonReply({ files: result.files, additions: result.additions, removals: result.removals });
-      }), { requestKey: request_key, argumentFingerprint: argumentFingerprint({ patch }), selectionCount: 1 });
+        return jsonReply({ ...await applyPatch(s.directory, actions) });
+      }), { requestKey: request_key, argumentFingerprint: argumentFingerprint({ patch }), selectionCount: 1 }, database);
   });
   server.registerTool("search", {
     description: "Search literal text in selected UTF-8 files under authorized cwd. Use list_directory to discover files.",
@@ -159,11 +174,10 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       let truncated = false;
       for (const path of paths) {
         await relativeFile(s.directory, path, "read", cwd);
-        const file = readContextFile(s.directory, path);
-        for (const [i, line] of file.bytes.toString("utf8").split(/\r?\n/).entries()) {
-          if (!line.includes(query)) continue;
+        const file = readContextSource(s.directory, path);
+        for (const match of matchingLines(file.bytes.toString("utf8"), query)) {
           if (matches.length === limit) { truncated = true; break; }
-          matches.push({ path: file.path, line: i + 1, text: line.slice(0, 200) });
+          matches.push({ path: file.path, ...match });
         }
         if (truncated) break;
       }
@@ -204,7 +218,7 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       sessionId: session_id, executionId: execution_id, chars, yieldTimeMs: yield_time_ms, maxOutputTokens: 3000 }));
   });
   server.registerTool("terminal_sessions", {
-    description: "List or cancel your terminal sessions, or inspect a recorded command by its original request_key. A recorded result is not a new execution.",
+    description: "List or cancel your terminal sessions, or inspect a recorded command by its original request_key and see whether its claim is active or quarantined.",
     inputSchema: { cwd: z.string(), action: z.enum(["list", "terminate", "status"]),
       session_id: sessionId.optional(), execution_id: z.string().optional(), request_key: requestKey.optional() },
     annotations: { readOnlyHint: false, destructiveHint: true },
@@ -218,7 +232,7 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
       return jsonReply({ status: "termination_requested" });
     }
     if (!request_key) throw new Error("request_key is required for status.");
-    const ledger = new WorkLedger(config.stateDir);
+    const ledger = new WorkLedger(config.stateDir, database);
     try {
       const run = findRun(ledger,s,"command",request_key);
       if (!run) return jsonReply({status:"not_recorded"});
@@ -226,16 +240,26 @@ export function registerLiteTools({ server, config, processSessions }: Pick<Tool
         .get(run.id, "command:" + request_key) as { id: string; status: string; created_at: string; finished_at: string | null } | undefined;
       const execution = ledger.db.prepare("select id,phase,outcome,resource_state from managed_executions where idempotency_scope=? and request_key=?")
         .get("command:" + run.id, request_key);
-      return jsonReply({ status: operation?.status ?? "not_recorded", operation, execution });
+      const posixClaim = operation && process.platform === "darwin" && !execution
+        ? ledger.db.prepare("select claim_id from alink_posix_command_claims where operation_id=?")
+          .get(operation.id) as { claim_id: string } | undefined
+        : undefined;
+      const recovery = posixClaim
+        ? processSessions.recoverTasks(s.directory, "inspect", posixClaim.claim_id, null).items[0]
+        : undefined;
+      return jsonReply({ status: operation?.status ?? "not_recorded", operation, execution, recovery });
     } finally { ledger.close(); }
   });
   server.registerTool("recover_tasks", {
-    description: "Inspect command locks for an authorized cwd, or request proof-gated recovery of a specific interrupted claim. Never forcibly unlock a running command.",
-    inputSchema: { cwd: z.string(), action: z.enum(["inspect", "recover"]), claim_id: z.string().regex(commandClaimIdPattern).optional() },
+    description: "Inspect command and supported Agent locks for an authorized cwd, or request proof-gated recovery of a specific interrupted claim.",
+    inputSchema: { cwd: z.string(), action: z.enum(["inspect", "recover"]), claim_id: z.string().regex(/^claim_[a-f0-9]{32}$/).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
   }, async ({ cwd, action, claim_id }, extra) => {
     const s = await scope(cwd, extra);
     if (action === "recover" && !claim_id) throw new Error("claim_id required for recover.");
-    return jsonReply(processSessions.recoverTasks(s.directory, action, claim_id));
+    const agentScope = process.platform === "darwin"
+      ? await authorizeLitePath(config, cwd, cwd, "agent").then(directory => directory === s.directory ? s.workspaceId : null, () => null)
+      : null;
+    return jsonReply(processSessions.recoverTasks(s.directory, action, claim_id, agentScope));
   });
 }

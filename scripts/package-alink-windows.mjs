@@ -9,11 +9,12 @@ import { writeAlinkLicenseInventory } from "./alink-license-inventory.mjs";
 const root = resolve(import.meta.dirname, "..");
 if (process.platform !== "win32" || process.arch !== "x64") throw new Error("Build on Windows x64.");
 execFileSync(process.execPath, [join(root,"scripts/build-alink.mjs")], { cwd: root, stdio: "inherit" });
-const output = join(root, "releases"), stage = join(output, "alink-package");
+const output = process.env.ALINK_BUILD_GO_HOST ? join(root, "releases", "hybrid") : join(root, "releases");
+const stage = join(output, "alink-package");
 const bundle = join(output, "alink-windows-x64"), app = join(bundle, "app");
 await rm(bundle, { recursive: true, force: true });
 await mkdir(app, { recursive: true });
-for (const name of ["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json"])
+for (const name of ["bin","dist","package.json","pnpm-lock.yaml","pnpm-workspace.yaml","patches","LICENSE","NOTICE","THIRD_PARTY_NOTICES.md","licenses","README.md","build-info.json"])
   await cp(join(stage,name),join(app,name),{recursive:true});
 const install = spawnSync("pnpm.cmd",["install","--prod","--offline","--frozen-lockfile","--config.node-linker=hoisted"],{cwd:app,shell:true,stdio:"inherit"});
 if (install.error || install.status !== 0) throw install.error ?? new Error("Offline dependency install failed.");

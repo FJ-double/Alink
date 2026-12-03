@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { testPackagedRecovery } from "./test-alink-packaged-recovery.mjs";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, writeFile, rm, access } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, writeFile, rm, access, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 const zip=resolve(import.meta.dirname,"../releases/alink-windows-x64-offline.zip");
-const root=await mkdtemp(join(tmpdir(),"alink-offline-test-"));
+// Derive all fixture paths from the same canonical root as the real installed launcher.
+const root=await realpath(await mkdtemp(join(tmpdir(),"alink-offline-test-")));
 const dest=join(root,"installed"), home=join(root,"data"), fixture=join(root,"taskquay"), allowed=join(root,"allowed");
 const env={...process.env,DEVSPACE_CONFIG_DIR:fixture,DEVSPACE_OAUTH_OWNER_TOKEN:"unrelated-test-secret"};
 const ps=(file,args=[])=>spawnSync("powershell.exe",["-NoProfile","-ExecutionPolicy","Bypass","-File",file,...args],{env,cwd:root,encoding:"utf8",windowsHide:true,timeout:120000});
@@ -18,18 +22,33 @@ let child, receipt;
 try {
   await mkdir(fixture);await mkdir(allowed);
   await writeFile(join(fixture,"config.jsonc"),"UNCHANGED_TASKQUAY_FIXTURE");
+  const sidecar=JSON.parse(await readFile(zip+".json","utf8"));
+  const hash=createHash("sha256");let bytes=0;
+  for await(const chunk of createReadStream(zip)){ hash.update(chunk);bytes+=chunk.length; }
+  assert.equal(sidecar.sha256,hash.digest("hex"));
+  assert.equal(sidecar.bytes,bytes);
+  assert.equal(sidecar.artifact,"alink-windows-x64-offline.zip");
   execFileSync("tar.exe",["-xf",zip,"-C",root],{windowsHide:true,stdio:"inherit",timeout:120000});
   const source=join(root,"alink-windows-x64");
+  const build=JSON.parse(await readFile(join(source,"app","build-info.json"),"utf8"));
+  assert.equal(build.sourceSha,sidecar.sourceSha);
+  if(process.env.GITHUB_SHA) {assert.equal(build.sourceSha,process.env.GITHUB_SHA);assert.equal(build.dirty,false);}
+  assert.equal(build.platform,"win32");assert.equal(build.arch,"x64");
+  testPackagedRecovery(source);
   const installer=join(source,"alink-install-windows.ps1"), uninstaller=join(dest,"alink-uninstall-windows.ps1");
   checked(ps(installer,["-Destination",dest,"-DataDirectory",home,"-AutoStart"]));
   receipt=JSON.parse((await readFile(join(dest,"alink-install.json"),"utf8")).replace(/^\uFEFF/,""));
   assert.equal(receipt.product,"Alink");
-  assert.equal(receipt.dataDirectory,home);
+  const manifest=JSON.parse(await readFile(join(dest,"app","package.json"),"utf8"));
+  assert.equal(receipt.version,manifest.version);
+  // RUNNER_TEMP can use the 8.3 alias while PowerShell records the long path.
+  assert.equal(await realpath(receipt.dataDirectory),await realpath(home));
   assert.ok(await exists(receipt.startupShortcut));
   assert.notEqual(ps(installer,["-Destination",dest,"-DataDirectory",home]).status,0);
   const node=join(dest,"runtime","node.exe"), cli=join(dest,"app","dist","alink-cli.js");
-  const childEnv={...env,ALINK_HOME:home};
+  const childEnv={...env,ALINK_HOME:receipt.dataDirectory};
   assert.equal(execFileSync(node,["-v"],{encoding:"utf8"}).trim(),"v24.20.0");
+  assert.equal(execFileSync(node,[cli,"version"],{encoding:"utf8",env:childEnv}).trim(),manifest.version);
   const owner=checked(ps(join(dest,"alink.ps1"),["owner-token"])).trim();
   assert.ok(owner.length>=32);
   const [a,b]=await Promise.all([reserve(),reserve()]);

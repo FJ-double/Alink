@@ -3,7 +3,7 @@ import type { ToolMode } from "./config-schema.js";
 import { expandHomePath } from "./roots.js";
 import type { LoggingConfig } from "./logger.js";
 import type { OAuthConfig } from "./oauth-provider.js";
-import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles } from "./user-config.js";
+import { devspaceAgentsDir, devspaceSkillsDir, loadDevspaceFiles, type DevspaceFiles } from "./user-config.js";
 import type { SubagentsConfig } from "./local-agent-config.js";
 import type { LiteRootRule } from "./alink-root-policy.js";
 
@@ -57,7 +57,10 @@ export interface ServerConfig {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const files = loadDevspaceFiles(env);
+  return resolveServerConfig(loadDevspaceFiles(env), env);
+}
+
+export function resolveServerConfig(files: DevspaceFiles, env: NodeJS.ProcessEnv): ServerConfig {
   const stored = files.config;
   const host = stored.server.host;
   const port = stored.server.port;

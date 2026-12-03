@@ -22,6 +22,7 @@ export interface ExecutionStateRow {
   kind: ExecutionKind;
   owner_id: string;
   owner_generation: string;
+  agent_execution_id: string | null;
   generation: number;
   phase: ExecutionPhase;
   outcome: ExecutionOutcome;
@@ -238,15 +239,15 @@ export class ExecutionStateStore {
     });
   }
 
-  /** Persist proof of membership BEFORE signalling GO to a paused Runner. */
-  arm(input: {
+  /** Commit membership and the running state before GO reaches the Runner. */
+  armForDispatch(input: {
     executionId: string; expectedVersion: number; expectedGeneration: number;
     pid: number; createdAt: string; bootId: string; jobIdentity: string; evidence: string;
-  }): ExecutionStateRow {
+  }): void {
     if (!Number.isSafeInteger(input.pid) || input.pid <= 0 ||
         !input.createdAt.trim() || !input.bootId.trim() ||
         !input.jobIdentity.trim() || !input.evidence.trim()) throw new Error("Incomplete Job arming identity.");
-    return this.withWorkUnit((sqlite) => {
+    this.withWorkUnit((sqlite) => {
       const row = this.get(input.executionId);
       if (!row || row.state_version !== input.expectedVersion ||
           row.generation !== input.expectedGeneration || row.phase !== "starting" || row.armed_evidence) {
@@ -262,7 +263,25 @@ export class ExecutionStateStore {
       if (result.changes !== 1) throw new Error("EXECUTION_VERSION_CONFLICT.");
       this.audit(sqlite, input.executionId, row.generation, "armed", { version: row.state_version },
         { version: row.state_version + 1, jobIdentity: input.jobIdentity });
-      return this.get(input.executionId)!;
+      this.transition({
+        executionId: row.id, expectedVersion: row.state_version + 1,
+        expectedGeneration: row.generation, phase: "running",
+      });
+    });
+  }
+
+  /** Called in the same transaction as claim removal and receipt settlement. */
+  finishVerified(row: ExecutionStateRow,
+    terminal: { outcome: Exclude<ExecutionOutcome, "pending">; stopReason?: string; recoveryReason?: string },
+    exitEvidence: NonNullable<StateUpdate["exitEvidence"]>): void {
+    if (!this.sqlite.inTransaction) throw new Error("Verified release requires an execution transaction.");
+    const pending = this.transition({
+      executionId: row.id, expectedVersion: row.state_version, expectedGeneration: row.generation,
+      phase: "terminal", resourceState: "cleanup_pending", ...terminal,
+    });
+    this.transition({
+      executionId: row.id, expectedVersion: pending.state_version, expectedGeneration: row.generation,
+      resourceState: "released", exitEvidence,
     });
   }
 

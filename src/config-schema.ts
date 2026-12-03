@@ -151,15 +151,3 @@ export type ToolMode = DevspaceConfig["tools"]["mode"];
 export function defaultDevspaceConfig(): DevspaceConfig {
   return devspaceConfigSchema.parse({ configVersion: DEVSPACE_CONFIG_VERSION });
 }
-
-export function devspaceConfigJsonSchema(): object {
-  return {
-    $id: DEVSPACE_CONFIG_SCHEMA_URL,
-    title: "DevSpace configuration",
-    description: "Versioned configuration for a local DevSpace MCP server.",
-    ...z.toJSONSchema(devspaceConfigSchema, {
-      target: "draft-2020-12",
-      io: "input",
-    }),
-  };
-}

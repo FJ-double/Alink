@@ -1,4 +1,8 @@
-import koffi from "koffi";
+import { loadWindowsLibrary } from "./windows-native-library.js";
+
+const bindBootQuery = () => loadWindowsLibrary("ntdll.dll")
+  .func("NtQuerySystemInformation", "int", ["int", "void *", "uint32", "void *"]);
+let bootQuery: ReturnType<typeof bindBootQuery> | undefined;
 
 /**
  * Kernel-sourced Windows boot epoch evidence, not a random process UUID.
@@ -15,8 +19,7 @@ export function windowsBootIdentity(): string {
   if (process.platform !== "win32" || process.arch !== "x64") {
     throw new Error("WINDOWS_BOOT_IDENTITY_UNSUPPORTED");
   }
-  const dll = koffi.load("ntdll.dll");
-  const query = dll.func("NtQuerySystemInformation", "int", ["int", "void *", "uint32", "void *"]);
+  const query = bootQuery ??= bindBootQuery();
   const boot = Buffer.alloc(32);
   const time = Buffer.alloc(48);
   const bootStatus = query(90, boot, boot.length, null) as number;

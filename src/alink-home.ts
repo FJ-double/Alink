@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, readdirSync, writeFi
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { generateOwnerToken, loadDevspaceFiles, writeDevspaceAuth, writeDevspaceConfig } from "./user-config.js";
-import { loadConfig, type ServerConfig } from "./config.js";
+import { resolveServerConfig, type ServerConfig } from "./config.js";
 import { canonicalPathIdentity, expandHomePath } from "./roots.js";
 
 const marker = "Alink data directory v1\n";
@@ -40,13 +40,17 @@ export function initAlink(env: NodeJS.ProcessEnv = process.env) {
   return home;
 }
 export function loadAlinkConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
+  return loadAlinkConfigSnapshot(env).config;
+}
+
+export function loadAlinkConfigSnapshot(env: NodeJS.ProcessEnv = process.env, configSource?: string) {
   const isolated = alinkEnvironment(env);
   const home = alinkHome(isolated);
   if (!existsSync(join(home, ".alink-home")) || readFileSync(join(home, ".alink-home"), "utf8") !== marker) {
     throw new Error("Alink data directory not initialized. Run alink init.");
   }
   const root = realpathSync(home);
-  const stored = loadDevspaceFiles(isolated);
+  const stored = loadDevspaceFiles(isolated, configSource);
   const same = (a: string, b: string) => canonicalPathIdentity(a) === canonicalPathIdentity(b);
   const own = (name: string, path: string) => {
     const expected = join(root, name);
@@ -57,8 +61,8 @@ export function loadAlinkConfig(env: NodeJS.ProcessEnv = process.env): ServerCon
   if (stored.config.tools.mode !== "lite") throw new Error("Refusing to open non-Alink configuration.");
   own("state", stored.config.storage.stateDir);
   own("worktrees", stored.config.workspaces.worktreeRoot);
-  const config = loadConfig(isolated);
+  const config = resolveServerConfig(stored, isolated);
   if (!config.uiEnabled) throw new Error("Alink requires its local management listener.");
   if (config.port === config.liteAdminPort) throw new Error("MCP and local management ports must differ.");
-  return config;
+  return { config, stored: stored.config };
 }

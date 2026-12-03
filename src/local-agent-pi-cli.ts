@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
-import { captureAgentProviderResult } from "./local-agent-errors.js";
+import { AgentProviderCancelledError, captureAgentProviderResult } from "./local-agent-errors.js";
 import { resolveExecutableCommand } from "./local-agent-command.js";
 import { terminateProcessTree } from "./process-platform.js";
 import type { LocalAgentDriver, LocalAgentRuntime, LocalAgentRuntimeContext, LocalAgentRunInput } from "./local-agent-runtime.js";
@@ -64,7 +64,9 @@ export class PiCliDriver implements LocalAgentDriver {
               {cwd:context.workspaceRoot,env:this.env,windowsHide:true,stdio:["pipe","pipe","pipe"]});
             active=child;
             const pending=new Map<string,{resolve:(v:unknown)=>void;reject:(e:Error)=>void}>();
-            let stopped=false, settled=false, aborted=false, buffer="", lastMessage:Record<string,unknown>|undefined;
+            let stopped=false, settled=false, aborted=false, lastMessage:Record<string,unknown>|undefined;
+            const fragments: string[] = [];
+            let bufferedLength = 0;
             let settleResolve!:()=>void, settleReject!:(e:Error)=>void;
             const completion=new Promise<void>((resolve,reject)=>{settleResolve=resolve;settleReject=reject;});
             void completion.catch(()=>undefined);
@@ -72,6 +74,7 @@ export class PiCliDriver implements LocalAgentDriver {
             const exited=new Promise<void>(resolve=>{exitResolve=resolve;});
             const fail=(message:string)=>{
               if(stopped)return; stopped=true;
+              fragments.length = 0;
               const error=new Error(message);
               for(const p of pending.values())p.reject(error);
               pending.clear(); settleReject(error);
@@ -83,11 +86,20 @@ export class PiCliDriver implements LocalAgentDriver {
             child.stdout!.setEncoding("utf8");
             child.stdout!.on("data",(chunk:string)=>{
               if(stopped)return;
-              buffer+=chunk;
-              if(buffer.length>8_000_000){fail("Pi RPC record exceeds limit.");terminate();return;}
-              let end:number;
-              while((end=buffer.indexOf("\n"))>=0){
-                const line=buffer.slice(0,end).trim();buffer=buffer.slice(end+1);
+              const parts = chunk.split("\n");
+              for (const [index, part] of parts.entries()) {
+                const complete = index + 1 < parts.length;
+                bufferedLength += part.length;
+                if (bufferedLength + Number(complete) > 8_000_000) {
+                  fail("Pi RPC record exceeds limit.");
+                  terminate();
+                  return;
+                }
+                if (part) fragments.push(part);
+                if (!complete) break;
+                const line = fragments.join("").trim();
+                fragments.length = 0;
+                bufferedLength = 0;
                 if(!line)continue;
                 let event:Record<string,unknown>|undefined;
                 try{event=object(JSON.parse(line));}catch{fail("Invalid Pi RPC record.");return;}
@@ -133,12 +145,14 @@ export class PiCliDriver implements LocalAgentDriver {
               callbacks?.onProviderFinished?.();
               const usage=piSessionUsage(await rpc("get_session_stats").catch(()=>undefined),id);
               if(usage)callbacks?.onUsage?.({threadId:id,turnId,total:usage,newThread:!input.providerSessionId});
-              if(aborted)throw Error("Pi turn aborted.");
+              if (aborted || lastMessage?.stopReason === "aborted") throw new AgentProviderCancelledError({
+                code: "PROVIDER_CANCELLED", provider: "pi", operation: "run", retryable: false, message: "Pi turn aborted.",
+              });
               const response=Array.isArray(lastMessage?.content)?lastMessage.content.flatMap(part=>{
                 const p=object(part);return p?.type==="text" && typeof p.text==="string"?[p.text]:[];
               }).join("\n"):"";
-              if(!response || lastMessage?.stopReason==="error" || lastMessage?.stopReason==="aborted")throw new Error("Pi completed without a successful assistant response.");
-              return {provider:this.provider,providerSessionId:id,finalResponse:response,items:[{type:"message",text:response}]};
+              if(!response || lastMessage?.stopReason==="error")throw new Error("Pi completed without a successful assistant response.");
+              return {provider:this.provider,providerSessionId:id,finalResponse:response};
             } finally {
               child.stdin!.end();
               let timer:ReturnType<typeof setTimeout>|undefined;
