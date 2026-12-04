@@ -70,8 +70,9 @@ function boundedBody(req) {
   });
 }
 
-export async function startSyntheticPilotMcp({ grants, marker }) {
+export async function startSyntheticPilotMcp({ grants, marker, readFixture }) {
   if (typeof marker !== "string" || !harmlessTag.test(marker)) throw Error("invalid fixture marker");
+  if (readFixture !== undefined && typeof readFixture !== "function") throw Error("invalid fixture reader");
   let authority, closing;
   let reads = 0;
   const gateway = createServer({
@@ -90,7 +91,7 @@ export async function startSyntheticPilotMcp({ grants, marker }) {
     const header = unique(req, "authorization");
     if (!header?.startsWith("Bearer ")) return reject(res, 401);
     const accessToken = header.slice(7);
-    const authorized = () => grants.authorize({ ...fixedRead, accessToken });
+    const authorized = () => !closing && grants.authorize({ ...fixedRead, accessToken });
     if (!authorized()) return reject(res, 403);
     if ((req.headersDistinct["mcp-protocol-version"] && unique(req, "mcp-protocol-version") !== LATEST_PROTOCOL_VERSION) ||
         req.headersDistinct["mcp-session-id"]) return reject(res, 400);
@@ -100,8 +101,15 @@ export async function startSyntheticPilotMcp({ grants, marker }) {
     if (!authorized()) return reject(res, 403);
     const mcp = new McpServer({ name: "alink-synthetic-pilot", version: "0.0.0" });
     mcp.registerTool("read_fixture", { description: "Read the one synthetic marker", inputSchema: empty }, async () => {
-      if (!authorized()) return { isError: true, content: [{ type: "text", text: "Pilot read denied" }] };
-      reads++; // constant count only; no request data
+      const denied = () => ({ isError: true, content: [{ type: "text", text: "Pilot read denied" }] });
+      if (!authorized()) return denied();
+      if (readFixture) {
+        let observed;
+        try { observed = await readFixture(); } catch { return denied(); }
+        // Disk I/O can interleave with a private owner revocation or expiry.
+        if (observed !== marker || !authorized()) return denied();
+      }
+      reads++; // count verified successful marker reads only; no request data
       return { content: [{ type: "text", text: marker }] };
     });
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

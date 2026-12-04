@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,6 +10,7 @@ import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontex
 import { LATEST_PROTOCOL_VERSION } from "@modelcontextprotocol/sdk/types.js";
 import { PILOT, TTL, syntheticPilotGrants } from "../alink-chatgpt-pilot-grants/grants.mjs";
 import { MAX_BODY, startSyntheticPilotMcp } from "./mcp-fixture.mjs";
+import { openPinnedSyntheticFile } from "./pinned-fixture.mjs";
 
 const binding = { clientId: PILOT.clientId, redirectUri: PILOT.redirectUri, resource: PILOT.resource };
 const consent = { deviceId: PILOT.deviceId, scope: PILOT.scope, folderKey: PILOT.folderKey };
@@ -18,19 +19,22 @@ const rpc = { jsonrpc: "2.0", id: 1, method: "tools/call", params: call };
 const rejectCode = status => error => error instanceof StreamableHTTPError && error.code === status;
 const deny = value => assert.ok(value === false, "expected generic authorization denial");
 
-async function fixture(t) {
+async function fixture(t, { pinMarker = false } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "alink-pilot-sdk-"));
   const statePath = join(directory, "fixture.sqlite");
   const db = new DatabaseSync(statePath);
-  let ownerDb, server, sdk;
+  let ownerDb, server, sdk, pinned;
   t.after(async () => {
     try { await sdk?.close(); }
     finally {
       try { await server?.close(); }
       finally {
-        ownerDb?.close();
-        db.close();
-        await rm(directory, { recursive: true, force: true });
+        try { await pinned?.close(); }
+        finally {
+          ownerDb?.close();
+          db.close();
+          await rm(directory, { recursive: true, force: true });
+        }
       }
     }
   });
@@ -56,7 +60,8 @@ async function fixture(t) {
   deny(grants.exchange(exchange));
 
   const marker = "ALINK_SYNTHETIC_PILOT_" + randomBytes(16).toString("hex");
-  server = await startSyntheticPilotMcp({ grants, marker });
+  if (pinMarker) pinned = await openPinnedSyntheticFile(marker);
+  server = await startSyntheticPilotMcp({ grants, marker, readFixture: pinned?.read });
   const fetchLocal = (input, init = {}) => {
     const target = new URL(input instanceof Request ? input.url : input);
     assert.ok(target.origin === server.origin, "the pilot client must not send requests outside the loopback port");
@@ -71,7 +76,7 @@ async function fixture(t) {
       body: typeof message === "string" ? message : JSON.stringify(message),
     });
   return {
-    server, marker, post,
+    server, marker, post, pinned,
     advance(delta) { time += delta; },
     revoke() {
       ownerDb ??= new DatabaseSync(statePath);
@@ -138,4 +143,27 @@ test("access expiry denies the same SDK client at the exact boundary without ano
   const body = await f.post(rpc, { headers: { "Mcp-Protocol-Version": LATEST_PROTOCOL_VERSION } });
   assert.equal(body.status, 403);
   assert.equal(f.server.readCount(), 1);
+});
+
+test("SDK reads the pinned synthetic object across pathname replacement and rejects altered bytes",
+    { timeout: 12_000 }, async t => {
+  const f = await fixture(t, { pinMarker: true });
+  const sdk = await f.client();
+  assert.equal((await sdk.callTool(call)).content[0].text, f.marker);
+
+  const original = f.pinned.path + ".original";
+  await rename(f.pinned.path, original);
+  await writeFile(f.pinned.path, "X".repeat(f.marker.length), { flag: "wx", mode: 0o600 });
+  assert.equal((await sdk.callTool(call)).content[0].text, f.marker);
+  assert.equal(f.server.readCount(), 2);
+
+  await writeFile(original, "Y".repeat(f.marker.length));
+  const denied = await sdk.callTool(call);
+  assert.equal(denied.isError, true);
+  assert.deepEqual(denied.content, [{ type: "text", text: "Pilot read denied" }]);
+  assert.equal(f.server.readCount(), 2);
+  assert.ok(f.revoke());
+  await assert.rejects(sdk.callTool(call), rejectCode(403));
+  await assert.rejects(sdk.listTools(), rejectCode(403));
+  assert.equal(f.server.readCount(), 2);
 });

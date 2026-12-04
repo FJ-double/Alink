@@ -109,7 +109,7 @@ function wireBinding(db) {
   };
 }
 
-export async function startOAuthLoopback({ db, owner, callback, marker, endsAt, now, issuerOrigin }) {
+export async function startOAuthLoopback({ db, owner, callback, marker, endsAt, now, issuerOrigin, readFixture }) {
   if (!/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}\/fixture-callback$/.test(callback) ||
       new URL(callback).href !== callback) throw Error("fixture requires an exact loopback callback");
   let port = 0;
@@ -121,7 +121,7 @@ export async function startOAuthLoopback({ db, owner, callback, marker, endsAt, 
   const grants = syntheticPilotGrants({ db, owner, endsAt, now });
   const binding = wireBinding(db);
   binding.precheck(issuerOrigin, callback);
-  const inner = await startSyntheticPilotMcp({ grants, marker });
+  const inner = await startSyntheticPilotMcp({ grants, marker, readFixture });
   let edge, attached = false;
   const pending = new Map();
   const alive = () => now() < endsAt;
@@ -211,7 +211,7 @@ export async function startOAuthLoopback({ db, owner, callback, marker, endsAt, 
     throw error;
   }
   return Object.freeze({
-    origin: edge.origin, readCount: inner.readCount,
+    origin: edge.origin, innerOrigin: inner.origin, readCount: inner.readCount,
     approveLocal(actor, continuation) {
       if (actor !== owner || !alive() || typeof continuation !== "string" || !syntheticId.test(continuation)) return false;
       prune();
@@ -224,10 +224,15 @@ export async function startOAuthLoopback({ db, owner, callback, marker, endsAt, 
       request.deadline = result.expiresAt;
       return request.familyId; // owner-only consent handle, not callback data
     },
+    revokeLocal(actor, familyId) {
+      return attached && grants.revoke(actor, familyId);
+    },
     async close() {
       attached = false;
       pending.clear();
-      try { await edge.close(); } finally { await inner.close(); }
+      const results = await Promise.allSettled([edge.close(), inner.close()]);
+      const failure = results.find(result => result.status === "rejected");
+      if (failure) throw failure.reason;
     },
   });
 }
