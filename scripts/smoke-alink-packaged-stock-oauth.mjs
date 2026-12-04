@@ -1,11 +1,11 @@
 // Packaged stock OAuth/PKCE witness. No public transport or buyer activation.
 import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
-import { mkdir, realpath, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 
-export async function witnessPackagedOAuth({ lab, app, admin, mcp, localGrant, fixtureOwner, stage }) {
+export async function witnessPackagedOAuth({ lab, app, admin, mcp, localGrant, fixtureOwner, stage, folderRemoval }) {
   for (const address of [admin, mcp]) {
     const u = new URL(address);
     assert.ok(u.protocol === "http:" && u.hostname === "127.0.0.1" && u.origin === address, "Non-loopback witness endpoint");
@@ -34,17 +34,20 @@ export async function witnessPackagedOAuth({ lab, app, admin, mcp, localGrant, f
     return res.json();
   };
   stage("stock-folder-consent");
-  const grant = new URL(localGrant());
-  assert.ok(grant.origin === admin && grant.pathname === "/" && !grant.search && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grant.hash),
-    "Fixture pairing grant invalid");
-  const uiHeaders = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };
-  const { session } = await responseJson(await req(admin + "/api/local-ui/exchange", { method: "POST",
-    headers: uiHeaders, body: JSON.stringify({ grant: grant.hash.slice(6) }) }, admin), 200);
-  assert.ok(typeof session === "string" && session.length >= 16, "Fixture management session unavailable");
-  const api = async (route, method = "GET", body, status = 200) => responseJson(await req(admin + "/api/" + route, {
+  const pair = async acquire => {
+    const grant = new URL(acquire());
+    assert.ok(grant.origin === admin && grant.pathname === "/" && !grant.search && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grant.hash),
+      "Fixture pairing grant invalid");
+    const uiHeaders = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };
+    const { session } = await responseJson(await req(admin + "/api/local-ui/exchange", { method: "POST",
+      headers: uiHeaders, body: JSON.stringify({ grant: grant.hash.slice(6) }) }, admin), 200);
+    assert.ok(typeof session === "string" && session.length >= 16, "Fixture management session unavailable");
+    return async (route, method = "GET", body, status = 200) => responseJson(await req(admin + "/api/" + route, {
     method, headers: { ...uiHeaders, Authorization: "Bearer " + session },
     body: body === undefined ? undefined : JSON.stringify(body),
   }, admin), status);
+  };
+  const api = await pair(localGrant);
   const initial = await api("settings");
   assert.ok(initial.setupAvailable && initial.active.roots.length === 0, "Expected unused fixture profile");
   const choice = { revision: initial.revision, directory: allowed };
@@ -133,11 +136,49 @@ export async function witnessPackagedOAuth({ lab, app, admin, mcp, localGrant, f
   const bearer = { Authorization: "Bearer " + approved.access_token };
   const lib = name => import(pathToFileURL(join(app, "node_modules", "@modelcontextprotocol", "sdk", "dist", "esm", "client", name)).href);
   const [{ Client }, { StreamableHTTPClientTransport }] = await Promise.all([lib("index.js"), lib("streamableHttp.js")]);
-  const client = new Client({ name: "isolated stock OAuth MCP client", version: "1.0.0" });
-  try {
-    await client.connect(new StreamableHTTPClientTransport(new URL(resource), {
-      fetch: (input, init) => req(input, init, mcp), requestInit: { headers: bearer },
-    }), { timeout: 5000 });
+  const withClient = async check => {
+    const client = new Client({ name: "isolated stock OAuth MCP client", version: "1.0.0" });
+    try {
+      await client.connect(new StreamableHTTPClientTransport(new URL(resource), {
+        fetch: (input, init) => req(input, init, mcp), requestInit: { headers: bearer },
+      }), { timeout: 5000 });
+      await check(client);
+    } finally { await client.close(); }
+  };
+  const readRoots = async client => {
+    const result = await client.callTool({ name: "list_roots", arguments: {} }, undefined, { timeout: 5000 });
+    assert.ok(!result.isError && Array.isArray(result.structuredContent?.roots), "OAuth directory scope response invalid");
+    return result.structuredContent.roots;
+  };
+  const confirmBearerNoRoots = async client => {
+    assert.ok((await readRoots(client)).length === 0, "Same OAuth bearer did not return empty directory scope");
+    const denied = await client.callTool({ name: "read", arguments: { path } }, undefined, { timeout: 5000 });
+    assert.ok(denied.isError === true && !JSON.stringify(denied).includes(marker) &&
+      await readFile(path, "utf8") === marker, "Existing fixture read was not denied after scope removal");
+  };
+  const exactEmpty = settings => assert.ok(settings.service.state === "running" &&
+    settings.restartRequired === false && typeof settings.revision === "string" &&
+    typeof settings.activeRootsRevision === "string" && settings.roots.length === 0 &&
+    settings.rootRules.length === 0 && settings.active.roots.length === 0 &&
+    settings.agentsEnabled === false, "Fixture scope removal was not confirmed");
+  let removed;
+  const removeLive = async client => {
+    stage("stock-oauth-remove-folder");
+    assert.ok(granted.hotRootsSupported && typeof granted.revision === "string" &&
+      typeof granted.activeRootsRevision === "string", "Live stock scope revision unavailable");
+    removed = await api("roots", "PUT", { revision: granted.revision,
+      activeRootsRevision: granted.activeRootsRevision, rules: [] });
+    assert.ok(removed.applied === true && removed.restartRequired === false &&
+      typeof removed.revision === "string" && removed.revision !== granted.revision &&
+      typeof removed.activeRootsRevision === "string" && removed.activeRootsRevision !== granted.activeRootsRevision &&
+      removed.roots.length === 0 && removed.rules.length === 0, "Stock live scope removal was not applied");
+    const live = await api("settings");
+    exactEmpty(live);
+    assert.ok(live.revision === removed.revision && live.activeRootsRevision === removed.activeRootsRevision,
+      "Applied scope revision did not match stock settings");
+    await confirmBearerNoRoots(client);
+  };
+  await withClient(async client => {
     const available = (await client.listTools(undefined, { timeout: 5000 })).tools.map(x => x.name).sort();
     assert.deepEqual(available, readOnly);
     const callRead = path => client.callTool({ name: "read", arguments: { path } }, undefined, { timeout: 5000 });
@@ -149,6 +190,23 @@ export async function witnessPackagedOAuth({ lab, app, admin, mcp, localGrant, f
     // is submitted to either capability. The same valid bearer cannot read admin.
     const adminDenied = await req(admin + "/api/settings", { headers: bearer }, admin);
     assert.equal(adminDenied.status, 401);
-  } finally { await client.close(); }
+    if (folderRemoval) {
+      const known = await readRoots(client);
+      assert.ok(known.length === 1 && known[0] === allowed, "OAuth initial root was not the exact fixture");
+      await removeLive(client);
+    }
+  });
+  if (folderRemoval) {
+    stage("stock-oauth-restart-removed-scope");
+    await folderRemoval.restart();
+    const restartedApi = await pair(folderRemoval.localGrant);
+    const restarted = await restartedApi("settings");
+    exactEmpty(restarted);
+    assert.ok(restarted.revision === removed.revision && restarted.activeRootsRevision !== removed.activeRootsRevision,
+      "Expected the same durable settings revision and a new active runtime generation");
+    await withClient(confirmBearerNoRoots);
+    console.log("ALINK_PACKAGED_STOCK_OAUTH_FOLDER_REMOVAL_OK: same bearer; empty roots and denied read before and after owned restart");
+    return;
+  }
   console.log("ALINK_PACKAGED_STOCK_OAUTH_LOOPBACK_OK: stock owner approval and S256; approved read only; no public route");
 }

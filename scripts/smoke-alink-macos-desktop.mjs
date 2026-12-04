@@ -14,14 +14,16 @@ import { pathToFileURL } from "node:url";
 
 assert.equal(process.platform + "/" + process.arch, "darwin/arm64");
 const [archiveArg = "releases/alink-macos-arm64-desktop.zip", ...options] = process.argv.slice(2);
-assert.ok(options.every(value => value === "--finder" || value === "--packaging-only" || value === "--n38-journey" || value === "--stock-sample-resume" || value === "--stock-revoke-restart" || value === "--stock-oauth-loopback"));
+assert.ok(options.every(value => value === "--finder" || value === "--packaging-only" || value === "--n38-journey" || value === "--stock-sample-resume" || value === "--stock-revoke-restart" || value === "--stock-oauth-loopback" || value === "--stock-oauth-folder-removal"));
 const finder = options.includes("--finder"), packagingOnly = options.includes("--packaging-only");
 const n38Journey = options.includes("--n38-journey");
 const stockSample = options.includes("--stock-sample-resume");
 const stockRevoke = options.includes("--stock-revoke-restart");
 const stockOAuth = options.includes("--stock-oauth-loopback");
-const stockGuard = stockRevoke || stockOAuth;
-if (stockGuard) assert.ok(!finder && !packagingOnly && !n38Journey && !stockSample && !(stockRevoke && stockOAuth),
+const stockFolderRemoval = options.includes("--stock-oauth-folder-removal");
+const stockOAuthWitness = stockOAuth || stockFolderRemoval;
+const stockGuard = stockRevoke || stockOAuthWitness;
+if (stockGuard) assert.ok(!finder && !packagingOnly && !n38Journey && !stockSample && !(stockRevoke && stockOAuthWitness) && !(stockOAuth && stockFolderRemoval),
   "Stock witnesses require exclusive bundled loopback mode");
 if (stockSample) assert.ok(!finder && !packagingOnly && !n38Journey, "Stock sample uses the bundled service in a disposable paired browser");
 if (n38Journey) assert.ok(!finder && !packagingOnly, "N38 uses a disposable headless paired browser");
@@ -162,11 +164,15 @@ try {
     if (sample) await witnessPackagedSample({ lab: temp, home: sample.home, admin, newGrant: () => cli(["local-ui-url"]) });
     const grantURL = new URL(cli(["local-ui-url"]));
     assert.ok(grantURL.origin === admin && grantURL.pathname === "/" && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grantURL.hash), "Setup URL must be an opaque loopback grant");
-    if (stockOAuth) {
+    if (stockOAuthWitness) {
       const { witnessPackagedOAuth } = await import("./smoke-alink-packaged-stock-oauth.mjs");
       await witnessPackagedOAuth({
         lab: temp, app, admin, mcp, localGrant: () => grantURL.href,
         stage: value => { stockPhase = value; },
+        folderRemoval: stockFolderRemoval ? {
+          localGrant: () => cli(["local-ui-url"]),
+          restart: async () => { await stockStop(); beginOwnedRuntime(); await requireOwnedRuntimeReady(); },
+        } : undefined,
         fixtureOwner: () => {
           const secret = cli(["owner-token"]).trim();
           assert.ok(/^[A-Za-z0-9_.~-]{20,200}$/.test(secret), "Generated fixture owner credential unavailable");
@@ -210,7 +216,8 @@ try {
       assert.equal(settings.agentsEnabled, false);
       assert.deepEqual([...settings.allowedTools].sort(), ["list_directory", "list_roots", "read", "search"]);
     }
-    if (stockGuard) { stockPhase = stockOAuth ? "stop-stock-oauth-runtime" : "stop-restarted-runtime"; await stockStop(); }
+    if (stockGuard) { stockPhase = stockFolderRemoval ? "stop-stock-oauth-folder-removal-runtime" :
+      stockOAuth ? "stop-stock-oauth-runtime" : "stop-restarted-runtime"; await stockStop(); }
     else cli(["shutdown"]);
     if (exited && !stockGuard) {
       const boundedWait = new AbortController();
@@ -225,7 +232,7 @@ try {
   }
   console.log("ALINK_MACOS_DESKTOP_OK:", packagingOnly ? "archive and relocatable bundle" : finder ? "native Launch Services entry and isolated loopback pairing" : "bundled runtime and isolated loopback pairing");
 } catch (error) {
-  if (stockGuard) throw Error((stockOAuth ? "Packaged stock OAuth witness failed at " : "Packaged revoke restart witness failed at ") + stockPhase);
+  if (stockGuard) throw Error((stockOAuthWitness ? "Packaged stock OAuth witness failed at " : "Packaged revoke restart witness failed at ") + stockPhase);
   throw error;
 } finally {
   if (stockGuard) {
