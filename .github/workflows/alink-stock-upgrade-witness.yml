@@ -30,13 +30,13 @@ jobs:
       ALINK_WITNESS_N28: d06df1e871ca68913d79a959e2992120a1784221
       ALINK_WITNESS_PARENT: 37a154806d3ee66a883777cb60a9ce46219e2b92
       ALINK_WITNESS_CANDIDATE: ac0d4ae0cb651001405879ea97ce24a5a4d98d7b
-      ALINK_WITNESS_PROOF_PARENT: 43bfc41319d5e7faf6b440a9193bad432d706a4e
+      ALINK_WITNESS_PROOF_PARENT: 5f527e408c9125a33ffa0dc6e2693a1c908eeae7
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: proof
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Verify exact test-only trigger and version-only child
         id: revision
@@ -77,7 +77,7 @@ jobs:
           node --input-type=module <<'JS'
           import assert from "node:assert/strict";
           import { createHash } from "node:crypto";
-          import { appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+          import { appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
           import { homedir } from "node:os";
           import { isAbsolute, join, relative, sep } from "node:path";
           const p = process.env, win = process.platform === "win32";
@@ -102,7 +102,69 @@ jobs:
           const store = join(lab, "pnpm-store");
           mkdirSync(store);
           const values = { ALINK_UPGRADE_FIXTURE_PARENT: lab, pnpm_config_store_dir: store, ALINK_UPGRADE_PNPM_STORE: store };
-          if (!win) {
+          if (win) {
+            async function packageStockWindows() {
+              const [{ default: assert }, { spawn }, fs, path] = await Promise.all([
+                import("node:assert/strict"), import("node:child_process"), import("node:fs"), import("node:path"),
+              ]);
+              assert.ok(process.platform === "win32" && process.arch === "x64");
+              const original = process.env;
+              const root = original.SystemRoot;
+              assert.ok(root && /^[A-Za-z]:[\\/]/.test(root), "Expected absolute local Windows system directory");
+              const same = (a,b) => path.resolve(a).toLowerCase() === path.resolve(b).toLowerCase();
+              const system32 = path.join(root, "System32");
+              assert.ok(fs.lstatSync(system32).isDirectory() && same(system32, fs.realpathSync(system32)), "Expected physical System32");
+              const tar = path.join(system32, "tar.exe"), where = path.join(system32, "where.exe");
+              for (const file of [tar, where]) {
+                assert.ok(fs.lstatSync(file).isFile() && same(file, fs.realpathSync(file)), "Expected physical Windows archive tools");
+              }
+              const pathEntries = Object.entries(original).filter(([key]) => key.toUpperCase() === "PATH");
+              assert.ok(pathEntries.length === 1 && pathEntries[0][1], "Cannot establish one Windows executable search path");
+              const [pathKey, search] = pathEntries[0];
+              const isolated = Object.fromEntries(Object.entries(original).filter(([key]) => key.toUpperCase() !== "PATH"));
+              isolated[pathKey] = system32 + ";" + search;
+              const check = (file, args, env) => new Promise((resolve, reject) => {
+                const child = spawn(file, args, { env, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] });
+                let output = "", failed = false;
+                child.stdout.setEncoding("utf8");
+                child.stdout.on("data", chunk => {
+                  if (!failed && output.length + chunk.length <= 8192) output += chunk;
+                  else { failed = true; output = ""; }
+                });
+                child.stdout.on("error", () => { failed = true; });
+                child.once("error", () => { failed = true; });
+                child.once("close", (code, signal) => {
+                  if (failed || code !== 0 || signal) reject(Error("Windows packaging executable preflight failed"));
+                  else resolve(output.trim());
+                });
+              });
+              const first = output => output.split(/\r?\n/)[0].trim();
+              const [tarWhere, absoluteTar, bareTar, pnpmOriginal, pnpmIsolated] = await Promise.all([
+                check(where, ["tar.exe"], isolated), check(tar, ["--version"], isolated),
+                check("tar.exe", ["--version"], isolated), check(where, ["pnpm.cmd"], original),
+                check(where, ["pnpm.cmd"], isolated),
+              ]);
+              assert.ok(same(fs.realpathSync(first(tarWhere)), tar) && /^bsdtar\s+\d/.test(absoluteTar)
+                && bareTar === absoluteTar, "Nested packaging must use the stock Windows bsdtar");
+              assert.ok(same(fs.realpathSync(first(pnpmOriginal)), fs.realpathSync(first(pnpmIsolated))),
+                "Scoped Windows archive PATH changed package manager selection");
+              console.log("ALINK_WINDOWS_PACKAGE_TOOLS_OK: dedicated System32 bsdtar; pnpm.cmd selection unchanged");
+              await new Promise((resolve, reject) => {
+                const child = spawn(process.execPath, ["scripts/package-alink-windows.mjs"], {
+                  env: isolated, shell: false, windowsHide: true, stdio: "inherit",
+                });
+                let failed = false;
+                child.once("error", () => { failed = true; });
+                child.once("close", (code, signal) => {
+                  if (failed || code !== 0 || signal) reject(Error("Stock Windows package build failed"));
+                  else resolve();
+                });
+              });
+            }
+            const driver = join(lab, "stock-windows-package.mjs");
+            writeFileSync(driver, "await (" + packageStockWindows.toString() + ")();\n", { flag: "wx", mode: 0o600 });
+            values.ALINK_UPGRADE_WINDOWS_PACK_DRIVER = driver;
+          } else {
             for (const [key, name] of Object.entries({
               ALINK_UPGRADE_PNPM_CACHE: "pnpm-cache",
               ALINK_UPGRADE_PNPM_PRIME_HOME: "pnpm-prime-home",
@@ -136,7 +198,7 @@ jobs:
           test "$(node -p process.versions.node)" = 24.20.0
           pnpm install --frozen-lockfile
           if [ "$ALINK_WITNESS_PLATFORM" = win32 ]; then
-            pnpm package:alink:windows
+            node "$ALINK_UPGRADE_WINDOWS_PACK_DRIVER"
           else
             pnpm build:alink
             (
@@ -162,7 +224,7 @@ jobs:
           test "$(node -p process.versions.node)" = 24.23.0
           pnpm install --frozen-lockfile
           if [ "$ALINK_WITNESS_PLATFORM" = win32 ]; then
-            pnpm package:alink:windows
+            node "$ALINK_UPGRADE_WINDOWS_PACK_DRIVER"
           else
             pnpm build:alink
             (
