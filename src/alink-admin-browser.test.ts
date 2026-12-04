@@ -15,7 +15,7 @@ import { createServer as netServer } from "node:net";
 import { AlinkService } from "./alink-service.js";
 
 const browser = process.env.ALINK_TEST_CHROMIUM;
-test("Alink real browser pairs, tries a read-only sample, then edits advanced settings", { skip: !browser, timeout: 60000 }, async t => {
+for (const resumeOnly of [false, true]) test(resumeOnly ? "saved sample remains pending after closing and reopening a freshly paired tab until explicit directory apply" : "Alink real browser pairs, tries a read-only sample, then edits advanced settings", { skip: !browser, timeout: 60000 }, async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "alink-browser-")));
   const allowed = join(root, "allowed");
   await mkdir(allowed);
@@ -72,15 +72,19 @@ test("Alink real browser pairs, tries a read-only sample, then edits advanced se
     if (!port) await delay(100);
   }
   assert.match(port, /^\d+$/);
-  const targets = await (await fetch("http://127.0.0.1:" + port + "/json/list")).json() as Array<{ type: string; webSocketDebuggerUrl: string }>;
+  const listTargets = async () => await (await fetch("http://127.0.0.1:" + port + "/json/list")).json() as Array<{ id: string; type: string; webSocketDebuggerUrl: string }>;
+  const targets = await listTargets();
   const page = targets.find(target => target.type === "page");
   assert.ok(page);
-  socket = new WebSocket(page.webSocketDebuggerUrl);
-  await new Promise<void>((resolve, reject) => { socket!.addEventListener("open", () => resolve(), { once: true }); socket!.addEventListener("error", reject, { once: true }); });
-  socket.addEventListener("message", event => {
-    const msg = JSON.parse(String(event.data));
-    if (typeof msg.id === "number") { const cb = requests.get(msg.id); requests.delete(msg.id); cb?.(msg); }
-  });
+  const attachPage = async (wsUrl: string) => {
+    socket = new WebSocket(wsUrl);
+    await new Promise<void>((resolve, reject) => { socket!.addEventListener("open", () => resolve(), { once: true }); socket!.addEventListener("error", reject, { once: true }); });
+    socket.addEventListener("message", event => {
+      const msg = JSON.parse(String(event.data));
+      if (typeof msg.id === "number") { const cb = requests.get(msg.id); requests.delete(msg.id); cb?.(msg); }
+    });
+  };
+  await attachPage(page.webSocketDebuggerUrl);
   const evaluate = async (expression: string) => {
     const result = await rpc("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true });
     assert.ok(!result.exceptionDetails, JSON.stringify(result.exceptionDetails));
@@ -96,6 +100,48 @@ test("Alink real browser pairs, tries a read-only sample, then edits advanced se
   assert.equal(await evaluate("document.cookie"), "");
   assert.equal(await evaluate("document.getElementById('owner').value"), "");
   assert.equal(await evaluate("document.getElementById('setupWizard').hidden"), false);
+  if (resumeOnly) {
+    const clickVisible = async (id: string) => {
+      const elem = "document.getElementById(" + JSON.stringify(id) + ")";
+      await evaluate(elem + ".scrollIntoView({block:'center'})");
+      const point = await evaluate(`(async()=>{await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+        const e=${elem},r=e.getBoundingClientRect(),x=r.left+r.width/2,y=r.top+r.height/2;
+        return !e.disabled&&r.width>0&&r.height>0&&e.contains(document.elementFromPoint(x,y))?{x,y}:null;})()`);
+      assert.ok(point, "button not clickable: " + id);
+      await rpc("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+      await rpc("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", buttons: 1, clickCount: 1 });
+      await rpc("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", buttons: 0, clickCount: 1 });
+    };
+    const state = () => evaluate("api('/settings').then(s=>({saved:s.rootRules.map(r=>r.path),active:s.active.roots,readOnly:s.rootRules.every(r=>!r.write&&!r.shell)}))");
+    await evaluate("window.confirm=()=>true");
+    await clickVisible("setupSample");
+    await waitFor("!document.getElementById('setupPreview').hidden&&document.getElementById('setupApply').disabled===false");
+    const before = await state();
+    assert.equal(before.saved.length, 1);
+    assert.deepEqual(before.active, []);
+    assert.equal(before.readOnly, true);
+    assert.equal(await evaluate("document.getElementById('pendingDirectoryResume').hidden"), true);
+    const { targetId } = await rpc("Target.createTarget", { url: "about:blank" });
+    assert.ok(typeof targetId === "string" && targetId !== page.id);
+    const newPage = (await listTargets()).find(p => p.type === "page" && p.id === targetId);
+    assert.ok(newPage);
+    await attachPage(newPage.webSocketDebuggerUrl);
+    assert.equal((await rpc("Target.closeTarget", { targetId: page.id })).success, true);
+    for (let i = 0; i < 50 && (await listTargets()).some(p=>p.id===page.id); i++) await delay(50);
+    assert.ok(!(await listTargets()).some(p=>p.id===page.id));
+    const freshUrl = await localUiLaunchUrl(address.port, config.oauth.ownerToken);
+    assert.ok(freshUrl !== grantUrl);
+    await rpc("Page.navigate", { url: freshUrl });
+    await waitFor("!!document.getElementById('panel')&&!document.getElementById('panel').hidden&&!document.getElementById('pendingDirectoryResume').hidden");
+    assert.equal(await evaluate("location.hash"), "");
+    assert.equal(await evaluate("document.getElementById('setupWizard').hidden"), true);
+    assert.deepEqual(await state(), before);
+    await evaluate("window.confirm=()=>true");
+    await clickVisible("applyRoots");
+    await waitFor("document.getElementById('rootApplyResult').textContent.includes('立即生效')&&document.getElementById('pendingDirectoryResume').hidden");
+    assert.deepEqual(await state(), { saved: before.saved, active: before.saved, readOnly: true });
+    return;
+  }
   await t.test("cloud guidance links are clickable and headings remain visible at desktop and narrow widths", async () => {
     for (const width of [1000, 375]) {
       await rpc("Emulation.setDeviceMetricsOverride", { width, height: 720, deviceScaleFactor: 1, mobile: false });
