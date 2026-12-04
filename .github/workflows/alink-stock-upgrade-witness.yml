@@ -22,28 +22,34 @@ jobs:
       ALINK_WITNESS_PLATFORM: ${{ matrix.platform }}
       ALINK_WITNESS_ARCH: ${{ matrix.arch }}
       ALINK_WITNESS_ASSET: ${{ matrix.asset }}
+      GIT_CONFIG_COUNT: ${{ matrix.platform == 'win32' && '2' || '0' }}
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
       ALINK_WITNESS_N28: d06df1e871ca68913d79a959e2992120a1784221
       ALINK_WITNESS_PARENT: 37a154806d3ee66a883777cb60a9ce46219e2b92
+      ALINK_WITNESS_CANDIDATE: ac0d4ae0cb651001405879ea97ce24a5a4d98d7b
+      ALINK_WITNESS_PROOF_PARENT: 43bfc41319d5e7faf6b440a9193bad432d706a4e
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: proof
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Verify exact test-only trigger and version-only child
         id: revision
         timeout-minutes: 2
         run: |
           set -euo pipefail
-          read -r trigger candidate extra <<< "$(git -C proof rev-list --parents -n 1 HEAD)"
-          test "$trigger" = "$GITHUB_SHA"
-          test -z "$extra"
-          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C proof rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $ALINK_WITNESS_PROOF_PARENT"
+          candidate="$ALINK_WITNESS_CANDIDATE"
+          git -C proof merge-base --is-ancestor "$candidate" HEAD
           test "$(git -C proof rev-list --parents -n 1 "$candidate")" = "$candidate $ALINK_WITNESS_PARENT"
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$ALINK_WITNESS_PARENT" "$candidate")" = package.json
           test "$(git -C proof rev-parse "$candidate:package.json")" = 2ba26443bdd5821548a79980e71f96c47ac002b9
-          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = f1ab561fd4d332c4a6efb0879a202e332c07aec9
+          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = 7bd082c5d5f3e3ebeae44df2f1ae5cd83ca9a0e2
           expected=$'.github/workflows/alink-stock-upgrade-witness.yml\nexperiments/alink-stock-upgrade-witness/real-package.test.mjs'
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$candidate" HEAD)" = "$expected"
           printf 'candidate=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
@@ -97,6 +103,16 @@ jobs:
           mkdirSync(store);
           const values = { ALINK_UPGRADE_FIXTURE_PARENT: lab, pnpm_config_store_dir: store, ALINK_UPGRADE_PNPM_STORE: store };
           if (!win) {
+            for (const [key, name] of Object.entries({
+              ALINK_UPGRADE_PNPM_CACHE: "pnpm-cache",
+              ALINK_UPGRADE_PNPM_PRIME_HOME: "pnpm-prime-home",
+              ALINK_UPGRADE_NPM_CACHE: "npm-cache",
+            })) {
+              const child = join(lab, name);
+              mkdirSync(child, { mode: 0o700 });
+              assert.equal(realpathSync(child), child, "Package cache fixture is not a physical sibling");
+              values[key] = child;
+            }
             const oldNode = join(lab, "stock-node-24.20.0");
             copyFileSync(process.execPath, oldNode, constants.COPYFILE_EXCL);
             chmodSync(oldNode, 0o700);
@@ -123,7 +139,12 @@ jobs:
             pnpm package:alink:windows
           else
             pnpm build:alink
-            (cd releases/alink-package && pnpm install --prod --frozen-lockfile)
+            (
+              cd releases/alink-package
+              /usr/bin/env -i "PATH=$PATH" "HOME=$ALINK_UPGRADE_PNPM_PRIME_HOME" "CI=true" \
+                "pnpm_config_store_dir=$ALINK_UPGRADE_PNPM_STORE" "PNPM_CONFIG_CACHE_DIR=$ALINK_UPGRADE_PNPM_CACHE" \
+                "npm_config_cache=$ALINK_UPGRADE_NPM_CACHE" pnpm install --prod --frozen-lockfile
+            )
           fi
       - uses: actions/setup-node@v4
         with:
@@ -144,7 +165,12 @@ jobs:
             pnpm package:alink:windows
           else
             pnpm build:alink
-            (cd releases/alink-package && pnpm install --prod --frozen-lockfile)
+            (
+              cd releases/alink-package
+              /usr/bin/env -i "PATH=$PATH" "HOME=$ALINK_UPGRADE_PNPM_PRIME_HOME" "CI=true" \
+                "pnpm_config_store_dir=$ALINK_UPGRADE_PNPM_STORE" "PNPM_CONFIG_CACHE_DIR=$ALINK_UPGRADE_PNPM_CACHE" \
+                "npm_config_cache=$ALINK_UPGRADE_NPM_CACHE" pnpm install --prod --frozen-lockfile
+            )
           fi
       - name: Pin archive bytes and stage the exact isolated witness
         timeout-minutes: 3
@@ -186,7 +212,7 @@ jobs:
           }
           const rel = "experiments/alink-stock-upgrade-witness/real-package.test.mjs";
           const witness = join("proof", rel), target = join("candidate", rel);
-          const wanted = "67c3c874aa00ce08190fba507bc82675b8f4a8f4b57d41fcd0c3077d136ce294";
+          const wanted = "bf07a52683596a4660e6a005a9e3dba0396e459896cc45142262ae6c36a87035";
           assert.equal(await sha(witness), wanted);
           await mkdir(dirname(target), { recursive: true });
           await copyFile(witness, target, constants.COPYFILE_EXCL);

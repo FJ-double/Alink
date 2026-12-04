@@ -31,32 +31,49 @@ const sha = async p => { const h = createHash("sha256"); for await (const c of c
 const json = async file => JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
 // Do not signal a child on elapsed time or output overflow. Abandon only the
 // observation on timeout; keep the owned fixture for reconciliation.
-const run = (bin, args, { timeout = 10000, ...opts }, label) => new Promise((yes, no) => {
+const dependencyFailure = output => {
+  if (/\bERR_PNPM_(?:NO_OFFLINE_META|META_FETCH_FAIL)\b/.test(output)) return "metadata";
+  if (/\bERR_PNPM_(?:NO_OFFLINE_TARBALL|TARBALL_INTEGRITY|UNEXPECTED_STORE)\b/.test(output)) return "store";
+  if (/\bERR_PNPM_(?:OUTDATED_LOCKFILE|FROZEN_LOCKFILE_WITH_OUTDATED_LOCKFILE|LOCKFILE_CONFIG_MISMATCH|LOCKFILE_MISSING_DEPENDENCY|BROKEN_LOCKFILE)\b/.test(output)) return "lockfile";
+  if (/\b(?:ELIFECYCLE|ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|ERR_PNPM_IGNORED_BUILDS)\b/.test(output)) return "lifecycle";
+  return "nonzero";
+};
+const run = (bin, args, { timeout = 10000, classifyDependencies = false, ...opts }, label) => new Promise((yes, no) => {
   let child;
-  try { child = spawn(bin, args, { ...opts, shell: false, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }); }
+  try { child = spawn(bin, args, { ...opts, shell: false, windowsHide: true,
+    stdio: ["ignore", "pipe", classifyDependencies ? "pipe" : "ignore"] }); }
   catch { no(Error("Witness command could not start: " + label)); return; }
-  const limit = 128 * 1024, chunks = [];
+  const limit = 128 * 1024, chunks = [], stderr = [];
   let received = 0, overflow = false, failed = false, timedOut = false;
-  child.stdout.on("data", chunk => {
-    if (timedOut || overflow) return;
-    received += chunk.length;
-    if (received > limit) { overflow = true; chunks.length = 0; }
-    else chunks.push(chunk);
-  });
-  child.stdout.on("error", () => { failed = true; });
+  const retain = (stream, sink) => {
+    stream.on("data", chunk => {
+      if (timedOut || overflow) return;
+      received += chunk.length;
+      if (received > limit) { overflow = true; chunks.length = stderr.length = 0; }
+      else sink.push(chunk);
+    });
+    stream.on("error", () => { failed = true; });
+  };
+  retain(child.stdout, chunks);
+  if (classifyDependencies) retain(child.stderr, stderr);
   child.once("error", () => { failed = true; });
   const timer = setTimeout(() => {
-    timedOut = true; chunks.length = 0;
-    // Never close the pipe on timeout; the sink keeps draining naturally while available.
+    timedOut = true; chunks.length = stderr.length = 0;
+    // Never close the pipes on timeout; the sinks keep draining naturally while available.
     child.unref();
     child.stdout.unref?.();
+    child.stderr?.unref?.();
     no(Error("Witness command not confirmed closed; preserve fixture: " + label));
   }, timeout);
   child.once("close", (code, signal) => {
     clearTimeout(timer);
     if (timedOut) return;
-    if (code !== 0 || signal || failed || overflow) no(Error("Witness command failed or exceeded its bounded output: " + label));
-    else yes(Buffer.concat(chunks).toString("utf8").trim());
+    if (code !== 0 || signal || failed || overflow) {
+      const category = !classifyDependencies ? "" : " (" + (overflow ? "output-limit" : failed ? "io"
+        : signal ? "signal" : dependencyFailure(Buffer.concat(chunks).toString("utf8")
+          + "\n" + Buffer.concat(stderr).toString("utf8"))) + ")";
+      no(Error("Witness command failed or exceeded its bounded output: " + label + category));
+    } else yes(Buffer.concat(chunks).toString("utf8").trim());
   });
 });
 
@@ -102,11 +119,17 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
   assert.deepEqual(await Promise.all([sha(oldOriginal), sha(newOriginal)]), expected);
   const nativeOldNode = mac ? await physical(p.ALINK_UPGRADE_N28_NODE, "file") : undefined;
   const store = mac ? await physical(p.ALINK_UPGRADE_PNPM_STORE, "directory") : undefined;
+  const cache = mac ? await physical(p.ALINK_UPGRADE_PNPM_CACHE, "directory") : undefined;
+  const npmCache = mac ? await physical(p.ALINK_UPGRADE_NPM_CACHE, "directory") : undefined;
   if (mac) {
+    const caches = [store, cache, npmCache];
+    assert.ok(caches.every(path => dirname(path) === parent)
+      && new Set(caches).size === caches.length && caches.every(path => !overlap(path, nativeOldNode)),
+    "Dependency stores must be distinct private siblings within the owned hosted fixture");
     for (const b of blocked.filter(v => v && isAbsolute(v))) {
       const aliases = [resolve(b), await realpath(b).catch(() => resolve(b))];
-      assert.ok([nativeOldNode, store].every(a => aliases.every(a2 => !overlap(a, a2))),
-        "Use a dedicated external pinned Node and offline store");
+      assert.ok([nativeOldNode, ...caches].every(a => aliases.every(a2 => !overlap(a, a2))),
+        "Use a dedicated external pinned Node and offline caches");
     }
   }
   const lab = await realpath(await mkdtemp(join(parent, "alink-stock-upgrade-")));
@@ -120,7 +143,8 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
   const ps = join(tools, "WindowsPowerShell", "v1.0", "powershell.exe");
   const env = { PATH: p.PATH, HOME: osHome, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
     ...(win ? { USERPROFILE: osHome, SystemRoot: p.SystemRoot, WINDIR: p.WINDIR, SystemDrive: p.SystemDrive,
-      PROCESSOR_ARCHITECTURE: p.PROCESSOR_ARCHITECTURE } : { pnpm_config_store_dir: store }) };
+      PROCESSOR_ARCHITECTURE: p.PROCESSOR_ARCHITECTURE } : { CI: "true", pnpm_config_store_dir: store,
+      PNPM_CONFIG_CACHE_DIR: cache, npm_config_cache: npmCache }) };
   const opts = { cwd: lab, env };
   const app = dir => win ? join(dir, "app") : dir;
   const entry = dir => win ? join(app(dir), "dist", "alink-cli.js") : join(dir, "bin", "alink.js");
@@ -150,7 +174,8 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
   const prepareMac = async cwd => {
     if (!mac) return assert.fail("Unexpected Windows external dependencies");
     assert.ok(own(lab, await realpath(cwd)), "Offline installation escaped the fixture");
-    await run("pnpm", ["install", "--prod", "--offline", "--frozen-lockfile"], { ...opts, cwd, timeout: 90000 }, "prepare locked offline dependencies");
+    await run("pnpm", ["install", "--prod", "--offline", "--frozen-lockfile"],
+      { ...opts, cwd, timeout: 90000, classifyDependencies: true }, "prepare locked offline dependencies");
   };
   const cli = (dir, ...args) => run(node(dir), [entry(dir), ...args], opts, "check exact packaged CLI");
   const checkDb = async (dir, stateDir, root, action, backup) => {
@@ -186,6 +211,8 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
     if (mac) {
       assert.equal(await run(nativeOldNode, ["-p", "process.versions.node"], opts, "identify recorded N28 Node"), oldNodeVersion);
       assert.equal(await run("pnpm", ["--version"], opts, "identify pinned offline pnpm"), "11.25.0");
+      const configuredCache = await run("pnpm", ["config", "get", "cacheDir"], opts, "read configured pnpm cache");
+      assert.ok(configuredCache === cache, "Pinned pnpm did not select the dedicated verification cache");
     }
     const oldUnpacked = await extract(oldArchive, "old-unpacked");
     const newUnpacked = await extract(newArchive, "new-unpacked");
@@ -206,7 +233,7 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
         "-File", join(oldUnpacked, "alink-install-windows.ps1"), "-Destination", destination, "-DataDirectory", home],
         { ...opts, timeout: 90000 }, "install N28 offline");
       else await run(nativeOldNode, [join(oldUnpacked, "install-macos.mjs"), "install", "--destination", destination,
-        "--data", home, "--offline"], { ...opts, timeout: 90000 }, "install N28 offline");
+        "--data", home, "--offline"], { ...opts, timeout: 90000, classifyDependencies: true }, "install N28 offline");
       await verifyBuild(destination, oldVersion, oldSource);
       assert.equal(await cli(destination, "version"), oldVersion);
       const config = loadAlinkConfig({ ALINK_HOME: home });
