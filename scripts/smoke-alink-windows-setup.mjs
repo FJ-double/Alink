@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { assertSampleFixture, packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
 import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import { once } from "node:events";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -19,9 +19,18 @@ const requirePair = process.argv.includes("--require-pair");
 const n38Journey = process.argv.includes("--n38-journey");
 const stockSample = process.argv.includes("--stock-sample-resume");
 if (stockSample) assert.ok(requirePair && !n38Journey, "Stock sample requires installed paired acceptance");
-const cloudflaredHashOnly = process.argv.includes("--cloudflared-hash-only");
+const stockRevoke = process.argv.includes("--stock-revoke-restart");
+const cloudflaredHashOnly = process.argv.includes("--cloudflared-hash-only") || stockRevoke;
+if (stockRevoke) {
+  assert.ok(requirePair && !stockSample && !n38Journey && process.env.GITHUB_ACTIONS === "true" &&
+    process.env.RUNNER_ENVIRONMENT === "github-hosted", "Stock revoke uses a disposable hosted Windows runner only");
+}
 if (n38Journey) assert.ok(requirePair && cloudflaredHashOnly, "N38 requires paired hash-only packaged acceptance");
-const releases = resolve(import.meta.dirname, "../releases");
+const releases = stockRevoke ? process.env.ALINK_EXACT_WINDOWS_STOCK_RELEASES : resolve(import.meta.dirname, "../releases");
+if (stockRevoke) {
+  assert.ok(typeof releases === "string" && /^[A-Za-z]:[\\/]/.test(releases) &&
+    (await realpath(releases)).toLowerCase() === resolve(releases).toLowerCase(), "Stock revoke requires physical stock release inputs");
+}
 const setup = join(releases, "AlinkSetup.exe");
 const zip = join(releases, "alink-windows-x64-offline.zip");
 async function digest(path) {
@@ -38,7 +47,14 @@ assert.equal(setupMeta.sha256, await digest(setup));
 assert.equal(zipMeta.sha256, await digest(zip));
 assert.equal(setupMeta.payloadSha256, zipMeta.sha256);
 assert.equal(setupMeta.sourceSha, zipMeta.sourceSha);
-if (process.env.GITHUB_SHA) {
+if (stockRevoke) {
+  assert.ok(setupMeta.sourceSha === "37a154806d3ee66a883777cb60a9ce46219e2b92" &&
+    setupMeta.dirty === false && zipMeta.dirty === false, "Stock revoke needs clean exact 37a Setup inputs");
+  for (const [digest, pin] of [[setupMeta.sha256, process.env.ALINK_EXACT_WINDOWS_SETUP_SHA],
+    [zipMeta.sha256, process.env.ALINK_EXACT_WINDOWS_OFFLINE_SHA]]) {
+    assert.ok(/^[a-f0-9]{64}$/.test(pin ?? "") && digest === pin, "Stock revoke requires independently pinned package inputs");
+  }
+} else if (process.env.GITHUB_SHA) {
   assert.equal(setupMeta.sourceSha, process.env.GITHUB_SHA);
   assert.equal(setupMeta.dirty, false);
 }
@@ -80,8 +96,10 @@ const invoke = (file, ...args) => execFileSync(powershell,
   ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", file, ...args], opts).trim();
 const reserve = async () => { const server = createServer().listen(0, "127.0.0.1"); await once(server, "listening"); return server; };
 const close = server => new Promise((yes, no) => server.close(e => e ? no(e) : yes()));
-const fetchSafe = (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(4000) });
+const fetchSafe = (url, init) => fetch(url, { ...init, ...(stockRevoke ? { redirect: "error" } : {}), signal: AbortSignal.timeout(4000) });
 let client, admin, mcp, uninstalled = false;
+let ownedStock, stockClosed = false, stockClose;
+let stockPhase = "verify-stock-installation";
 const installedScript = join(destination, "alink.ps1");
 const uninstaller = join(destination, "alink-uninstall-windows.ps1");
 try {
@@ -135,6 +153,84 @@ try {
     admin = "http://127.0.0.1:" + config.ui.liteAdminPort;
     mcp = "http://127.0.0.1:" + config.server.port;
 
+    if (stockRevoke) {
+      stockPhase = "initialize-installed-runtime";
+      const fixtureHome = join(root, "Runtime Home"), fixtureTmp = join(root, "Runtime Tmp");
+      const appData = join(fixtureHome, "AppData"), roaming = join(appData, "Roaming"), localAppData = join(appData, "Local");
+      for (const path of [fixtureHome, fixtureTmp, appData, roaming, localAppData]) {
+        await mkdir(path);
+        assert.ok((await realpath(path)).toLowerCase() === path.toLowerCase(), "Nonphysical synthetic runtime location");
+      }
+      const node = join(destination, "runtime", "node.exe"), cli = join(destination, "app", "dist", "alink-cli.js");
+      for (const path of [node, cli]) {
+        assert.ok((await stat(path)).isFile() && (await realpath(path)).toLowerCase() === path.toLowerCase(), "Installed runtime input changed");
+      }
+      const runtimeEnv = {
+        Path: env.Path, SystemRoot: process.env.SystemRoot, WINDIR: process.env.WINDIR, SystemDrive: process.env.SystemDrive,
+        HOME: fixtureHome, USERPROFILE: fixtureHome, APPDATA: roaming, LOCALAPPDATA: localAppData,
+        TEMP: fixtureTmp, TMP: fixtureTmp, TMPDIR: fixtureTmp, ALINK_HOME: receipt.dataDirectory,
+      };
+      const cliOpts = { cwd: destination, env: runtimeEnv, windowsHide: true, encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"], timeout: 12000 };
+      const local = command => execFileSync(node, [cli, command], cliOpts).trim();
+      let exiting, stopRequested = false;
+      const begin = () => {
+        assert.ok(!ownedStock || stockClosed, "Previous direct installed runtime closure is unconfirmed");
+        stockClosed = false;
+        stopRequested = false;
+        ownedStock = spawn(node, [cli, "serve"], {
+          cwd: destination, env: runtimeEnv, windowsHide: true, stdio: "ignore",
+        });
+        exiting = once(ownedStock, "close");
+        void exiting.catch(() => {});
+      };
+      const ready = async () => {
+        const bound = AbortSignal.timeout(12000);
+        const alive = url => fetch(url, { redirect: "error", signal: bound }).then(r => r.status === 200, () => false);
+        while (!bound.aborted) {
+          assert.ok(ownedStock.exitCode === null && ownedStock.signalCode === null, "Direct installed runtime exited unexpectedly");
+          if (await alive(mcp + "/healthz") && await alive(admin + "/")) return;
+          await delay(100);
+        }
+        throw Error("Direct installed runtime readiness was not verified");
+      };
+      const refused = port => new Promise(resolve => {
+        const probe = createConnection({ host: "127.0.0.1", port });
+        probe.setTimeout(500);
+        probe.once("connect", () => { probe.destroy(); resolve(false); });
+        probe.once("timeout", () => { probe.destroy(); resolve(false); });
+        probe.once("error", error => resolve(error.code === "ECONNREFUSED"));
+      });
+      stockClose = async () => {
+        if (stockClosed) return;
+        if (stopRequested) throw Error("Previously requested installed runtime shutdown is unconfirmed");
+        stopRequested = true;
+        local("shutdown");
+        const bound = new AbortController();
+        try { assert.deepEqual(await Promise.race([exiting, delay(10000, "timeout", { signal: bound.signal })]), [0, null]); }
+        finally { bound.abort(); }
+        assert.ok(await refused(config.server.port) && await refused(config.ui.liteAdminPort), "Owned loopback ports did not close");
+        stockClosed = true;
+      };
+      begin();
+      await ready();
+      stockPhase = "initial-consent-and-token-controls";
+      const { witnessPackagedStaticRevoke } = await import("./smoke-alink-packaged-static-revoke.mjs");
+      await witnessPackagedStaticRevoke({
+        lab: root, app: join(destination, "app"), admin, mcp,
+        localGrant: () => local("local-ui-url"),
+        restart: async () => {
+          stockPhase = "stop-and-restart-owned-installed-runtime";
+          await stockClose();
+          begin();
+          await ready();
+          stockPhase = "verify-post-restart-control-and-revoke";
+        },
+      });
+      stockPhase = "stop-restarted-installed-runtime";
+      await stockClose();
+      console.log("ALINK_WINDOWS_INSTALLED_STATIC_REVOKE_RESTART_OK: offline Setup runtime only; final owned close and ports confirmed");
+    } else {
     const sample = stockSample ? await packagedSampleEnvironment({ lab: root, profile: data, app: join(destination, "app"),
       node: join(destination, "runtime", "node.exe"), env }) : undefined;
     const launchOpts = sample ? { ...opts, env: sample.childEnv } : opts;
@@ -224,8 +320,10 @@ try {
       client = undefined;
       console.log("ALINK_WINDOWS_SETUP_PAIRED_OK: installed Alink.exe start/reopen, local one-time pair, WebUI setup and scoped MCP fixture read");
     }
+    }
   }
 
+  if (!stockRevoke) {
   invoke(uninstaller);
   uninstalled = true;
   assert.equal(existsSync(destination), false);
@@ -236,13 +334,22 @@ try {
     await assert.rejects(fetchSafe(mcp + "/healthz"));
   }
   console.log("ALINK_WINDOWS_SETUP_UNINSTALL_OK: idle safe removal, isolated data and fixture retained");
+  }
+} catch (error) {
+  if (stockRevoke) throw Error("Windows installed revoke restart witness failed at " + stockPhase);
+  throw error;
 } finally {
   await client?.close().catch(() => {});
-  if (!uninstalled && existsSync(uninstaller)) {
+  if (stockRevoke) {
+    if (ownedStock && !stockClosed && ownedStock.exitCode === null && ownedStock.signalCode === null) {
+      try { await stockClose(); } catch { /* Retain the synthetic fixture after uncertain closure. */ }
+    }
+  } else if (!uninstalled && existsSync(uninstaller)) {
     try { invoke(uninstaller); }
     catch { throw new Error("Windows Setup test could not safely stop and remove its isolated installation; preserve its state for repair."); }
   }
   // Release all files before checking that the runner itself returns exit 0.
   await delay(100);
-  await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+  if (!stockRevoke || stockClosed) await rm(root, { recursive: true, force: true, maxRetries: 15, retryDelay: 200 });
+  else console.error("Windows installed revoke witness retained its isolated fixture.");
 }

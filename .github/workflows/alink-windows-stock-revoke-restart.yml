@@ -1,0 +1,144 @@
+name: Alink Windows installed stock revoke restart witness
+on:
+  push:
+    branches: [review/alink-n38-windows-stock-revoke-restart-ci]
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: windows-2025
+    timeout-minutes: 25
+    env:
+      STOCK_SOURCE: 37a154806d3ee66a883777cb60a9ce46219e2b92
+      GIT_CONFIG_COUNT: '2'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GIT_CONFIG_KEY_1: core.eol
+      GIT_CONFIG_VALUE_1: lf
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: proof
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 37a154806d3ee66a883777cb60a9ce46219e2b92
+          path: stock
+          persist-credentials: false
+      - name: Pin source and both reviewed installed-runtime test files
+        timeout-minutes: 1
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ($env:GITHUB_EVENT_NAME -ne 'push' -or $env:GITHUB_REF -ne 'refs/heads/review/alink-n38-windows-stock-revoke-restart-ci') { throw 'Unexpected witness event' }
+          if ((git -C proof rev-list --parents -n 1 HEAD) -ne "$env:GITHUB_SHA $env:STOCK_SOURCE" -or (git -C stock rev-parse HEAD) -ne $env:STOCK_SOURCE) { throw 'Stock ancestry mismatch' }
+          if (git -C stock status --porcelain --untracked-files=all) { throw 'Stock checkout is not clean' }
+          $allowed = @('.github/workflows/alink-windows-stock-revoke-restart.yml', 'scripts/smoke-alink-packaged-static-revoke.mjs', 'scripts/smoke-alink-windows-setup.mjs')
+          $diff = @(git -C proof diff-tree --no-commit-id --no-renames -r --name-only $env:STOCK_SOURCE HEAD)
+          if ($diff.Count -ne 3 -or (Compare-Object $allowed $diff -CaseSensitive)) { throw 'Unexpected non-witness changes' }
+          $pins = @{
+            'scripts/smoke-alink-windows-setup.mjs' = '43122e2e2c1fd05839a483be1e26e6f29b95b4c4'
+            'scripts/smoke-alink-packaged-static-revoke.mjs' = 'c6793c9632f7cd398f018ffc3fe3801d7443f938'
+          }
+          foreach ($file in $pins.Keys) {
+            if ((git -C proof rev-parse ("HEAD:" + $file)) -ne $pins[$file] -or
+                (git -C proof hash-object --no-filters -- $file) -ne $pins[$file]) { throw 'Witness file was not the reviewed bytes' }
+          }
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.23.0'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          package_json_file: stock/package.json
+          run_install: false
+      - name: Install frozen dependencies in clean stock checkout
+        working-directory: stock
+        timeout-minutes: 7
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          node -e 'if (process.platform !== "win32" || process.arch !== "x64" || process.versions.node !== "24.23.0") throw Error("Incorrect pinned build runtime")'
+          if ((pnpm --version) -ne '11.25.0') { throw 'Incorrect pnpm' }
+          pnpm install --frozen-lockfile
+      - name: Build the unmodified stock Setup and its offline payload
+        working-directory: stock
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          if ((git rev-parse HEAD) -ne $env:STOCK_SOURCE -or (git status --porcelain --untracked-files=all)) { throw 'Stock checkout changed' }
+          pnpm package:alink:windows
+          if (git status --porcelain --untracked-files=all) { throw 'Stock build modified source' }
+      - name: Resolve proof imports without changing the pristine stock build
+        working-directory: proof
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pnpm install --frozen-lockfile --offline --ignore-scripts
+      - name: Attest stock artifacts and witness installed runtime revoke restart
+        timeout-minutes: 4
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $releases = (Resolve-Path -LiteralPath 'stock/releases').Path
+          $archiver = @'
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { createReadStream, lstatSync, readFileSync, realpathSync } from "node:fs";
+          import { join, resolve } from "node:path";
+          const root = resolve(process.argv[1]);
+          for (const target of [root, ...["AlinkSetup.exe", "alink-windows-x64-offline.zip"].flatMap(n => [join(root, n), join(root, n + ".json")])]) {
+            const st = lstatSync(target);
+            assert.ok(!st.isSymbolicLink() && (target === root ? st.isDirectory() : st.isFile()) &&
+              realpathSync(target).toLowerCase() === target.toLowerCase(), "Unowned package receipt input");
+          }
+          async function receipt(name) {
+            const path = join(root, name);
+            const m = JSON.parse(readFileSync(path + ".json", "utf8"));
+            const h = createHash("sha256");
+            for await (const c of createReadStream(path)) h.update(c);
+            const digest = h.digest("hex");
+            assert.ok(m.product === "Alink" && m.artifact === name && m.platform === "win32" && m.arch === "x64" &&
+              m.sourceSha === process.env.STOCK_SOURCE && m.sourceProvenance === "git-checkout" && m.dirty === false &&
+              m.node === "24.23.0" && m.cloudflared?.activation === "not-wired" &&
+              m.bytes === lstatSync(path).size && m.sha256 === digest, "Stock artifact provenance mismatch");
+            return m;
+          }
+          const setup = await receipt("AlinkSetup.exe");
+          const zip = await receipt("alink-windows-x64-offline.zip");
+          assert.ok(setup.signature === "unsigned" && setup.payloadSha256 === zip.sha256, "Stock Setup payload mismatch");
+          console.log(JSON.stringify({ setup: setup.sha256, offline: zip.sha256 }));
+          '@
+          $proof = node --input-type=module --eval $archiver $releases | ConvertFrom-Json
+          if ($proof.setup -notmatch '^[a-f0-9]{64}$' -or $proof.offline -notmatch '^[a-f0-9]{64}$') { throw 'Invalid stock receipts' }
+          Write-Output "ALINK_WINDOWS_STOCK_REVOKE_RECEIPT: source=$env:STOCK_SOURCE platform=win32/x64 setup=$($proof.setup) offline=$($proof.offline)"
+          $env:ALINK_EXACT_WINDOWS_STOCK_RELEASES = $releases
+          $env:ALINK_EXACT_WINDOWS_SETUP_SHA = $proof.setup
+          $env:ALINK_EXACT_WINDOWS_OFFLINE_SHA = $proof.offline
+          $env:ALINK_TEST_TEMP_PARENT = $env:RUNNER_TEMP
+          $log = [IO.Path]::Combine($env:RUNNER_TEMP, ("alink-stock-revoke-" + [Guid]::NewGuid().ToString("N") + ".log"))
+          $PSNativeCommandUseErrorActionPreference = $false
+          & node proof/scripts/smoke-alink-windows-setup.mjs --require-pair --stock-revoke-restart > $log 2>&1
+          $exit = $LASTEXITCODE
+          if ($exit -ne 0) {
+            $phases = @('verify-stock-installation', 'initialize-installed-runtime', 'initial-consent-and-token-controls', 'stop-and-restart-owned-installed-runtime', 'verify-post-restart-control-and-revoke', 'stop-restarted-installed-runtime')
+            $prefix = 'Error: Windows installed revoke restart witness failed at '
+            $logged = @(Get-Content -LiteralPath $log | Where-Object { $_.StartsWith($prefix) } | ForEach-Object { $_.Substring($prefix.Length) })
+            if ($logged.Count -eq 1 -and $phases -ccontains $logged[0]) { Write-Output "ALINK_WINDOWS_STOCK_REVOKE_FAILED: $($logged[0])" }
+            else { Write-Output 'ALINK_WINDOWS_STOCK_REVOKE_FAILED: unclassified' }
+            throw 'Installed revoke restart witness did not complete'
+          }
+          $early = 'ALINK_PACKAGED_STATIC_REVOKE_RESTART_OK: stock owned runtime restarted; control read and revoked HTTP 401'
+          $final = 'ALINK_WINDOWS_INSTALLED_STATIC_REVOKE_RESTART_OK: offline Setup runtime only; final owned close and ports confirmed'
+          $lines = @(Get-Content -LiteralPath $log)
+          if ($lines -cnotcontains $early -or $lines -cnotcontains $final) { throw 'Expected installed witness markers absent' }
+          Write-Output $early
+          Write-Output $final
