@@ -96,6 +96,41 @@ test("Alink real browser pairs, tries a read-only sample, then edits advanced se
   assert.equal(await evaluate("document.cookie"), "");
   assert.equal(await evaluate("document.getElementById('owner').value"), "");
   assert.equal(await evaluate("document.getElementById('setupWizard').hidden"), false);
+  await t.test("cloud guidance links are clickable and headings remain visible at desktop and narrow widths", async () => {
+    for (const width of [1000, 375]) {
+      await rpc("Emulation.setDeviceMetricsOverride", { width, height: 720, deviceScaleFactor: 1, mobile: false });
+      await waitFor("innerWidth===" + width);
+      for (const [selector, target] of [
+        ["#setupCloudLink", "#cloudOnboarding"],
+        ["#cloudOnboarding a[href='#overview']", "#overview"],
+      ] as const) {
+        assert.notEqual(await evaluate("location.hash"), target);
+        const link = "document.querySelector(" + JSON.stringify(selector) + ")";
+        await evaluate(link + ".scrollIntoView({block:'center',inline:'nearest'})");
+        const point = await evaluate(`(async()=>{
+          await new Promise(requestAnimationFrame); await new Promise(requestAnimationFrame);
+          const link=${link};
+          for (const r of link.getClientRects()) {
+            const x=r.left+r.width/2,y=r.top+r.height/2;
+            if(r.width>0&&r.height>0&&link.contains(document.elementFromPoint(x,y)))return {x,y};
+          }
+          return null;
+        })()`);
+        assert.ok(point, "link is not reachable at " + width + "px: " + selector);
+        await rpc("Input.dispatchMouseEvent", { type: "mouseMoved", ...point });
+        await rpc("Input.dispatchMouseEvent", { type: "mousePressed", ...point, button: "left", buttons: 1, clickCount: 1 });
+        await rpc("Input.dispatchMouseEvent", { type: "mouseReleased", ...point, button: "left", buttons: 0, clickCount: 1 });
+        await waitFor("location.hash===" + JSON.stringify(target));
+        const heading = "document.querySelector(" + JSON.stringify(target + " > h2") + ")";
+        await waitFor(`(()=>{const h=${heading},r=h.getBoundingClientRect(),bar=document.querySelector('header');
+          return r.height>0&&r.width>8&&r.top>=bar.getBoundingClientRect().bottom-1&&r.bottom<=innerHeight
+            &&h.contains(document.elementFromPoint(r.left+4,r.top+r.height/2));})()`);
+      }
+    }
+    assert.match(await evaluate("document.getElementById('cloudReachability').textContent"), /未验证公网可达性/);
+    await rpc("Emulation.clearDeviceMetricsOverride");
+    await evaluate("history.replaceState(history.state,'',location.pathname+location.search);scrollTo(0,0)");
+  });
   await evaluate("window.acknowledgedRootReviews=[];window.confirm=text=>{window.acknowledgedRootReviews.push(text);return true};document.getElementById('setupSample').click()");
   await waitFor("!document.getElementById('setupPreview').hidden");
   assert.match(await evaluate("document.getElementById('setupPreview').textContent"), /不包含任何个人数据/);
