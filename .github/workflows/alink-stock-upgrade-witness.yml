@@ -30,13 +30,13 @@ jobs:
       ALINK_WITNESS_N28: d06df1e871ca68913d79a959e2992120a1784221
       ALINK_WITNESS_PARENT: 37a154806d3ee66a883777cb60a9ce46219e2b92
       ALINK_WITNESS_CANDIDATE: ac0d4ae0cb651001405879ea97ce24a5a4d98d7b
-      ALINK_WITNESS_PROOF_PARENT: fbe27fe1a0d3ee546494f4fbeb2a0e8f0c8d9be0
+      ALINK_WITNESS_PROOF_PARENT: 7f20d8125b352a6652322aefcaa6a873a67685c5
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: proof
-          fetch-depth: 6
+          fetch-depth: 7
           persist-credentials: false
       - name: Verify exact test-only trigger and version-only child
         id: revision
@@ -49,7 +49,7 @@ jobs:
           test "$(git -C proof rev-list --parents -n 1 "$candidate")" = "$candidate $ALINK_WITNESS_PARENT"
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$ALINK_WITNESS_PARENT" "$candidate")" = package.json
           test "$(git -C proof rev-parse "$candidate:package.json")" = 2ba26443bdd5821548a79980e71f96c47ac002b9
-          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = 4381acee41c0cd7ba36ed78927918c4a04e7090d
+          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = a46ad6389bb6dfad32ff5f5f154607d12975ba51
           expected=$'.github/workflows/alink-stock-upgrade-witness.yml\nexperiments/alink-stock-upgrade-witness/real-package.test.mjs'
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$candidate" HEAD)" = "$expected"
           printf 'candidate=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
@@ -187,6 +187,15 @@ jobs:
             appendFileSync(p.GITHUB_ENV, key + "=" + value + "\n");
           }
           JS
+      - name: Prove owned Windows Startup fixture before packaging
+        if: matrix.platform == 'win32'
+        timeout-minutes: 3
+        env:
+          ALINK_WINDOWS_STARTUP_PREFLIGHT: '1'
+        run: |
+          set -euo pipefail
+          node --input-type=module -e 'import {createHash} from "node:crypto";import {readFileSync} from "node:fs";const bytes=readFileSync("proof/experiments/alink-stock-upgrade-witness/real-package.test.mjs");if(createHash("sha256").update(bytes).digest("hex")!=="b26919984dee98ca315e3bb923e7b9448bb4e021851ec1676a16f9f590f71585")throw Error("Reviewed Startup preflight bytes differ");'
+          node proof/experiments/alink-stock-upgrade-witness/real-package.test.mjs
       - name: Build exact prior stock archive
         working-directory: prior
         timeout-minutes: 12
@@ -274,7 +283,7 @@ jobs:
           }
           const rel = "experiments/alink-stock-upgrade-witness/real-package.test.mjs";
           const witness = join("proof", rel), target = join("candidate", rel);
-          const wanted = "b7291968e1af38af532dcd79bc06d0ea8c4f874eb91b493763cae14afa124e58";
+          const wanted = "b26919984dee98ca315e3bb923e7b9448bb4e021851ec1676a16f9f590f71585";
           assert.equal(await sha(witness), wanted);
           await mkdir(dirname(target), { recursive: true });
           await copyFile(witness, target, constants.COPYFILE_EXCL);

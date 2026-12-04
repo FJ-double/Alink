@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { constants, createReadStream } from "node:fs";
-import { access, copyFile, lstat, mkdir, mkdtemp, readFile, realpath, rm, stat } from "node:fs/promises";
+import { access, copyFile, lstat, mkdir, mkdtemp, readFile, readdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { Readable } from "node:stream";
@@ -53,9 +53,8 @@ const windowsInstallFailure = output => {
   if (/The process cannot access the file because it is being used by another process|sharing violation/i.test(output)) return "sharing";
   return "nonzero";
 };
-const startupEmptyExit = 18;
 const run = (bin, args, { timeout = 10000, classifyDependencies = false, classifyWindowsInstall = false,
-  startupProbe = false, ...opts }, label) => new Promise((yes, no) => {
+  quietExitCodes, ...opts }, label) => new Promise((yes, no) => {
   const diagnostics = classifyDependencies || classifyWindowsInstall;
   let child;
   try { child = spawn(bin, args, { ...opts, shell: false, windowsHide: true,
@@ -86,10 +85,10 @@ const run = (bin, args, { timeout = 10000, classifyDependencies = false, classif
   child.once("close", (code, signal) => {
     clearTimeout(timer);
     if (timedOut) return;
-    if (startupProbe) {
-      if (failed || overflow || signal || received !== 0 || (code !== 0 && code !== startupEmptyExit)) {
-        no(Error("Witness could not verify the Windows Startup folder boolean"));
-      } else yes(code === startupEmptyExit);
+    if (quietExitCodes) {
+      if (failed || overflow || signal || received !== 0 || !quietExitCodes.includes(code)) {
+        no(Error("Windows Startup witness returned an unrecognized outcome: " + label));
+      } else yes(code);
       return;
     }
     if (code !== 0 || signal || failed || overflow) {
@@ -104,7 +103,90 @@ const run = (bin, args, { timeout = 10000, classifyDependencies = false, classif
   });
 });
 
-test("stock packaged N28 update and failed validation rollback retain a synthetic SQLite session", {
+const psFlags = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned"];
+const startupParts = ["AppData", "Roaming", "Microsoft", "Windows", "Start Menu", "Programs", "StartUp"];
+const windowsChildEnvironment = (p, home, scratch, withAppData) => ({
+  PATH: p.PATH, HOME: home, USERPROFILE: home, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
+  SystemRoot: p.SystemRoot, WINDIR: p.WINDIR, SystemDrive: p.SystemDrive,
+  PROCESSOR_ARCHITECTURE: p.PROCESSOR_ARCHITECTURE,
+  ...(withAppData ? { APPDATA: join(home, "AppData", "Roaming"), LOCALAPPDATA: join(home, "AppData", "Local") } : {}),
+});
+const startupPath = home => join(home, ...startupParts);
+const hostedWindowsRoot = async p => {
+  assert.ok(win && process.arch === "x64" && p.GITHUB_ACTIONS === "true" && p.RUNNER_ENVIRONMENT === "github-hosted",
+    "Windows Startup witness requires the isolated hosted Windows runner");
+  const parent = await physical(p.ALINK_UPGRADE_FIXTURE_PARENT, "directory");
+  const temp = await physical(await realpath(p.RUNNER_TEMP), "directory");
+  assert.ok(own(temp, parent) && temp !== parent, "Windows Startup fixture must be freshly owned below hosted runner temp");
+  for (const path of [homedir(), p.USERPROFILE, p.LOCALAPPDATA, p.APPDATA, p.SystemRoot, p.ProgramFiles, p.ProgramData]
+    .filter(v => v && isAbsolute(v))) {
+    const aliases = [resolve(path), await realpath(path).catch(() => resolve(path))];
+    assert.ok(aliases.every(alias => !overlap(alias, parent)), "Windows Startup witness may not overlap the real account or system roots");
+  }
+  return parent;
+};
+const startupCheck = (ps, opts, command, expected, quietExitCodes, label) => run(ps, [...psFlags, "-Command", command],
+  { ...opts, quietExitCodes, env: { ...opts.env, ALINK_SYNTHETIC_STARTUP_EXPECTED: expected } }, label);
+const startupJoin = "$j=Join-Path $p 'Alink-witness-only.lnk';"
+  + "$x=[IO.Path]::Combine($env:ALINK_SYNTHETIC_STARTUP_EXPECTED,'Alink-witness-only.lnk');"
+  + "if(-not [string]::Equals($j,$x,[StringComparison]::OrdinalIgnoreCase)){exit 20};exit 0";
+const startupRealCommand = "$ErrorActionPreference='Stop';try{$p=[Environment]::GetFolderPath('Startup');"
+  + "if([string]::IsNullOrEmpty($p)){exit 18};"
+  + "if(-not [string]::Equals($p,$env:ALINK_SYNTHETIC_STARTUP_EXPECTED,[StringComparison]::OrdinalIgnoreCase)){exit 19};"
+  + startupJoin + "}catch{exit 20}";
+const attributeCommand = "$ErrorActionPreference='Stop';try{$a=[IO.File]::GetAttributes($env:ALINK_SYNTHETIC_STARTUP_EXPECTED);"
+  + "if((($a -band [IO.FileAttributes]::Directory) -eq 0) -or (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0)){exit 20};exit 0}catch{exit 20}";
+const verifyStartupChain = async (ps, opts, home, parts, create) => {
+  let path = home;
+  for (let i = 0; i <= parts.length; i++) {
+    if (i) path = join(path, parts[i - 1]);
+    const exists = await lstat(path).then(() => true, e => {
+      if (e.code === "ENOENT") return false;
+      throw Error("Cannot safely inspect the owned Startup fixture");
+    });
+    if (!exists && create && i) await mkdir(path, { mode: 0o700 });
+    await physical(path, "directory");
+    await startupCheck(ps, opts, attributeCommand, path, [0], "verify non-reparse Startup fixture ancestor");
+  }
+};
+const startupStatus = code => code === 18 ? "empty" : code === 19 ? "outside" : "unexpected";
+async function proveWindowsStartupBeforeBuild() {
+  const p = process.env;
+  assert.equal(process.versions.node, oldNodeVersion, "Run the Windows Startup preflight with pinned prior Node");
+  const parent = await hostedWindowsRoot(p);
+  const home = join(parent, "windows-home"), scratch = join(parent, "windows-probe-tmp");
+  await mkdir(home, { mode: 0o700 });
+  await mkdir(scratch, { mode: 0o700 });
+  await Promise.all([physical(home, "directory"), physical(scratch, "directory")]);
+  const ps = join(p.SystemRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const opts = { cwd: parent, env: windowsChildEnvironment(p, home, scratch, false) };
+  const expect = startupPath(home);
+  const emptyJoinCommand = "$ErrorActionPreference='Stop';$p=[Environment]::GetFolderPath('Startup');"
+    + "if(-not [string]::IsNullOrEmpty($p)){exit 19};"
+    + "try{$null=Join-Path $p 'Alink-witness-only.lnk';exit 20}catch{"
+    + "if($_.FullyQualifiedErrorId -eq 'ParameterArgumentValidationErrorEmptyStringNotAllowed,Microsoft.PowerShell.Commands.JoinPathCommand'){exit 18};exit 20}";
+  const emptyJoin = await startupCheck(ps, opts, emptyJoinCommand, expect, [18,19,20], "reproduce stock empty Startup join");
+  if (emptyJoin !== 18) throw Error("Windows Startup preflight HOLD: baseline empty-path binding error not reproduced");
+  console.log("ALINK_WINDOWS_STARTUP_JOIN_EMPTY_CONFIRMED");
+  const withAppData = { ...opts, env: windowsChildEnvironment(p, home, scratch, true) };
+  const dryLookup = "$ErrorActionPreference='Stop';try{$p=[Environment]::GetFolderPath('Startup','DoNotVerify');"
+    + "if([string]::IsNullOrEmpty($p)){exit 18};"
+    + "if([string]::Equals($p,$env:ALINK_SYNTHETIC_STARTUP_EXPECTED,[StringComparison]::OrdinalIgnoreCase)){exit 0};exit 19"
+    + "}catch{exit 20}";
+  const outcome = await startupCheck(ps, withAppData, dryLookup, expect, [0,18,19,20], "map synthetic Startup without creating it");
+  if (outcome !== 0) throw Error("Windows Startup preflight HOLD: synthetic mapping " + startupStatus(outcome));
+  // Only touch the known fixture subtree after Windows reports that exact path itself.
+  await verifyStartupChain(ps, withAppData, home, startupParts, true);
+  await verifyStartupChain(ps, withAppData, home, ["AppData", "Local"], true);
+  const verified = await startupCheck(ps, withAppData, startupRealCommand, expect, [0,18,19,20], "verify physical synthetic Startup binding");
+  if (verified !== 0) throw Error("Windows Startup preflight HOLD: physical mapping " + startupStatus(verified));
+  assert.equal((await readdir(expect)).length, 0, "Owned Startup fixture must stay empty");
+  console.log("ALINK_WINDOWS_OWNED_STARTUP_CONFIRMED: empty fixture, no shortcut written");
+}
+
+if (process.env.ALINK_WINDOWS_STARTUP_PREFLIGHT === "1") {
+  await proveWindowsStartupBeforeBuild();
+} else test("stock packaged N28 update and failed validation rollback retain a synthetic SQLite session", {
   skip: process.env[approvedName] !== "1",
 }, async () => {
   assert.ok((win && process.arch === "x64") || (mac && process.arch === "arm64"), "Use a disposable supported native runner");
@@ -159,19 +241,20 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
         "Use a dedicated external pinned Node and offline caches");
     }
   }
+  const windowsHome = win ? await physical(join(await hostedWindowsRoot(p), "windows-home"), "directory") : undefined;
   const lab = await realpath(await mkdtemp(join(parent, "alink-stock-upgrade-")));
-  const osHome = join(lab, "home"), scratch = join(lab, "tmp");
-  await Promise.all([mkdir(osHome), mkdir(scratch)]);
+  const osHome = windowsHome ?? join(lab, "home"), scratch = join(lab, "tmp");
+  await mkdir(scratch);
+  if (!win) await mkdir(osHome);
   const oldArchive = join(lab, "prior-archive"), newArchive = join(lab, "candidate-archive");
   await Promise.all([copyFile(oldOriginal, oldArchive, constants.COPYFILE_EXCL), copyFile(newOriginal, newArchive, constants.COPYFILE_EXCL)]);
   assert.deepEqual(await Promise.all([sha(oldArchive), sha(newArchive)]), expected);
   const tools = win ? join(p.SystemRoot ?? "C:\\Windows", "System32") : "/usr/bin";
   const tar = win ? join(tools, "tar.exe") : "/usr/bin/tar";
   const ps = join(tools, "WindowsPowerShell", "v1.0", "powershell.exe");
-  const env = { PATH: p.PATH, HOME: osHome, TEMP: scratch, TMP: scratch, TMPDIR: scratch,
-    ...(win ? { USERPROFILE: osHome, SystemRoot: p.SystemRoot, WINDIR: p.WINDIR, SystemDrive: p.SystemDrive,
-      PROCESSOR_ARCHITECTURE: p.PROCESSOR_ARCHITECTURE } : { CI: "true", pnpm_config_store_dir: store,
-      PNPM_CONFIG_CACHE_DIR: cache, npm_config_cache: npmCache }) };
+  const env = win ? windowsChildEnvironment(p, osHome, scratch, true)
+    : { PATH: p.PATH, HOME: osHome, TEMP: scratch, TMP: scratch, TMPDIR: scratch, CI: "true",
+      pnpm_config_store_dir: store, PNPM_CONFIG_CACHE_DIR: cache, npm_config_cache: npmCache };
   const opts = { cwd: lab, env };
   const app = dir => win ? join(dir, "app") : dir;
   const entry = dir => win ? join(app(dir), "dist", "alink-cli.js") : join(dir, "bin", "alink.js");
@@ -257,12 +340,9 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
       const room = join(lab, name), destination = join(room, "app"), home = join(room, "data"), root = join(room, "workspace");
       await mkdir(room); await mkdir(root);
       if (win) {
-        const psFlags = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned"];
-        const folderEmpty = await run(ps, [...psFlags, "-Command",
-          "$ErrorActionPreference='Stop'; try { if ([string]::IsNullOrEmpty([Environment]::GetFolderPath('Startup'))) { exit "
-            + startupEmptyExit + " }; exit 0 } catch { exit 19 }"],
-        { ...opts, startupProbe: true }, "check Windows Startup folder boolean");
-        console.log("ALINK_WINDOWS_STARTUP_FOLDER_EMPTY: " + folderEmpty);
+        await verifyStartupChain(ps, opts, osHome, startupParts, false);
+        await verifyStartupChain(ps, opts, osHome, ["AppData", "Local"], false);
+        await startupCheck(ps, opts, startupRealCommand, startupPath(osHome), [0], "reconfirm owned Startup before unchanged N28 install");
         await run(ps, [...psFlags, "-File", join(oldUnpacked, "alink-install-windows.ps1"),
           "-Destination", destination, "-DataDirectory", home],
         { ...opts, timeout: 90000, classifyWindowsInstall: true }, "install N28 offline");
