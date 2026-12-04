@@ -1,0 +1,236 @@
+name: N38 Mac synthetic lifecycle witness (one shot)
+
+on:
+  push:
+    branches:
+      - review/n38-mac-lifecycle-0fa0d40e-once
+permissions:
+  contents: read
+concurrency:
+  group: n38-mac-lifecycle-0fa0d40e-once
+  cancel-in-progress: false
+
+jobs:
+  readiness_witness:
+    if: >-
+      ${{ github.repository == 'FJ-double/Alink' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/review/n38-mac-lifecycle-0fa0d40e-once' &&
+          github.event.created == true && github.event.deleted == false &&
+          github.event.forced == false &&
+          github.event.before == '0000000000000000000000000000000000000000' &&
+          github.run_number == '1' && github.run_attempt == '1' }}
+    runs-on: macos-15
+    timeout-minutes: 7
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      COREPACK_ENABLE_AUTO_PIN: '0'
+      COREPACK_DEFAULT_TO_LATEST: '0'
+    steps:
+      - name: Check out triggering review commit
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          show-progress: false
+      - name: Require reviewed parent and exactly one workflow addition
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=0fa0d40e23e70f8fa2c1e03dac39422364d57f4d
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff-tree --no-commit-id --name-status -r "$base" HEAD)" = $'A\t.github/workflows/n38-mac-lifecycle-0fa0d40e-once.yml'
+      - name: Set exact Node runtime without cache
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+      - name: Install frozen dependencies with scripts disabled
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64' || !require('node:os').release().startsWith('24.') || process.version !== 'v24.23.0' || require('./package.json').packageManager !== 'pnpm@11.25.0') process.exit(1)"
+          export COREPACK_HOME="${RUNNER_TEMP:?runner temp unavailable}/n38-lifecycle-corepack"
+          test "$(corepack pnpm --version 2>/dev/null)" = 11.25.0
+          if ! corepack pnpm install --frozen-lockfile --prod=false --ignore-scripts --reporter=silent >/dev/null 2>&1; then
+            echo '::error::Frozen dependency setup failed; N33 and N34 did not run.'
+            exit 1
+          fi
+          node -e "if (require('./node_modules/tsx/package.json').version !== '4.22.3') process.exit(1)"
+          git diff --quiet HEAD -- package.json pnpm-lock.yaml
+      - name: Run exact N33 cases then N34 only on clean N33
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          safe_label() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) printf unknown ;; *) printf '%.64s' "$1" ;; esac; }
+          printf 'image=%s image_version=%s macos=%s arch=%s node=%s\n' "$(safe_label "${ImageOS:-unknown}")" "$(safe_label "${ImageVersion:-unknown}")" "$(sw_vers -productVersion)" "$(uname -m)" "$(node --version)"
+          umask 077
+          lab=$(mktemp -d "${RUNNER_TEMP:?runner temp unavailable}/n38-lifecycle.XXXXXXXX")
+          trap 'rm -rf -- "$lab"' EXIT
+          cat > "$lab/redacted-reporter.mjs" <<'ALINK_REDACTED_REPORTER'
+          import { spawnSync } from "node:child_process";
+          import { dirname, resolve } from "node:path";
+          import { fileURLToPath } from "node:url";
+
+          const here = fileURLToPath(import.meta.url);
+          const base = "experiments/n33-macos-connector-lifecycle/";
+          const group = base + "owned-process-group.test.mjs";
+          const controller = base + "controller.test.mjs";
+          const crash = base + "supervisor-crash.test.mjs";
+          const plans = {
+            N33: { args: ["--import", "tsx", "--test"], files: [group, controller], timeout: 55000, cases: [
+              ["explicit-stop", group, "Explicit stop clears TERM-resistant owned descendants but leaves unrelated fixture alive"],
+              ["natural-exit", group, "Naturally exited root still empties its group"],
+              ["owner-ipc-loss", group, "Unexpected loss of owner IPC cleans the owned group"],
+              ["immediate-stop", group, "Immediate stop does not arm an executable"],
+              ["binary-offline-intentionally-absent", group, "Official pinned Darwin binary starts and exits using only --version", true],
+              ["late-positive-proof", controller, "Controller keeps the Mac group claim past deadline and until positive proof is delivered"],
+              ["readiness-rejection", controller, "Readiness rejection cannot lose the already handed-over Mac group claim"],
+              ["esrch-only", controller, "Signal-zero diagnostics retain only typed OS evidence and ESRCH is the sole positive absence"],
+              ["uncertain-no-relaunch", controller, "Unconfirmed observer evidence keeps controller fail closed without a new launch"],
+            ] },
+            N34: { args: ["--test"], files: [crash], timeout: 25000, cases: [
+              ["hard-supervisor-crash", crash, "A single hard supervisor crash still empties only its verified group"],
+            ] },
+          };
+          const counters = ["tests", "suites", "topLevel", "passed", "failed", "cancelled", "skipped", "todo"];
+          const states = new Set(["passed", "failed", "skipped", "todo"]);
+          const phases = new Set(["post-exit-signal-zero", "invalid-observation-handle", "group-proof-deadline", "fixture-kill-error"]);
+          const stages = new Set(["armed", "pre-arm", "unknown"]);
+          const codes = new Set(["ESRCH", "EPERM", "EACCES", "EINVAL", "ENOSYS", "EBADF", "EIO", "ENOMEM", "EAGAIN", "EINTR", "EFAULT"]);
+          const cookie = "ALINK_N38_FULL_RECEIPT ";
+          const exactError = /^Darwin connector exit unconfirmed\. phase=(post-exit-signal-zero|invalid-observation-handle|group-proof-deadline) stage=(armed|pre-arm|unknown) code=([A-Z][A-Z0-9_]{0,31}|unavailable) errno=(-?[0-9]{1,4}|unavailable) syscall=(kill|unavailable)$/;
+
+          function safeDiagnostic(raw) {
+            if (!phases.has(raw?.phase) || !stages.has(raw.stage)) return null;
+            return { phase: raw.phase, stage: raw.stage,
+              code: codes.has(raw.code) ? raw.code : (raw.code == null || raw.code === "unavailable" ? null : "other-os-error"),
+              errno: Number.isInteger(raw.errno) && raw.errno >= -4096 && raw.errno < 0 ? raw.errno : null,
+              syscall: raw.syscall === "kill" ? "kill" : null };
+          }
+
+          function extractDiagnostic(error) {
+            for (let layer = 0; error && layer < 4; layer++, error = error.cause) {
+              if (error.code === "ALINK_DARWIN_EXIT_UNCONFIRMED" && typeof error.message === "string") {
+                const match = exactError.exec(error.message);
+                if (match) return safeDiagnostic({ phase: match[1], stage: match[2], code: match[3], errno: Number(match[4]), syscall: match[5] });
+              }
+              if (error.syscall === "kill" && typeof error.errno === "number") {
+                return safeDiagnostic({ phase: "fixture-kill-error", stage: "unknown", code: error.code, errno: error.errno, syscall: "kill" });
+              }
+            }
+            return null;
+          }
+
+          function safeCounts(counts) {
+            if (!counters.every(k => Number.isInteger(counts?.[k]) && counts[k] >= 0 && counts[k] <= 32)) return null;
+            return Object.fromEntries(counters.map(k => [k, counts[k]]));
+          }
+
+          export async function collect(suite, source) {
+            const plan = plans[suite];
+            if (!plan) return null;
+            const cases = new Map();
+            let summary = null, unexpected = false;
+            for await (const { type, data } of source) {
+              if (type === "test:interrupted") unexpected = true;
+              if (type === "test:summary" && data.file === undefined) {
+                if (summary) unexpected = true;
+                summary = { success: data.success === true, counts: safeCounts(data.counts) };
+              }
+              if (type !== "test:pass" && type !== "test:fail") continue;
+              const known = plan.cases.find(([, path, title]) => data.name === title &&
+                data.file === resolve(path) && data.entryFile === resolve(path) && data.nesting === 0);
+              if (!known || cases.has(known[0])) { unexpected = true; continue; }
+              const outcome = data.todo !== undefined ? "todo" :
+                type === "test:fail" ? "failed" : data.skip !== undefined ? "skipped" : "passed";
+              cases.set(known[0], { label: known[0], outcome,
+                diagnostic: outcome === "failed" ? extractDiagnostic(data.details?.error) : null });
+            }
+            return { unexpected, summary, cases: [...cases.values()] };
+          }
+
+          export default async function* reporter(source) {
+            const record = await collect(process.env.ALINK_N38_FULL_SUITE, source);
+            yield cookie + JSON.stringify(record) + "\n";
+          }
+
+          function readReceipt(suite, stdout) {
+            const lines = (stdout ?? "").split(/\r?\n/).filter(Boolean);
+            if (lines.length !== 1 || !lines[0].startsWith(cookie)) return null;
+            let raw;
+            try { raw = JSON.parse(lines[0].slice(cookie.length)); } catch { return null; }
+            if (!raw || typeof raw.unexpected !== "boolean" || !Array.isArray(raw.cases) || raw.cases.length > plans[suite].cases.length) return null;
+            const cases = new Map();
+            for (const row of raw.cases) {
+              if (!plans[suite].cases.some(x => x[0] === row?.label) || cases.has(row.label) || !states.has(row.outcome)) return null;
+              cases.set(row.label, { label: row.label, outcome: row.outcome, diagnostic: row.outcome === "failed" ? safeDiagnostic(row.diagnostic) : null });
+            }
+            return { unexpected: raw.unexpected, reportedSuccess: raw.summary?.success === true, counts: safeCounts(raw.summary?.counts),
+              cases: plans[suite].cases.flatMap(([label]) => cases.has(label) ? [cases.get(label)] : []) };
+          }
+
+          export function evaluate(suite, child) {
+            const evidence = readReceipt(suite, child.stdout);
+            const inheritedExitCode = Number.isInteger(child.status) && child.status >= 0 && child.status <= 255 ? child.status : null;
+            const signal = child.signal == null ? null :
+              (["SIGTERM", "SIGINT", "SIGHUP", "SIGKILL", "SIGABRT"].includes(child.signal) ? child.signal : "other-signal");
+            const spawnError = !child.error ? null :
+              (["ETIMEDOUT", "ENOBUFS", "ENOENT", "EACCES", "EINVAL"].includes(child.error.code) ? child.error.code : "other-launch-error");
+            const n = plans[suite].cases.length, skipped = suite === "N33" ? 1 : 0;
+            const expected = [n, 0, n, n - skipped, 0, 0, skipped, 0];
+            const valid = evidence && !evidence.unexpected && evidence.reportedSuccess &&
+              counters.every((key, index) => evidence.counts?.[key] === expected[index]) &&
+              plans[suite].cases.every(([label, , , skip], i) => evidence.cases[i]?.label === label &&
+                evidence.cases[i]?.outcome === (skip ? "skipped" : "passed"));
+            const clean = Boolean(valid && inheritedExitCode === 0 && !signal && !spawnError);
+            const failed = inheritedExitCode > 0;
+            return { code: clean ? 0 : failed ? inheritedExitCode : 3,
+              report: { suite, status: clean ? "passed" : failed ? "failed" : "unavailable",
+                inheritedExitCode, signal, spawnError, evidence } };
+          }
+
+          function run(suite) {
+            const { args, files, timeout } = plans[suite];
+            const env = { PATH: process.env.PATH, HOME: dirname(here), TMPDIR: dirname(here), LANG: "C",
+              ALINK_OFFLINE_REVIEW: "1", ALINK_N37_REVIEW: "0", ALINK_N38_REVIEW: "1",
+              ALINK_N33_OFFLINE_CLOUDFLARED: "", ALINK_N38_FULL_SUITE: suite };
+            const child = spawnSync(process.execPath, [...args, "--test-reporter=" + here, ...files],
+              { env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout, killSignal: "SIGKILL", maxBuffer: 262144 });
+            const result = evaluate(suite, child);
+            console.log(JSON.stringify(result.report)); // only reconstructed constants, counts and typed error fields
+            return result.code;
+          }
+
+          if (process.argv.length === 3 && process.argv[2] === "--run-full-lifecycle") {
+            function blocked() { console.log('{"suite":"N34","status":"not-run-n33-gate"}'); }
+            let suite = "N33";
+            try {
+              const code = run(suite);
+              if (code !== 0) {
+                blocked();
+                process.exitCode = code;
+              } else {
+                suite = "N34";
+                process.exitCode = run(suite);
+              }
+            } catch {
+              console.log(JSON.stringify({ suite, status: "driver-unavailable" }));
+              if (suite === "N33") blocked();
+              process.exitCode = 3;
+            }
+          }
+          ALINK_REDACTED_REPORTER
+          if node "$lab/redacted-reporter.mjs" --run-full-lifecycle 2>/dev/null; then
+            :
+          else
+            status=$?
+            printf 'driver_exit=%d\n' "$status"
+            exit "$status"
+          fi
