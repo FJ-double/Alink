@@ -1,0 +1,72 @@
+name: N38 Mac readiness witness (one shot)
+
+on:
+  push:
+    branches:
+      - review/n38-mac-readiness-06cf2cdc-once
+permissions:
+  contents: read
+concurrency:
+  group: n38-mac-readiness-06cf2cdc-once
+  cancel-in-progress: false
+
+jobs:
+  readiness_witness:
+    if: >-
+      ${{ github.repository == 'FJ-double/Alink' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/review/n38-mac-readiness-06cf2cdc-once' &&
+          github.event.created == true && github.event.deleted == false &&
+          github.event.forced == false &&
+          github.event.before == '0000000000000000000000000000000000000000' &&
+          github.run_number == '1' && github.run_attempt == '1' }}
+    runs-on: macos-15
+    timeout-minutes: 7
+    env:
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: '0'
+      COREPACK_ENABLE_AUTO_PIN: '0'
+      COREPACK_DEFAULT_TO_LATEST: '0'
+    steps:
+      - name: Check out triggering review commit
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8 # v6.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+          show-progress: false
+      - name: Require reviewed parent and exactly one workflow addition
+        shell: bash
+        run: |
+          set -euo pipefail
+          base=06cf2cdc84cb0d831bc2006732dddc8fdba9b7be
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff-tree --no-commit-id --name-status -r "$base" HEAD)" = $'A\t.github/workflows/n38-mac-readiness-06cf2cdc-once.yml'
+      - name: Set exact Node runtime without cache
+        uses: actions/setup-node@6044e13b5dc448c55e2357c09f80417699197238 # v6.2.0
+        with:
+          node-version: '24.23.0'
+          package-manager-cache: false
+      - name: Install frozen dependencies with scripts disabled
+        timeout-minutes: 4
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "if (process.platform !== 'darwin' || process.arch !== 'arm64' || !require('node:os').release().startsWith('24.') || process.version !== 'v24.23.0' || require('./package.json').packageManager !== 'pnpm@11.25.0') process.exit(1)"
+          export COREPACK_HOME="${RUNNER_TEMP:?runner temp unavailable}/n38-readiness-corepack"
+          test "$(corepack pnpm --version 2>/dev/null)" = 11.25.0
+          if ! corepack pnpm install --frozen-lockfile --prod=false --ignore-scripts --reporter=silent >/dev/null 2>&1; then
+            echo '::error::Frozen dependency setup failed; witness not run.'
+            exit 1
+          fi
+          node -e "if (require('./node_modules/tsx/package.json').version !== '4.22.3') process.exit(1)"
+          git diff --quiet HEAD -- package.json pnpm-lock.yaml
+      - name: Run only the original readiness-rejection witness
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          safe_label() { case "$1" in ''|*[!a-zA-Z0-9_.-]*) printf unknown ;; *) printf '%s' "$1" ;; esac; }
+          printf 'image=%s image_version=%s macos=%s arch=%s node=%s\n' "$(safe_label "${ImageOS:-unknown}")" "$(safe_label "${ImageVersion:-unknown}")" "$(sw_vers -productVersion)" "$(uname -m)" "$(node --version)"
+          node experiments/n33-macos-connector-lifecycle/owned-exact-readiness-witness.mjs --run-exact-readiness-witness
