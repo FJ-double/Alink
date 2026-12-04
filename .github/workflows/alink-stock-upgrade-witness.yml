@@ -1,0 +1,201 @@
+name: Alink stock upgrade witness
+on:
+  push:
+    branches: [review/alink-n38-stock-upgrade-ci]
+permissions:
+  contents: read
+jobs:
+  witness:
+    if: github.repository == 'FJ-double/Alink' && github.event_name == 'push' && github.ref == 'refs/heads/review/alink-n38-stock-upgrade-ci'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: windows-2025, platform: win32, arch: x64, asset: alink-windows-x64-offline.zip}
+          - {runner: macos-15, platform: darwin, arch: arm64, asset: alink-macos-arm64-node-required.tar.gz}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      ALINK_WITNESS_PLATFORM: ${{ matrix.platform }}
+      ALINK_WITNESS_ARCH: ${{ matrix.arch }}
+      ALINK_WITNESS_ASSET: ${{ matrix.asset }}
+      ALINK_WITNESS_N28: d06df1e871ca68913d79a959e2992120a1784221
+      ALINK_WITNESS_PARENT: 37a154806d3ee66a883777cb60a9ce46219e2b92
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: proof
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Verify exact test-only trigger and version-only child
+        id: revision
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          read -r trigger candidate extra <<< "$(git -C proof rev-list --parents -n 1 HEAD)"
+          test "$trigger" = "$GITHUB_SHA"
+          test -z "$extra"
+          [[ "$candidate" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git -C proof rev-list --parents -n 1 "$candidate")" = "$candidate $ALINK_WITNESS_PARENT"
+          test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$ALINK_WITNESS_PARENT" "$candidate")" = package.json
+          test "$(git -C proof rev-parse "$candidate:package.json")" = 2ba26443bdd5821548a79980e71f96c47ac002b9
+          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = f1ab561fd4d332c4a6efb0879a202e332c07aec9
+          expected=$'.github/workflows/alink-stock-upgrade-witness.yml\nexperiments/alink-stock-upgrade-witness/real-package.test.mjs'
+          test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$candidate" HEAD)" = "$expected"
+          printf 'candidate=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: d06df1e871ca68913d79a959e2992120a1784221
+          path: prior
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.revision.outputs.candidate }}
+          path: candidate
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.20.0'
+      - uses: pnpm/action-setup@v4
+        with:
+          version: '11.25.0'
+          run_install: false
+      - name: Set up physical disposable fixtures and retain prior stock runtime
+        timeout-minutes: 2
+        run: |
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { appendFileSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+          import { homedir } from "node:os";
+          import { isAbsolute, join, relative, sep } from "node:path";
+          const p = process.env, win = process.platform === "win32";
+          assert.equal(p.RUNNER_ENVIRONMENT, "github-hosted");
+          assert.equal(process.platform, p.ALINK_WITNESS_PLATFORM);
+          assert.equal(process.arch, p.ALINK_WITNESS_ARCH);
+          assert.equal(process.versions.node, "24.20.0");
+          const priorLock = readFileSync("prior/pnpm-lock.yaml"), candidateLock = readFileSync("candidate/pnpm-lock.yaml");
+          assert.ok(priorLock.equals(candidateLock), "Native build lockfiles differ");
+          assert.equal(createHash("sha256").update(priorLock).digest("hex"), "e44bc3e57ff5e9c69e37b650f6132fa1aef3847b71de6fdcee2f7491532ca1f7");
+          const parent = realpathSync(win ? p.RUNNER_TEMP : "/private/tmp");
+          const inside = (a,b) => { const r = relative(a,b); return !isAbsolute(r) && r !== ".." && !r.startsWith(".." + sep); };
+          const blocked = [homedir(), p.USERPROFILE, p.LOCALAPPDATA, p.APPDATA, p.SystemRoot, p.ProgramFiles, p.ProgramData,
+            ...(win ? [] : ["/System", "/Library", "/private/var/root"])];
+          for (const b of blocked.filter(b => b && isAbsolute(b))) {
+            let physical;
+            try { physical = realpathSync(b); } catch { physical = b; }
+            for (const alias of [b, physical]) assert.ok(!inside(parent,alias) && !inside(alias,parent), "Hosted temp overlaps profile or protected roots");
+          }
+          const lab = realpathSync(mkdtempSync(join(parent, "alink-stock-upgrade-ci-")));
+          assert.ok(inside(parent,lab) && lab !== parent);
+          const store = join(lab, "pnpm-store");
+          mkdirSync(store);
+          const values = { ALINK_UPGRADE_FIXTURE_PARENT: lab, pnpm_config_store_dir: store, ALINK_UPGRADE_PNPM_STORE: store };
+          if (!win) {
+            const oldNode = join(lab, "stock-node-24.20.0");
+            copyFileSync(process.execPath, oldNode, constants.COPYFILE_EXCL);
+            chmodSync(oldNode, 0o700);
+            const hash = x => createHash("sha256").update(readFileSync(x)).digest("hex");
+            assert.equal(hash(oldNode), hash(process.execPath), "Old Node differs from official setup runtime");
+            values.ALINK_UPGRADE_N28_NODE = oldNode;
+          }
+          for (const [key,value] of Object.entries(values)) {
+            assert.ok(!/[\r\n]/.test(value));
+            appendFileSync(p.GITHUB_ENV, key + "=" + value + "\n");
+          }
+          JS
+      - name: Build exact prior stock archive
+        working-directory: prior
+        timeout-minutes: 12
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ALINK_WITNESS_N28"
+          test -z "$(git status --porcelain)"
+          test "$(pnpm --version)" = 11.25.0
+          test "$(node -p process.versions.node)" = 24.20.0
+          pnpm install --frozen-lockfile
+          if [ "$ALINK_WITNESS_PLATFORM" = win32 ]; then
+            pnpm package:alink:windows
+          else
+            pnpm build:alink
+            (cd releases/alink-package && pnpm install --prod --frozen-lockfile)
+          fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.23.0'
+      - name: Build exact candidate stock archive
+        working-directory: candidate
+        timeout-minutes: 12
+        env:
+          ALINK_UPGRADE_NEW_SOURCE_SHA: ${{ steps.revision.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ALINK_UPGRADE_NEW_SOURCE_SHA"
+          test -z "$(git status --porcelain)"
+          test "$(pnpm --version)" = 11.25.0
+          test "$(node -p process.versions.node)" = 24.23.0
+          pnpm install --frozen-lockfile
+          if [ "$ALINK_WITNESS_PLATFORM" = win32 ]; then
+            pnpm package:alink:windows
+          else
+            pnpm build:alink
+            (cd releases/alink-package && pnpm install --prod --frozen-lockfile)
+          fi
+      - name: Pin archive bytes and stage the exact isolated witness
+        timeout-minutes: 3
+        env:
+          ALINK_UPGRADE_NEW_SOURCE_SHA: ${{ steps.revision.outputs.candidate }}
+        run: |
+          node --input-type=module <<'JS'
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { constants, createReadStream } from "node:fs";
+          import { appendFile, copyFile, mkdir, readFile, stat } from "node:fs/promises";
+          import { dirname, join } from "node:path";
+          const p = process.env;
+          async function sha(file) {
+            const digest = createHash("sha256");
+            for await (const b of createReadStream(file)) digest.update(b);
+            return digest.digest("hex");
+          }
+          const configs = [
+            ["prior","OLD",p.ALINK_WITNESS_N28,"0.1.1-dev.2","24.20.0"],
+            ["candidate","NEW",p.ALINK_UPGRADE_NEW_SOURCE_SHA,"0.1.1-dev.3","24.23.0"],
+          ];
+          for (const [checkout,phase,source,version,node] of configs) {
+            const archive = join(checkout, "releases", p.ALINK_WITNESS_ASSET);
+            const copy = join(p.ALINK_UPGRADE_FIXTURE_PARENT, phase + "-" + p.ALINK_WITNESS_ASSET);
+            const digest = await sha(archive);
+            if (p.ALINK_WITNESS_PLATFORM === "win32") {
+              const sidecar = JSON.parse(await readFile(archive + ".json", "utf8"));
+              assert.ok(sidecar.sourceSha === source && sidecar.version === version && sidecar.node === node
+                && sidecar.platform === p.ALINK_WITNESS_PLATFORM && sidecar.arch === p.ALINK_WITNESS_ARCH
+                && sidecar.dirty === false && sidecar.artifact === p.ALINK_WITNESS_ASSET
+                && sidecar.sha256 === digest && sidecar.bytes === (await stat(archive)).size, "Windows sidecar differs from exact package");
+            }
+            await copyFile(archive, copy, constants.COPYFILE_EXCL);
+            assert.equal(await sha(copy), digest, "Staged archive integrity changed");
+            assert.ok(!/[\r\n]/.test(copy));
+            await appendFile(p.GITHUB_ENV, "ALINK_UPGRADE_" + phase + "_ARCHIVE=" + copy + "\n"
+              + "ALINK_UPGRADE_" + phase + "_SHA256=" + digest + "\n");
+          }
+          const rel = "experiments/alink-stock-upgrade-witness/real-package.test.mjs";
+          const witness = join("proof", rel), target = join("candidate", rel);
+          const wanted = "67c3c874aa00ce08190fba507bc82675b8f4a8f4b57d41fcd0c3077d136ce294";
+          assert.equal(await sha(witness), wanted);
+          await mkdir(dirname(target), { recursive: true });
+          await copyFile(witness, target, constants.COPYFILE_EXCL);
+          assert.equal(await sha(target), wanted);
+          JS
+      - name: Verify stock archive update and deliberate validation rollback
+        working-directory: candidate
+        timeout-minutes: 10
+        env:
+          ALINK_UPGRADE_NEW_SOURCE_SHA: ${{ steps.revision.outputs.candidate }}
+          ALINK_STOCK_UPGRADE_WITNESS: '1'
+        run: node --import tsx --test --test-concurrency=1 experiments/alink-stock-upgrade-witness/real-package.test.mjs
