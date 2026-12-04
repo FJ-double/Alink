@@ -1,6 +1,6 @@
 {
   "name": "alink-local",
-  "version": "0.1.1-dev.2",
+  "version": "0.1.1-dev.3",
   "private": true,
   "description": "Alink — local MCP and Agent execution",
   "type": "module",
