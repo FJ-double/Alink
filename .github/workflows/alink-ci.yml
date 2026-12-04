@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration, fix/alink-n38-integration]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration, fix/alink-n38-integration, review/alink-n38-stock-first-run-ci]
   pull_request:
   workflow_dispatch:
     inputs:
