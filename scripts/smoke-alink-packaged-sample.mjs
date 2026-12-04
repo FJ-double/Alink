@@ -14,12 +14,15 @@ const isInside = (dir, path) => {
 const overlaps = (a, b) => isInside(a, b) || isInside(b, a);
 
 // Stage boundaries carry only fixed labels and classifications. Never print a path or entry name.
-export async function assertSampleHomeEmpty(home, stage) {
+async function listSampleHome(home, stage) {
   const physical = await Promise.all([lstat(home), realpath(home)]).catch(() => undefined);
   assert.ok(physical?.[0].isDirectory() && identity(physical[1]) === identity(home), "Sample home is not physical at " + stage);
   const entries = await readdir(home, { withFileTypes: true }).catch(() => undefined);
   assert.ok(entries, "Cannot classify sample home at " + stage);
-  if (entries.length === 0) return;
+  return entries;
+}
+
+function rejectSampleHomeChange(entries, stage) {
   const known = new Map([["documents", "documents"], ["appdata", "appdata"], ["windowspowershell", "powershell"],
     [".alink", "alink"], [".dotnet", "dotnet"], [".cache", "cache"], [".config", "config"]]);
   const classes = [...new Set(entries.map(entry => {
@@ -29,6 +32,46 @@ export async function assertSampleHomeEmpty(home, stage) {
     return label + "/" + kind;
   }))].sort().join(",");
   assert.fail("Sample home changed at " + stage + " (" + entries.length + " entries; classes: " + classes + ")");
+}
+
+export async function assertSampleHomeEmpty(home, stage) {
+  const entries = await listSampleHome(home, stage);
+  if (entries.length) rejectSampleHomeChange(entries, stage);
+}
+
+const sameEntry = (a, b) => Boolean(a && b && a.path === b.path && a.dev === b.dev && a.ino === b.ino
+  && a.birthtimeNs === b.birthtimeNs);
+async function sampleDirectoryIdentity(home, name, stage) {
+  const path = join(home, name);
+  const witness = await Promise.all([lstat(path, { bigint: true }), realpath(path)]).catch(() => undefined);
+  assert.ok(witness?.[0].isDirectory() && witness[0].ino > 0n && identity(witness[1]) === identity(path)
+    && identity(dirname(witness[1])) === identity(home), "Sample child is not a physical direct directory at " + stage);
+  const [{ dev, ino, birthtimeNs }, absolute] = witness;
+  return { path: identity(absolute), dev, ino, birthtimeNs };
+}
+
+// Only the post-launch Windows fixture baseline may contain ordinary AppData.
+// It is only held as an identity baseline, never traversed or included in a grant.
+export async function assertSampleFixture(home, stage, { checkWindowsAppData, expectedStartup, generatedRoot } = {}) {
+  const entries = await listSampleHome(home, stage);
+  if (checkWindowsAppData) assert.ok(process.platform === "win32", "Startup fixture is Windows only");
+  const startup = checkWindowsAppData ? entries.filter(entry => entry.name.toLowerCase() === "appdata") : [];
+  const remaining = entries.filter(entry => !startup.includes(entry));
+  if (startup.length > 1 || remaining.length !== (generatedRoot ? 1 : 0)
+    || (generatedRoot && (!remaining[0].name.startsWith("Alink-Sample-")
+      || identity(join(home, remaining[0].name)) !== identity(generatedRoot)))) rejectSampleHomeChange(entries, stage);
+  let startupEntry = null;
+  if (startup.length) {
+    const name = startup[0].name;
+    startupEntry = await sampleDirectoryIdentity(home, name, stage);
+    checkWindowsAppData(join(home, name));
+    assert.ok(sameEntry(startupEntry, await sampleDirectoryIdentity(home, name, stage)), "Startup fixture changed while checking at " + stage);
+  }
+  if (expectedStartup !== undefined) {
+    assert.ok(expectedStartup === null ? startupEntry === null : sameEntry(expectedStartup, startupEntry),
+      "Startup fixture identity did not persist at " + stage);
+  }
+  return { startupEntry, generated: generatedRoot ? await sampleDirectoryIdentity(home, remaining[0].name, stage) : null };
 }
 
 export async function packagedSampleEnvironment({ lab, profile, app, node, env }) {
@@ -68,11 +111,11 @@ const wait = async (check, label) => {
   throw Error("Packaged sample condition not reached: " + label);
 };
 
-export async function witnessPackagedSample({ lab, home, admin, newGrant }) {
+export async function witnessPackagedSample({ lab, home, admin, newGrant, checkWindowsAppData, expectedStartup = null }) {
   const chromium = process.env.ALINK_TEST_CHROMIUM;
   assert.ok(chromium, "Set ALINK_TEST_CHROMIUM for the packaged sample witness");
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(admin), "Only the disposable loopback WebUI is allowed");
-  await assertSampleHomeEmpty(home, "before-stock-setup-browser");
+  await assertSampleFixture(home, "before-stock-setup-browser", { checkWindowsAppData, expectedStartup });
   const browserProfile = join(lab, "packaged-sample-headless");
   const proc = spawn(chromium, ["--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
     "--user-data-dir=" + browserProfile, "--disable-background-networking", "--disable-sync", "--no-first-run",
@@ -161,12 +204,15 @@ export async function witnessPackagedSample({ lab, home, admin, newGrant }) {
     const root = staged.saved[0];
     assert.ok(staged.saved.length === 1 && staged.active.length === 0 && staged.readOnly && typeof root === "string"
       && identity(dirname(root)) === identity(home), "Stock sample was not staged as the sole read-only fixture");
-    const folders = await readdir(home);
-    assert.ok(folders.length === 1 && /^Alink-Sample-/.test(folders[0]) && identity(join(home, folders[0])) === identity(root)
-      && identity(await realpath(root)) === identity(root) && (await lstat(root)).isDirectory(), "Expected one physical generated sample folder");
-    const welcome = join(root, "welcome.txt");
-    assert.ok((await readdir(root)).join() === "welcome.txt" && (await lstat(welcome)).isFile()
-      && (await readFile(welcome, "utf8")).includes("不包含任何个人数据"), "Expected only the generated welcome file");
+    const assertGenerated = async stage => {
+      const { generated } = await assertSampleFixture(home, stage, { checkWindowsAppData, expectedStartup, generatedRoot: root });
+      const welcome = join(root, "welcome.txt");
+      const valid = await (async () => (await readdir(root)).join() === "welcome.txt" && (await lstat(welcome)).isFile()
+        && (await readFile(welcome, "utf8")).includes("不包含任何个人数据"))().catch(() => false);
+      assert.ok(valid, "Expected only the generated welcome file at " + stage);
+      return generated;
+    };
+    const generated = await assertGenerated("after-stock-sample-staged");
     const { targetId } = await rpc("Target.createTarget", { url: "about:blank" });
     assert.ok(targetId && targetId !== target.id, "Reopen requires a fresh browser target");
     rpc = await attach(await wait(async () => (await targets()).find(t => t.id === targetId), "fresh page target"));
@@ -177,12 +223,14 @@ export async function witnessPackagedSample({ lab, home, admin, newGrant }) {
     const reopened = await state();
     assert.ok(reopened.saved.length === 1 && reopened.saved[0] === root && reopened.active.length === 0 && reopened.readOnly,
       "Opening the saved setup did not preserve the inactive read-only fixture");
+    assert.ok(sameEntry(generated, await assertGenerated("after-fresh-browser-grant")), "Generated sample identity changed");
     await evaluate("window.confirm=()=>true");
     await click("applyRoots");
     await wait(() => evaluate("document.getElementById('rootApplyResult').textContent.includes('立即生效')&&document.getElementById('pendingDirectoryResume').hidden"), "explicit apply succeeded");
     const applied = await state();
     assert.ok(applied.saved.length === 1 && applied.saved[0] === root && applied.active.length === 1
       && applied.active[0] === root && applied.readOnly, "Explicit apply did not activate exactly the read-only sample");
+    assert.ok(sameEntry(generated, await assertGenerated("after-stock-sample-applied")), "Generated sample identity changed");
     console.log("ALINK_PACKAGED_STOCK_SAMPLE_RESUME_OK: generated fixture only, fresh pairing, pending restored, explicit read-only apply");
   } finally {
     for (const timer of timers) clearTimeout(timer);

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { assertSampleHomeEmpty, packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
+import { assertSampleFixture, packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
 import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -138,27 +138,44 @@ try {
     const sample = stockSample ? await packagedSampleEnvironment({ lab: root, profile: data, app: join(destination, "app"),
       node: join(destination, "runtime", "node.exe"), env }) : undefined;
     const launchOpts = sample ? { ...opts, env: sample.childEnv } : opts;
+    const appDataProbe = "ALINK_TEST_SAMPLE_APPDATA_PATH";
+    const checkWindowsAppData = path => {
+      const command = "$ErrorActionPreference='Stop'; try { $a=[IO.File]::GetAttributes($env:ALINK_TEST_SAMPLE_APPDATA_PATH);"
+        + " if ((($a -band [IO.FileAttributes]::Directory) -eq 0) -or (($a -band [IO.FileAttributes]::ReparsePoint) -ne 0)) { exit 2 }; exit 0 } catch { exit 3 }";
+      const baseEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toUpperCase() !== appDataProbe));
+      try {
+        execFileSync(powershell, ["-NoProfile", "-NonInteractive", "-Command", command],
+          { ...opts, env: { ...baseEnv, [appDataProbe]: path }, stdio: "ignore", timeout: 8000 });
+      } catch { throw Error("Windows startup fixture attributes were not proven to be a non-reparse directory"); }
+    };
+    let expectedStartup;
+    const verifyFixture = async stage => {
+      if (!sample) return;
+      const status = await assertSampleFixture(sample.home, stage, { checkWindowsAppData, expectedStartup });
+      expectedStartup = status.startupEntry;
+    };
     // The actual small installed GUI binary, rather than directly starting
     // Node in the test runner. Avoid touching the host's interactive browser.
     const launch = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launch.length, 0, "A local pairing URL must not be printed by Alink.exe");
-    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-launch");
+    await verifyFixture("after-installed-launch");
     assert.equal((await fetchSafe(mcp + "/healthz")).status, 200);
-    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-health");
+    await verifyFixture("after-installed-health");
     const launchAgain = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launchAgain.length, 0, "Reopening Alink must not print credentials");
-    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-reopen");
+    await verifyFixture("after-installed-reopen");
 
     let url;
     try { url = new URL(invoke(installedScript, "local-ui-url")); }
     catch { throw new Error("The installed CLI did not produce a valid local pairing URL."); }
     assert.ok(url.origin === admin && url.hash.startsWith("#pair="), "Pairing must be limited to local loopback");
-    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-cli-grant");
+    await verifyFixture("after-installed-cli-grant");
     if (n38Journey) {
       const { runN38JoinedLocalJourney } = await import("./n38-joined-local-journey.mjs");
       await runN38JoinedLocalJourney({ lab:root, profile:data, admin, mcp, grantUrl:url.href });
     } else if (sample) {
-      await witnessPackagedSample({ lab: root, home: sample.home, admin, newGrant: () => invoke(installedScript, "local-ui-url") });
+      await witnessPackagedSample({ lab: root, home: sample.home, admin,
+        checkWindowsAppData, expectedStartup, newGrant: () => invoke(installedScript, "local-ui-url") });
     } else {
       const grant = url.hash.slice("#pair=".length);
       const headers = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };
