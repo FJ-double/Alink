@@ -9,7 +9,7 @@ import { loadDevspaceFiles, setDevspaceConfigValues } from "./user-config.js";
 import { LOCAL_AGENT_PROVIDERS } from "./local-agent-profiles.js";
 import { getLocalAgentProviderAvailabilitySnapshot } from "./local-agent-availability.js";
 import { StaticTokenStore } from "./static-token-store.js";
-import { ALINK_ADMIN_HTML } from "./alink-admin-page.js";
+import { ALINK_ADMIN_HTML, renderSyntheticDeviceBindingFixturePage } from "./alink-admin-page.js";
 import Database from "better-sqlite3";
 import { databasePath } from "./db/client.js";
 import { existsSync, realpathSync, statSync } from "node:fs";
@@ -65,9 +65,14 @@ interface BridgedRuntime {
   uptimeSeconds: number | null;
 }
 
+// Private synthetic fixture seam; production callers never supply this adapter.
+interface SyntheticDeviceBinding {
+  bindSyntheticFixture(code: string): "bound" | "already-bound" | "rejected";
+}
+
 /** A distinct listener, never mounted on the public MCP Express application. */
 export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, onShutdown?: () => void,
-  bridgedRuntime?: (req: Request) => BridgedRuntime, sampleParent?: string) {
+  bridgedRuntime?: (req: Request) => BridgedRuntime, sampleParent?: string, syntheticDeviceBinding?: SyntheticDeviceBinding) {
   const app = express();
   let shuttingDown = false;
   app.disable("x-powered-by");
@@ -139,7 +144,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
       "Content-Security-Policy": "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'" });
     next();
   });
-  app.get("/", (_req, res) => res.type("html").send(ALINK_ADMIN_HTML));
+  app.get("/", (_req, res) => res.type("html").send(syntheticDeviceBinding && !bridgedRuntime ? renderSyntheticDeviceBindingFixturePage() : ALINK_ADMIN_HTML));
   app.post("/api/local-ui/:action", express.json({ limit: "1kb" }), (req, res, next) => {
     if (req.params.action === "logout") { next(); return; }
     const origin = directLocalUiOrigin(req);
@@ -173,6 +178,46 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
     if (res.locals.pairedSession) pairing?.logout(res.locals.pairedSession);
     res.sendStatus(204);
   });
+  if (syntheticDeviceBinding && !bridgedRuntime) {
+    const parseFixtureBody = express.raw({ type: "application/json", inflate: false, limit: 256 });
+    app.post("/api/experiments/synthetic-device-binding", (req, res) => {
+      const paired = () => {
+        const origin = directLocalUiOrigin(req);
+        return !!origin && req.headers.origin === origin && req.headers["x-alink-local-ui"] === "1"
+          && typeof res.locals.pairedSession === "string" && pairing?.session(res.locals.pairedSession) === true;
+      };
+      const failure = (status: number, state: "not-paired" | "invalid-request" | "unavailable") => {
+        res.status(status).json({ state });
+      };
+      if (!paired()) { failure(403, "not-paired"); return; }
+      if (!/^application\/json(?:[ \t]*;[ \t]*charset=utf-8)?$/i.test(req.headers["content-type"] ?? "") ||
+          ![undefined, "identity"].includes(req.headers["content-encoding"])) {
+        failure(415, "invalid-request"); return;
+      }
+      parseFixtureBody(req, res, error => {
+        if (!paired()) { failure(403, "not-paired"); return; }
+        if (shuttingDown) { failure(409, "unavailable"); return; }
+        if (error) {
+          const kind = typeof error === "object" && "type" in error ? error.type : null;
+          failure(kind === "entity.too.large" ? 413 : 400, "invalid-request");
+          return;
+        }
+        // The local fixture UI would send this exact single-key JSON shape.
+        // Reject duplicate keys, extra keys, string escapes, and non-ASCII.
+        const body = Buffer.isBuffer(req.body) ? req.body.toString("latin1") : "";
+        const match = /^[\t\n\r ]*\{[\t\n\r ]*"fixtureCode"[\t\n\r ]*:[\t\n\r ]*"(ALINK-TEST-[A-Z0-9]{16})"[\t\n\r ]*\}[\t\n\r ]*$/.exec(body);
+        if (!match || Buffer.byteLength(body, "latin1") > 256) { failure(400, "invalid-request"); return; }
+        try {
+          const result = syntheticDeviceBinding.bindSyntheticFixture(match[1]!);
+          if (result === "bound" || result === "already-bound") { res.json({ state: "synthetic-bound" }); return; }
+          if (result === "rejected") { res.status(409).json({ state: "synthetic-rejected" }); return; }
+          failure(503, "unavailable");
+        } catch {
+          failure(503, "unavailable");
+        }
+      });
+    });
+  }
   app.use(express.json({ limit: "256kb" }));
   app.get("/api/settings", (req, res) => {
     const stored = read();

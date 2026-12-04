@@ -1,7 +1,7 @@
 name: Alink validation
 on:
   push:
-    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration, fix/alink-n38-integration, review/alink-n38-stock-first-run-ci]
+    branches: [main, review/alink-native, fix/alink-n25-integration, fix/alink-n29-integration, fix/alink-n30-integration, fix/alink-n31-cloudflared-native, fix/alink-n31-prototype-integration, fix/alink-n32-integration, fix/alink-n33-integration, fix/alink-n34-integration, fix/alink-n35-integration, fix/alink-n36-integration, fix/alink-n37-integration, fix/alink-n38-integration, review/alink-n38-stock-first-run-ci, review/alink-n38-synthetic-binding-ci]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -50,6 +50,13 @@ jobs:
         run: node -e "if (require('./package.json').version !== process.env.ALINK_CANDIDATE_VERSION) throw new Error('Candidate version does not match package.json')"
       - run: pnpm install --frozen-lockfile
       - run: pnpm typecheck
+      - name: Verify isolated synthetic binding in Express and Chromium
+        if: github.event_name == 'push' && github.ref == 'refs/heads/review/alink-n38-synthetic-binding-ci' && runner.os == 'macOS' && runner.environment == 'github-hosted'
+        timeout-minutes: 2
+        env:
+          ALINK_RUN_SYNTHETIC_BINDING_WITNESS: '1'
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: node --import tsx --test --test-concurrency=1 src/alink-admin-synthetic-binding.witness.test.ts src/alink-admin-synthetic-binding.browser.witness.test.ts
       - run: pnpm test
       - name: Installer failure and same-path retry regression
         run: node scripts/test-alink-installers.mjs
