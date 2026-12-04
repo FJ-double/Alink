@@ -1,0 +1,107 @@
+name: Alink packaged stock OAuth loopback witness
+on:
+  push:
+    branches: [review/alink-n38-stock-oauth-loopback-ci]
+permissions:
+  contents: read
+jobs:
+  witness:
+    runs-on: macos-15
+    timeout-minutes: 24
+    env:
+      STOCK_SOURCE: 37a154806d3ee66a883777cb60a9ce46219e2b92
+      PROOF_PARENT: fedfde562076a2840fefa287168b8bae8a162d90
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          path: proof
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: 37a154806d3ee66a883777cb60a9ce46219e2b92
+          path: stock
+          persist-credentials: false
+      - name: Pin source and the two reviewed witness files
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          test "$GITHUB_EVENT_NAME" = push
+          test "$GITHUB_REF" = refs/heads/review/alink-n38-stock-oauth-loopback-ci
+          test "$(git -C proof rev-list --parents -n 1 HEAD)" = "$GITHUB_SHA $PROOF_PARENT"
+          test "$(git -C stock rev-parse HEAD)" = "$STOCK_SOURCE"
+          test -z "$(git -C stock status --porcelain --untracked-files=all)"
+          expected=$'.github/workflows/alink-stock-oauth-loopback.yml\nscripts/smoke-alink-macos-desktop.mjs\nscripts/smoke-alink-packaged-stock-oauth.mjs'
+          test "$(git -C proof diff-tree --no-commit-id --no-renames -r --name-only "$PROOF_PARENT" HEAD)" = "$expected"
+          test "$(git -C proof rev-parse HEAD:scripts/smoke-alink-macos-desktop.mjs)" = c289bc2e3222ffc2c128b0abe431fe94e3d24536
+          test "$(git -C proof rev-parse HEAD:scripts/smoke-alink-packaged-stock-oauth.mjs)" = ba24d1840f38018cdd777815affb9e5556f047cd
+          test "$(git -C proof hash-object --no-filters scripts/smoke-alink-macos-desktop.mjs)" = c289bc2e3222ffc2c128b0abe431fe94e3d24536
+          test "$(git -C proof hash-object --no-filters scripts/smoke-alink-packaged-stock-oauth.mjs)" = ba24d1840f38018cdd777815affb9e5556f047cd
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24.23.0'
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          package_json_file: stock/package.json
+          run_install: false
+      - name: Install exact frozen source dependencies
+        working-directory: stock
+        timeout-minutes: 7
+        run: |
+          set -euo pipefail
+          node -e 'if (process.platform !== "darwin" || process.arch !== "arm64" || process.versions.node !== "24.23.0") throw Error("Incorrect pinned build runtime")'
+          test "$(pnpm --version)" = 11.25.0
+          pnpm install --frozen-lockfile
+      - name: Build only the clean 37a desktop package
+        working-directory: stock
+        timeout-minutes: 10
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$STOCK_SOURCE"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          node scripts/package-alink-macos-desktop.mjs
+          test -z "$(git status --porcelain --untracked-files=all)"
+      - name: Attest actual bytes and run stock OAuth loopback
+        timeout-minutes: 4
+        run: |
+          set -euo pipefail
+          archive="$PWD/stock/releases/alink-macos-arm64-desktop.zip"
+          digest="$(node --input-type=module - "$archive" <<'JS'
+          import assert from "node:assert/strict";
+          import { createHash } from "node:crypto";
+          import { createReadStream, lstatSync, readFileSync, realpathSync } from "node:fs";
+          const file = process.argv[2];
+          for (const target of [file, file + ".json"]) {
+            const physical = lstatSync(target);
+            assert.ok(physical.isFile() && !physical.isSymbolicLink() && realpathSync(target) === target, "Unowned package receipt input");
+          }
+          const m = JSON.parse(readFileSync(file + ".json", "utf8"));
+          const hash = createHash("sha256");
+          for await (const c of createReadStream(file)) hash.update(c);
+          const digest = hash.digest("hex");
+          assert.ok(m.product === "Alink" && m.artifact === "alink-macos-arm64-desktop.zip" &&
+            m.sourceSha === process.env.STOCK_SOURCE && m.sourceProvenance === "git-checkout" && m.dirty === false &&
+            m.platform === "darwin" && m.arch === "arm64" && m.node === "24.23.0" &&
+            m.developerIdSigned === false && m.notarized === false && m.cloudflared?.activation === "not-wired" &&
+            m.bytes === lstatSync(file).size && m.sha256 === digest, "Stock archive provenance mismatch");
+          process.stdout.write(digest);
+          JS
+          )"
+          [[ "$digest" =~ ^[a-f0-9]{64}$ ]]
+          printf 'ALINK_STOCK_OAUTH_BUILD_RECEIPT: source=%s platform=darwin/arm64 sha256=%s\n' "$STOCK_SOURCE" "$digest"
+          umask 077
+          lab="$(mktemp -d "$RUNNER_TEMP/alink-oauth-ci.XXXXXX")"
+          log="$lab/witness.log"
+          if ! ALINK_EXACT_STOCK_ARCHIVE_SHA="$digest" TMPDIR="$lab" node proof/scripts/smoke-alink-macos-desktop.mjs "$archive" --stock-oauth-loopback >"$log" 2>&1; then
+            phase="$(sed -n 's/^Error: Packaged stock OAuth witness failed at //p' "$log")"
+            case "$phase" in
+              verify-extracted-package|initialize-isolated-runtime|stock-folder-consent|stock-oauth-discovery-and-registration|stock-owner-approval-and-pkce|stock-oauth-mcp-read-only|stop-stock-oauth-runtime)
+                printf 'ALINK_STOCK_OAUTH_FAILED: %s\n' "$phase" ;;
+              *) printf 'ALINK_STOCK_OAUTH_FAILED: unclassified\n' ;;
+            esac
+            exit 1
+          fi
+          grep -Fqx 'ALINK_PACKAGED_STOCK_OAUTH_LOOPBACK_OK: stock owner approval and S256; approved read only; no public route' "$log"
+          grep -Fqx 'ALINK_MACOS_DESKTOP_OK: bundled runtime and isolated loopback pairing' "$log"
+          printf '%s\n' 'ALINK_PACKAGED_STOCK_OAUTH_LOOPBACK_OK: stock owner approval and S256; approved read only; no public route' 'ALINK_MACOS_DESKTOP_OK: bundled runtime and isolated loopback pairing'
