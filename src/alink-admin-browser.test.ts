@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import test from "node:test";
@@ -14,9 +14,15 @@ import { loadDevspaceFiles, setDevspaceConfigValues } from "./user-config.js";
 import { createServer as netServer } from "node:net";
 import { AlinkService } from "./alink-service.js";
 
+import { isRestrictedSetupDirectory } from "./alink-first-run.js";
+
 const browser = process.env.ALINK_TEST_CHROMIUM;
 for (const resumeOnly of [false, true]) test(resumeOnly ? "saved sample remains pending after closing and reopening a freshly paired tab until explicit directory apply" : "Alink real browser pairs, tries a read-only sample, then edits advanced settings", { skip: !browser, timeout: 60000 }, async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-browser-")));
+  const parent = await realpath(process.env.ALINK_TEST_TEMP_PARENT || (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP) || tmpdir());
+  assert.ok(!isRestrictedSetupDirectory(join(parent, "alink-fixture")), "Set ALINK_TEST_TEMP_PARENT to an approved disposable directory outside protected locations");
+  const root = await realpath(await mkdtemp(join(parent, "alink-browser-")));
+  const samples = join(root, "samples");
+  await mkdir(samples);
   const allowed = join(root, "allowed");
   await mkdir(allowed);
   const reservation = netServer().listen(0, "127.0.0.1");
@@ -31,7 +37,7 @@ for (const resumeOnly of [false, true]) test(resumeOnly ? "saved sample remains 
   const config = loadConfig(env);
   const service = new AlinkService(config, env);
   await service.change("start");
-  const admin = createAlinkAdmin(config, service);
+  const admin = createAlinkAdmin(config, service, undefined, undefined, samples);
   const server = admin.app.listen(0, "127.0.0.1");
   await once(server, "listening");
   const address = server.address();
@@ -118,6 +124,7 @@ for (const resumeOnly of [false, true]) test(resumeOnly ? "saved sample remains 
     await waitFor("!document.getElementById('setupPreview').hidden&&document.getElementById('setupApply').disabled===false");
     const before = await state();
     assert.equal(before.saved.length, 1);
+    assert.equal(dirname(before.saved[0]), samples);
     assert.deepEqual(before.active, []);
     assert.equal(before.readOnly, true);
     assert.equal(await evaluate("document.getElementById('pendingDirectoryResume').hidden"), true);

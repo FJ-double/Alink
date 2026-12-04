@@ -40,7 +40,28 @@ if (process.env.GITHUB_SHA) {
   assert.equal(setupMeta.dirty, false);
 }
 
-const root = await realpath(await mkdtemp(join(tmpdir(), "alink-windows-setup-smoke-")));
+let smokeParent = tmpdir();
+if (requirePair && !n38Journey) {
+  const guide = "Set ALINK_TEST_TEMP_PARENT to an existing, dedicated, physical local directory outside user profiles and protected Windows trees.";
+  const path = process.env.ALINK_TEST_TEMP_PARENT ??
+    (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted" ? process.env.RUNNER_TEMP : undefined);
+  assert.ok(path && /^[A-Za-z]:[\\/]/.test(path), guide);
+  const physical = await realpath(path).catch(() => undefined);
+  assert.ok(physical && physical.toLowerCase() === resolve(path).toLowerCase() && (await stat(physical)).isDirectory(), guide);
+  const id = p => resolve(p).toLowerCase();
+  const within = (p, base) => p === base || p.startsWith(base.endsWith("\\") ? base : base + "\\");
+  const drive = /^[A-Za-z]:$/.test(process.env.SystemDrive ?? "") ? process.env.SystemDrive : "C:";
+  const blocked = [process.env.USERPROFILE, process.env.LOCALAPPDATA, process.env.APPDATA, process.env.SystemRoot, process.env.WINDIR,
+    process.env.ProgramFiles, process.env["ProgramFiles(x86)"], process.env.ProgramData,
+    ...["Users", "Documents and Settings", "Windows", "Program Files", "Program Files (x86)", "ProgramData"].map(n => join(drive + "\\", n))];
+  assert.ok(!/^[A-Za-z]:\\$/.test(physical), guide);
+  for (const entry of blocked.filter(Boolean)) {
+    const bases = [id(entry), id(await realpath(entry).catch(() => entry))];
+    assert.ok(!bases.some(base => within(id(physical), base) || within(base, id(physical))), guide);
+  }
+  smokeParent = physical;
+}
+const root = await realpath(await mkdtemp(join(smokeParent, "alink-windows-setup-smoke-")));
 const destination = join(root, "Installed Alink \u5b9e\u6d4b");
 const data = join(root, "Isolated Alink Data");
 const temp = join(root, "Setup Tmp");
@@ -149,14 +170,16 @@ try {
       };
       const initial = await api("settings");
       assert.deepEqual(initial.active.roots, []);
-      const setup = { revision: initial.revision };
+      assert.equal(await realpath(allowed), join(root, "Read-only Fixture"));
+      const fixture = join(allowed, "sample.txt");
+      assert.equal(await realpath(fixture), fixture);
+      const setup = { revision: initial.revision, directory: allowed };
       const review = await api("setup", "POST", setup, 409);
       assert.equal(review.code, "ROOT_ACCESS_REVIEW_REQUIRED");
       assert.equal(review.review.oauthClients, true);
       const wizard = await api("setup", "POST", { ...setup, accessReview: review.review.id });
       assert.equal(wizard.restartRequired, true);
-      assert.ok(typeof wizard.sample?.text === "string" && wizard.sample.text.includes("Alink"));
-      assert.ok(typeof wizard.sample?.path === "string" && wizard.sample.path.endsWith("welcome.txt"));
+      assert.equal(wizard.sample, undefined);
       await api("service", "POST", { action: "restart" });
       const { token } = await api("tokens", "POST", { name: "Windows Setup scoped smoke", allowedTools: ["read"] });
       assert.ok(typeof token === "string" && token.length >= 16);
@@ -165,9 +188,9 @@ try {
         requestInit: { headers: { Authorization: "Bearer " + token } },
       }));
       assert.deepEqual((await client.listTools()).tools.map(t => t.name), ["read"]);
-      const reply = await client.callTool({ name: "read", arguments: { path: wizard.sample.path } });
+      const reply = await client.callTool({ name: "read", arguments: { path: fixture } });
       assert.equal(reply.isError ?? false, false);
-      assert.ok(JSON.stringify(reply).includes(wizard.sample.text.split("\n")[1]), "MCP did not read the example created by the WebUI wizard");
+      assert.ok(JSON.stringify(reply).includes("ALINK_WINDOWS_SETUP_FIXTURE"), "MCP did not read the selected read-only fixture");
       await client.close();
       client = undefined;
       console.log("ALINK_WINDOWS_SETUP_PAIRED_OK: installed Alink.exe start/reopen, local one-time pair, WebUI setup and scoped MCP fixture read");

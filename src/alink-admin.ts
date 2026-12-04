@@ -67,7 +67,7 @@ interface BridgedRuntime {
 
 /** A distinct listener, never mounted on the public MCP Express application. */
 export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, onShutdown?: () => void,
-  bridgedRuntime?: (req: Request) => BridgedRuntime) {
+  bridgedRuntime?: (req: Request) => BridgedRuntime, sampleParent?: string) {
   const app = express();
   let shuttingDown = false;
   app.disable("x-powered-by");
@@ -255,7 +255,7 @@ export function createAlinkAdmin(config: ServerConfig, service?: AlinkService, o
         reviewFolderAccess(input.accessReview, { route: "first-run", settings: input.revision,
           active: service.status().rootPolicy?.revision, directory: directory ?? null },
           [directory ?? "Alink-generated read-only sample folder (no personal data)"], directory === undefined);
-        return saveFirstRun(config, directory);
+        return saveFirstRun(config, directory, sampleParent);
       });
       res.json({ ...setup, restartRequired: true });
     } catch (error) { if (!folderError(error, res)) throw error; }

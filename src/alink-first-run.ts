@@ -1,6 +1,6 @@
-import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdtempSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, posix, resolve, win32 } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, resolve, win32 } from "node:path";
 import type { ServerConfig } from "./config.js";
 import type { DevspaceConfig } from "./config-schema.js";
 import { canonicalPathIdentity, isPathInsideRoot } from "./roots.js";
@@ -81,12 +81,63 @@ export function firstRunSelectedDirectory(path: string, config: ServerConfig): s
   return directory;
 }
 
+function physicalSetupParent(path: string): string {
+  const physical = realpathSync(path);
+  if (!isAbsolute(path) || canonicalPathIdentity(physical) !== canonicalPathIdentity(resolve(path)) ||
+    !lstatSync(path).isDirectory()) {
+    throw new SetupDirectoryError("The sample location must be a physical local folder.");
+  }
+  return physical;
+}
+
+function privatePathAliases(path: string): string[] {
+  const logical = resolve(path);
+  try { return [logical, realpathSync(logical)]; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    try {
+      lstatSync(logical);
+      throw new SetupDirectoryError("An Alink data folder points to a missing location.");
+    } catch (statError) {
+      if ((statError as NodeJS.ErrnoException).code !== "ENOENT") throw statError;
+    }
+    const parent = dirname(logical);
+    if (parent === logical) throw error;
+    return [logical, ...privatePathAliases(parent).map(alias => join(alias, basename(logical)))];
+  }
+}
+
+function samplePrivateRoots(config: ServerConfig) {
+  return [config.configDir, config.stateDir, config.worktreeRoot, config.devspaceSkillsDir,
+    config.devspaceAgentsDir, config.agentDir].flatMap(privatePathAliases);
+}
+
+function checkSampleLocation(path: string, privateRoots: string[]) {
+  if (isRestrictedSetupDirectory(path) ||
+    privateRoots.some(root => isPathInsideRoot(path, root) || isPathInsideRoot(root, path))) {
+    throw new SetupDirectoryError("The sample location overlaps an Alink data or system folder.");
+  }
+}
+
 /** Called synchronously while the service has paused new work and config is still current. */
-export function saveFirstRun(config: ServerConfig, directory?: string) {
+export function saveFirstRun(config: ServerConfig, directory?: string, sampleParent?: string) {
   let sample: string | undefined;
+  let madeDirectory: ReturnType<typeof lstatSync> | undefined;
   try {
-    const root = directory !== undefined ? firstRunSelectedDirectory(directory, config)
-      : sample = mkdtempSync(join(realpathSync(config.stateDir), "setup-sample-"));
+    let root: string;
+    if (directory !== undefined) {
+      root = firstRunSelectedDirectory(directory, config);
+    } else {
+      // The optional parent is an internal test dependency, never a request or runtime setting.
+      const parent = physicalSetupParent(sampleParent ?? homedir());
+      const privateRoots = samplePrivateRoots(config);
+      const prefix = join(parent, "Alink-Sample-");
+      checkSampleLocation(prefix, privateRoots);
+      sample = mkdtempSync(prefix);
+      madeDirectory = lstatSync(sample);
+      root = firstRunSelectedDirectory(sample, config);
+      checkSampleLocation(root, privateRoots);
+    }
     let preview: { path: string; text: string } | undefined;
     if (sample) {
       const path = join(sample, sampleName);
@@ -99,7 +150,16 @@ export function saveFirstRun(config: ServerConfig, directory?: string) {
     ], { DEVSPACE_CONFIG_DIR: config.configDir });
     return { root, sample: preview };
   } catch (error) {
-    if (sample) rmSync(sample, { recursive: true, force: true });
+    if (sample && madeDirectory) {
+      try {
+        const current = lstatSync(sample);
+        if (current.isDirectory() && current.dev === madeDirectory.dev && current.ino === madeDirectory.ino &&
+          canonicalPathIdentity(realpathSync(sample)) === canonicalPathIdentity(sample)) {
+          // Leave a nonempty sample in place rather than deleting files after a failed save.
+          rmdirSync(sample);
+        }
+      } catch { /* Preserve the original failure and never delete unrelated contents. */ }
+    }
     throw error;
   }
 }

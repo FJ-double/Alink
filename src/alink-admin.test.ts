@@ -3,7 +3,7 @@ import test from "node:test";
 import { once } from "node:events";
 import { mkdtemp, mkdir, readFile, realpath, rm } from "node:fs/promises";
 import { join, parse } from "node:path";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { Script } from "node:vm";
 import { request } from "node:http";
 import type { Server } from "node:http";
@@ -140,24 +140,20 @@ test("Alink local administration saves settings and issues scoped credentials wi
 });
 
 test("Alink launch CLI pairs only with its own profile; first-run setup is read-only and one-time", { timeout: 30000 }, async t => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), "alink-onboarding-")));
+  const parent = await realpath(process.env.ALINK_TEST_TEMP_PARENT || (process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_TEMP) || tmpdir());
+  assert.ok(!isRestrictedSetupDirectory(join(parent, "alink-fixture")), "Set ALINK_TEST_TEMP_PARENT to an approved disposable directory outside protected locations");
+  const root = await realpath(await mkdtemp(join(parent, "alink-onboarding-")));
   const home = join(root, "setup"), wrongHome = join(root, "other");
   const cleanup = { recursive: true, force: true, maxRetries: 12, retryDelay: 100 } as const;
   let admin: Awaited<ReturnType<typeof listenFixtureServer>> | undefined;
-  let created: string | undefined;
   t.after(async () => {
     try { await admin?.close(); }
-    finally {
-      try { if (created) await rm(created, cleanup); }
-      finally { await rm(root, cleanup); }
-    }
+    finally { await rm(root, cleanup); }
   });
-  // Windows TEMP can be in protected AppData. Use a disposable child of the
-  // current user's home instead, not the home itself or an application-data folder.
-  const fixtureParent = process.platform === "win32" ? await realpath(homedir()) : root;
-  created = await mkdtemp(join(fixtureParent, "alink-onboarding-fixture-"));
-  const selected = await realpath(created);
-  admin = await listenFixtureServer(home);
+  const selected = await realpath(await mkdtemp(join(root, "alink-onboarding-fixture-")));
+  const samples = join(root, "samples");
+  await mkdir(samples);
+  admin = await listenFixtureServer(home, samples);
   const { origin, port, config, env } = admin;
   initAlink({ ALINK_HOME: wrongHome });
   setDevspaceConfigValues([{ path: ["ui","liteAdminPort"], value: port }], { DEVSPACE_CONFIG_DIR: wrongHome });
@@ -191,7 +187,9 @@ test("Alink launch CLI pairs only with its own profile; first-run setup is read-
   assert.equal(settings.setupAvailable, true);
   assert.deepEqual(settings.roots, []);
   const before = await readFile(join(home, "config.jsonc"));
-  for (const directory of ["./", parse(selected).root, home]) {
+  const legacy = join(home, "legacy-sample");
+  await mkdir(legacy);
+  for (const directory of ["./", parse(selected).root, home, legacy]) {
     assert.equal((await post("/api/setup", { revision: settings.revision, directory }, authentication)).status, 400);
   }
   assert.equal((await post("/api/setup", { revision: settings.revision, directory: selected }, { ...authentication, Origin: "" })).status, 401);
@@ -220,12 +218,12 @@ test("Alink launch CLI pairs only with its own profile; first-run setup is read-
   assert.equal((await getSettings()).status, 401);
 });
 
-async function listenFixtureServer(home: string) {
+async function listenFixtureServer(home: string, samples: string) {
   const env = { ALINK_HOME: home, DEVSPACE_CONFIG_DIR: home };
   initAlink(env);
   const config = loadAlinkConfig(env);
   const service = new AlinkService(config, env, loadAlinkConfigSnapshot);
-  const admin = createAlinkAdmin(config, service);
+  const admin = createAlinkAdmin(config, service, undefined, undefined, samples);
   const listener = admin.app.listen(0, "127.0.0.1");
   await once(listener, "listening");
   const address = listener.address();
