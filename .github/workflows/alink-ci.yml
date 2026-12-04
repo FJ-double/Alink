@@ -222,6 +222,16 @@ jobs:
           else
             node scripts/smoke-alink-macos-desktop.mjs
           fi
+      - name: Verify stock generated sample after reopening the Windows installed WebUI
+        if: github.event_name == 'push' && github.ref == 'refs/heads/review/alink-n38-stock-first-run-ci' && runner.os == 'Windows'
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: node scripts/smoke-alink-windows-setup.mjs --require-pair --stock-sample-resume
+      - name: Verify stock generated sample after reopening the macOS packaged-runtime WebUI
+        if: github.event_name == 'push' && github.ref == 'refs/heads/review/alink-n38-stock-first-run-ci' && runner.os == 'macOS'
+        env:
+          ALINK_TEST_CHROMIUM: ${{ matrix.chromium }}
+        run: node scripts/smoke-alink-macos-desktop.mjs releases/alink-macos-arm64-desktop.zip --stock-sample-resume
       - name: Test isolated N36 Windows AppContainer loopback denial
         if: env.ALINK_OFFLINE_REVIEW == '1' && runner.os == 'Windows'
         timeout-minutes: 2

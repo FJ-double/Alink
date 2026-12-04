@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
 import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -16,6 +17,8 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 assert.equal(process.platform + "/" + process.arch, "win32/x64");
 const requirePair = process.argv.includes("--require-pair");
 const n38Journey = process.argv.includes("--n38-journey");
+const stockSample = process.argv.includes("--stock-sample-resume");
+if (stockSample) assert.ok(requirePair && !n38Journey, "Stock sample requires installed paired acceptance");
 const cloudflaredHashOnly = process.argv.includes("--cloudflared-hash-only");
 if (n38Journey) assert.ok(requirePair && cloudflaredHashOnly, "N38 requires paired hash-only packaged acceptance");
 const releases = resolve(import.meta.dirname, "../releases");
@@ -132,12 +135,15 @@ try {
     admin = "http://127.0.0.1:" + config.ui.liteAdminPort;
     mcp = "http://127.0.0.1:" + config.server.port;
 
+    const sample = stockSample ? await packagedSampleEnvironment({ lab: root, profile: data, app: join(destination, "app"),
+      node: join(destination, "runtime", "node.exe"), env }) : undefined;
+    const launchOpts = sample ? { ...opts, env: sample.childEnv } : opts;
     // The actual small installed GUI binary, rather than directly starting
     // Node in the test runner. Avoid touching the host's interactive browser.
-    const launch = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], opts).trim();
+    const launch = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launch.length, 0, "A local pairing URL must not be printed by Alink.exe");
     assert.equal((await fetchSafe(mcp + "/healthz")).status, 200);
-    const launchAgain = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], opts).trim();
+    const launchAgain = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launchAgain.length, 0, "Reopening Alink must not print credentials");
 
     let url;
@@ -147,6 +153,8 @@ try {
     if (n38Journey) {
       const { runN38JoinedLocalJourney } = await import("./n38-joined-local-journey.mjs");
       await runN38JoinedLocalJourney({ lab:root, profile:data, admin, mcp, grantUrl:url.href });
+    } else if (sample) {
+      await witnessPackagedSample({ lab: root, home: sample.home, admin, newGrant: () => invoke(installedScript, "local-ui-url") });
     } else {
       const grant = url.hash.slice("#pair=".length);
       const headers = { Origin: admin, "X-Alink-Local-UI": "1", "Content-Type": "application/json" };

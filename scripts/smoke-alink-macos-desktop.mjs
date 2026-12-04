@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
 import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { access, mkdtemp, readFile, realpath, rm } from "node:fs/promises";
 import { createReadStream } from "node:fs";
@@ -13,9 +14,11 @@ import { pathToFileURL } from "node:url";
 
 assert.equal(process.platform + "/" + process.arch, "darwin/arm64");
 const [archiveArg = "releases/alink-macos-arm64-desktop.zip", ...options] = process.argv.slice(2);
-assert.ok(options.every(value => value === "--finder" || value === "--packaging-only" || value === "--n38-journey"));
+assert.ok(options.every(value => value === "--finder" || value === "--packaging-only" || value === "--n38-journey" || value === "--stock-sample-resume"));
 const finder = options.includes("--finder"), packagingOnly = options.includes("--packaging-only");
 const n38Journey = options.includes("--n38-journey");
+const stockSample = options.includes("--stock-sample-resume");
+if (stockSample) assert.ok(!finder && !packagingOnly && !n38Journey, "Stock sample uses the bundled service in a disposable paired browser");
 if (n38Journey) assert.ok(!finder && !packagingOnly, "N38 uses a disposable headless paired browser");
 const archive = resolve(archiveArg);
 const metadata = JSON.parse(await readFile(archive + ".json", "utf8"));
@@ -91,11 +94,12 @@ try {
       { ...env, DEVSPACE_CONFIG_DIR: home });
     await Promise.all([mcpReservation, adminReservation].map(s => new Promise((yes, no) => s.close(e => e ? no(e) : yes()))));
     alive = async () => request(mcp + "/healthz").then(r => r.ok).catch(() => false);
+    const sample = stockSample ? await packagedSampleEnvironment({ lab: temp, profile: home, app, node, env }) : undefined;
     if (finder) {
       execFileSync("/usr/bin/open", ["-g", "-n", "-a", bundle, "-o", finderOutput, "--env", "ALINK_DESKTOP_HOME=" + home], { stdio: "ignore", timeout: 12000 });
       finderStarted = true;
     } else {
-      service = spawn(node, [join(app, "bin", "alink.js"), "serve"], { cwd: app, env, stdio: "ignore" });
+      service = spawn(node, [join(app, "bin", "alink.js"), "serve"], { cwd: app, env: sample?.childEnv ?? env, stdio: "ignore" });
       exited = once(service, "exit");
       void exited.catch(() => undefined);
     }
@@ -106,6 +110,7 @@ try {
         (await readFile(finderOutput, "utf8").catch(() => "")).includes("Alink opened local setup in the default browser."));
     }
     assert.equal((await request(admin + "/api/settings")).status, 401);
+    if (sample) await witnessPackagedSample({ lab: temp, home: sample.home, admin, newGrant: () => cli(["local-ui-url"]) });
     const grantURL = new URL(cli(["local-ui-url"]));
     assert.ok(grantURL.origin === admin && grantURL.pathname === "/" && /^#pair=[A-Za-z0-9_-]{24,256}$/.test(grantURL.hash), "Setup URL must be an opaque loopback grant");
     if (n38Journey) {
@@ -126,7 +131,7 @@ try {
       });
       assert.equal(authenticated.status, 200);
       const settings = await authenticated.json();
-      assert.deepEqual(settings.roots, []);
+      if (!stockSample) assert.deepEqual(settings.roots, []);
       assert.equal(settings.agentsEnabled, false);
       assert.deepEqual([...settings.allowedTools].sort(), ["list_directory", "list_roots", "read", "search"]);
     }
