@@ -30,13 +30,13 @@ jobs:
       ALINK_WITNESS_N28: d06df1e871ca68913d79a959e2992120a1784221
       ALINK_WITNESS_PARENT: 37a154806d3ee66a883777cb60a9ce46219e2b92
       ALINK_WITNESS_CANDIDATE: ac0d4ae0cb651001405879ea97ce24a5a4d98d7b
-      ALINK_WITNESS_PROOF_PARENT: 5f527e408c9125a33ffa0dc6e2693a1c908eeae7
+      ALINK_WITNESS_PROOF_PARENT: fbe27fe1a0d3ee546494f4fbeb2a0e8f0c8d9be0
     steps:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
           path: proof
-          fetch-depth: 5
+          fetch-depth: 6
           persist-credentials: false
       - name: Verify exact test-only trigger and version-only child
         id: revision
@@ -49,7 +49,7 @@ jobs:
           test "$(git -C proof rev-list --parents -n 1 "$candidate")" = "$candidate $ALINK_WITNESS_PARENT"
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$ALINK_WITNESS_PARENT" "$candidate")" = package.json
           test "$(git -C proof rev-parse "$candidate:package.json")" = 2ba26443bdd5821548a79980e71f96c47ac002b9
-          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = 7bd082c5d5f3e3ebeae44df2f1ae5cd83ca9a0e2
+          test "$(git -C proof rev-parse "HEAD:experiments/alink-stock-upgrade-witness/real-package.test.mjs")" = 4381acee41c0cd7ba36ed78927918c4a04e7090d
           expected=$'.github/workflows/alink-stock-upgrade-witness.yml\nexperiments/alink-stock-upgrade-witness/real-package.test.mjs'
           test "$(git -C proof diff-tree --no-commit-id --no-renames --name-only -r "$candidate" HEAD)" = "$expected"
           printf 'candidate=%s\n' "$candidate" >> "$GITHUB_OUTPUT"
@@ -274,7 +274,7 @@ jobs:
           }
           const rel = "experiments/alink-stock-upgrade-witness/real-package.test.mjs";
           const witness = join("proof", rel), target = join("candidate", rel);
-          const wanted = "bf07a52683596a4660e6a005a9e3dba0396e459896cc45142262ae6c36a87035";
+          const wanted = "b7291968e1af38af532dcd79bc06d0ea8c4f874eb91b493763cae14afa124e58";
           assert.equal(await sha(witness), wanted);
           await mkdir(dirname(target), { recursive: true });
           await copyFile(witness, target, constants.COPYFILE_EXCL);

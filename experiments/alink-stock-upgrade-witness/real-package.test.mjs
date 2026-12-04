@@ -38,10 +38,28 @@ const dependencyFailure = output => {
   if (/\b(?:ELIFECYCLE|ERR_PNPM_RECURSIVE_RUN_FIRST_FAIL|ERR_PNPM_IGNORED_BUILDS)\b/.test(output)) return "lifecycle";
   return "nonzero";
 };
-const run = (bin, args, { timeout = 10000, classifyDependencies = false, ...opts }, label) => new Promise((yes, no) => {
+const windowsInstallFailure = output => {
+  if (/\bPathTooLongException\b|The specified path, file name, or both are too long|The filename or extension is too long/i.test(output)) return "path-length";
+  if (/PSSecurityException|running scripts is disabled|is not digitally signed/i.test(output)) return "execution-policy";
+  if (/ParameterArgumentValidationErrorEmptyStringNotAllowed,Microsoft\.PowerShell\.Commands\.JoinPathCommand/i.test(output)
+    || (/Join-Path/i.test(output) && /Cannot bind argument to parameter ['"]Path['"] because it is an empty string/i.test(output))) return "empty-join-path";
+  if (/Alink requires Windows x64 and 64-bit PowerShell/.test(output)) return "runtime-architecture";
+  if (/Offline runtime missing|Alink package version or platform is inconsistent|declared Alink native host is missing|declared Alink mutation worker is missing/.test(output)) return "package-validation";
+  if (/Installation and data directories must be separate|Use a new installation directory separate from the extracted package|Destination already exists/i.test(output)) return "destination-validation";
+  if (/Cannot verify the installer staging directory identity|installer staging directory changed/i.test(output)) return "stage-identity";
+  if (/Alink initialization failed/.test(output)) return "runtime-initialization";
+  if (/UnauthorizedAccessException|Access to the path .* is denied|Access is denied/i.test(output)) return "access";
+  if (/CopyItemCommand/.test(output)) return "copy";
+  if (/The process cannot access the file because it is being used by another process|sharing violation/i.test(output)) return "sharing";
+  return "nonzero";
+};
+const startupEmptyExit = 18;
+const run = (bin, args, { timeout = 10000, classifyDependencies = false, classifyWindowsInstall = false,
+  startupProbe = false, ...opts }, label) => new Promise((yes, no) => {
+  const diagnostics = classifyDependencies || classifyWindowsInstall;
   let child;
   try { child = spawn(bin, args, { ...opts, shell: false, windowsHide: true,
-    stdio: ["ignore", "pipe", classifyDependencies ? "pipe" : "ignore"] }); }
+    stdio: ["ignore", "pipe", diagnostics ? "pipe" : "ignore"] }); }
   catch { no(Error("Witness command could not start: " + label)); return; }
   const limit = 128 * 1024, chunks = [], stderr = [];
   let received = 0, overflow = false, failed = false, timedOut = false;
@@ -55,7 +73,7 @@ const run = (bin, args, { timeout = 10000, classifyDependencies = false, ...opts
     stream.on("error", () => { failed = true; });
   };
   retain(child.stdout, chunks);
-  if (classifyDependencies) retain(child.stderr, stderr);
+  if (diagnostics) retain(child.stderr, stderr);
   child.once("error", () => { failed = true; });
   const timer = setTimeout(() => {
     timedOut = true; chunks.length = stderr.length = 0;
@@ -68,10 +86,19 @@ const run = (bin, args, { timeout = 10000, classifyDependencies = false, ...opts
   child.once("close", (code, signal) => {
     clearTimeout(timer);
     if (timedOut) return;
+    if (startupProbe) {
+      if (failed || overflow || signal || received !== 0 || (code !== 0 && code !== startupEmptyExit)) {
+        no(Error("Witness could not verify the Windows Startup folder boolean"));
+      } else yes(code === startupEmptyExit);
+      return;
+    }
     if (code !== 0 || signal || failed || overflow) {
-      const category = !classifyDependencies ? "" : " (" + (overflow ? "output-limit" : failed ? "io"
-        : signal ? "signal" : dependencyFailure(Buffer.concat(chunks).toString("utf8")
-          + "\n" + Buffer.concat(stderr).toString("utf8"))) + ")";
+      let category = "";
+      if (diagnostics) {
+        const classify = classifyWindowsInstall ? windowsInstallFailure : dependencyFailure;
+        category = " (" + (overflow ? "output-limit" : failed ? "io" : signal ? "signal"
+          : classify(Buffer.concat(chunks).toString("utf8") + "\n" + Buffer.concat(stderr).toString("utf8"))) + ")";
+      }
       no(Error("Witness command failed or exceeded its bounded output: " + label + category));
     } else yes(Buffer.concat(chunks).toString("utf8").trim());
   });
@@ -229,10 +256,17 @@ test("stock packaged N28 update and failed validation rollback retain a syntheti
     const fixtures = async name => {
       const room = join(lab, name), destination = join(room, "app"), home = join(room, "data"), root = join(room, "workspace");
       await mkdir(room); await mkdir(root);
-      if (win) await run(ps, ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned",
-        "-File", join(oldUnpacked, "alink-install-windows.ps1"), "-Destination", destination, "-DataDirectory", home],
-        { ...opts, timeout: 90000 }, "install N28 offline");
-      else await run(nativeOldNode, [join(oldUnpacked, "install-macos.mjs"), "install", "--destination", destination,
+      if (win) {
+        const psFlags = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned"];
+        const folderEmpty = await run(ps, [...psFlags, "-Command",
+          "$ErrorActionPreference='Stop'; try { if ([string]::IsNullOrEmpty([Environment]::GetFolderPath('Startup'))) { exit "
+            + startupEmptyExit + " }; exit 0 } catch { exit 19 }"],
+        { ...opts, startupProbe: true }, "check Windows Startup folder boolean");
+        console.log("ALINK_WINDOWS_STARTUP_FOLDER_EMPTY: " + folderEmpty);
+        await run(ps, [...psFlags, "-File", join(oldUnpacked, "alink-install-windows.ps1"),
+          "-Destination", destination, "-DataDirectory", home],
+        { ...opts, timeout: 90000, classifyWindowsInstall: true }, "install N28 offline");
+      } else await run(nativeOldNode, [join(oldUnpacked, "install-macos.mjs"), "install", "--destination", destination,
         "--data", home, "--offline"], { ...opts, timeout: 90000, classifyDependencies: true }, "install N28 offline");
       await verifyBuild(destination, oldVersion, oldSource);
       assert.equal(await cli(destination, "version"), oldVersion);
