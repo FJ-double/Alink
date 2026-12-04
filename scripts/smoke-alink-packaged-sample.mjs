@@ -13,6 +13,24 @@ const isInside = (dir, path) => {
 };
 const overlaps = (a, b) => isInside(a, b) || isInside(b, a);
 
+// Stage boundaries carry only fixed labels and classifications. Never print a path or entry name.
+export async function assertSampleHomeEmpty(home, stage) {
+  const physical = await Promise.all([lstat(home), realpath(home)]).catch(() => undefined);
+  assert.ok(physical?.[0].isDirectory() && identity(physical[1]) === identity(home), "Sample home is not physical at " + stage);
+  const entries = await readdir(home, { withFileTypes: true }).catch(() => undefined);
+  assert.ok(entries, "Cannot classify sample home at " + stage);
+  if (entries.length === 0) return;
+  const known = new Map([["documents", "documents"], ["appdata", "appdata"], ["windowspowershell", "powershell"],
+    [".alink", "alink"], [".dotnet", "dotnet"], [".cache", "cache"], [".config", "config"]]);
+  const classes = [...new Set(entries.map(entry => {
+    const key = entry.name.toLowerCase();
+    const label = key.startsWith("alink-sample-") ? "sample-prefix" : known.get(key) ?? "other";
+    const kind = entry.isDirectory() ? "directory" : entry.isFile() ? "file" : "other";
+    return label + "/" + kind;
+  }))].sort().join(",");
+  assert.fail("Sample home changed at " + stage + " (" + entries.length + " entries; classes: " + classes + ")");
+}
+
 export async function packagedSampleEnvironment({ lab, profile, app, node, env }) {
   assert.ok(["win32", "darwin"].includes(process.platform), "Packaged sample witness is native only");
   assert.ok(isAbsolute(lab) && isAbsolute(profile) && identity(await realpath(lab)) === identity(lab)
@@ -26,8 +44,7 @@ export async function packagedSampleEnvironment({ lab, profile, app, node, env }
   }
   assert.ok(!overlaps(home, profile), "Sample home overlaps package state");
   await mkdir(home, { mode: 0o700 });
-  assert.ok(identity(await realpath(home)) === identity(home) && (await lstat(home)).isDirectory()
-    && (await readdir(home)).length === 0, "Sample home is not an empty physical directory");
+  await assertSampleHomeEmpty(home, "after-empty-fixture-creation");
   const childEnv = Object.fromEntries(Object.entries(env).filter(([k]) => k.toUpperCase() !== key));
   childEnv[key] = home;
   const check = "const [home,profile]=process.argv.slice(1);"
@@ -42,6 +59,7 @@ export async function packagedSampleEnvironment({ lab, profile, app, node, env }
       cwd: app, env: childEnv, stdio: "ignore", windowsHide: true, timeout: 10000,
     });
   } catch { throw Error("Bundled Node did not prove the isolated sample home and private-state denial"); }
+  await assertSampleHomeEmpty(home, "after-bundled-node-preflight");
   return { home, childEnv };
 }
 
@@ -54,7 +72,7 @@ export async function witnessPackagedSample({ lab, home, admin, newGrant }) {
   const chromium = process.env.ALINK_TEST_CHROMIUM;
   assert.ok(chromium, "Set ALINK_TEST_CHROMIUM for the packaged sample witness");
   assert.ok(/^http:\/\/127\.0\.0\.1:\d+$/.test(admin), "Only the disposable loopback WebUI is allowed");
-  assert.equal((await readdir(home)).length, 0, "Sample home changed before the stock setup flow");
+  await assertSampleHomeEmpty(home, "before-stock-setup-browser");
   const browserProfile = join(lab, "packaged-sample-headless");
   const proc = spawn(chromium, ["--headless=new", "--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1",
     "--user-data-dir=" + browserProfile, "--disable-background-networking", "--disable-sync", "--no-first-run",

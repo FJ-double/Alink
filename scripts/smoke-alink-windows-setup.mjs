@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
+import { assertSampleHomeEmpty, packagedSampleEnvironment, witnessPackagedSample } from "./smoke-alink-packaged-sample.mjs";
 import { verifyAlinkCloudflaredHash, verifyAlinkCloudflaredVersion } from "./alink-cloudflared-assets.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -142,14 +142,18 @@ try {
     // Node in the test runner. Avoid touching the host's interactive browser.
     const launch = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launch.length, 0, "A local pairing URL must not be printed by Alink.exe");
+    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-launch");
     assert.equal((await fetchSafe(mcp + "/healthz")).status, 200);
+    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-health");
     const launchAgain = execFileSync(join(destination, "Alink.exe"), ["--no-browser"], launchOpts).trim();
     assert.equal(launchAgain.length, 0, "Reopening Alink must not print credentials");
+    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-reopen");
 
     let url;
     try { url = new URL(invoke(installedScript, "local-ui-url")); }
     catch { throw new Error("The installed CLI did not produce a valid local pairing URL."); }
     assert.ok(url.origin === admin && url.hash.startsWith("#pair="), "Pairing must be limited to local loopback");
+    if (sample) await assertSampleHomeEmpty(sample.home, "after-installed-cli-grant");
     if (n38Journey) {
       const { runN38JoinedLocalJourney } = await import("./n38-joined-local-journey.mjs");
       await runN38JoinedLocalJourney({ lab:root, profile:data, admin, mcp, grantUrl:url.href });
